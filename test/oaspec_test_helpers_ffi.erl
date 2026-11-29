@@ -5,7 +5,7 @@
 %% gets isolated state without plumbing a `Subject` through the function
 %% under test.
 
--export([pdict_get/1, pdict_reset/1, capture_panic/1, unique_suffix_in_new_vm/0, os_pid/0]).
+-export([pdict_get/1, pdict_reset/1, capture_panic/1, unique_suffix_in_new_vm/0, os_pid/0, run_oaspec/2]).
 
 %% Wrap erlang:get/1 so the Gleam side sees `Result(value, Nil)`.
 %% Returning a Result keeps the call site free of dynamic-typing
@@ -61,13 +61,40 @@ os_pid() ->
 %% would.
 -spec unique_suffix_in_new_vm() -> {binary(), binary()}.
 unique_suffix_in_new_vm() ->
-    {ok, Peer, _Node} = peer:start_link(#{
-        connection => standard_io,
-        args => lists:append([["-pa", Dir] || Dir <- code:get_path()])
-    }),
-    try
-        {peer:call(Peer, ?MODULE, os_pid, []),
-         peer:call(Peer, oaspec_ffi, unique_suffix, [])}
-    after
-        peer:stop(Peer)
+    {0, Output} = run_erl(".", [
+        "-eval",
+        "io:format(\"~s ~s\", [os:getpid(), oaspec_ffi:unique_suffix()]), erlang:halt(0)."
+    ]),
+    [Pid, Suffix] = binary:split(string:trim(Output), <<" ">>),
+    {Pid, Suffix}.
+
+%% Run `oaspec Arguments...` in a new Erlang VM with Directory as its
+%% working directory, and return {ExitStatus, Output} with stderr merged
+%% into stdout. The CLI halts the VM on failure, so it cannot run in the
+%% test VM itself. The new VM gets the project's compiled modules.
+-spec run_oaspec(binary(), list(binary())) -> {integer(), binary()}.
+run_oaspec(Directory, Arguments) ->
+    run_erl(Directory, [
+        "-eval",
+        "{ok, _} = application:ensure_all_started(oaspec), oaspec:main(), erlang:halt(0).",
+        "-extra" | [unicode:characters_to_list(A) || A <- Arguments]
+    ]).
+
+%% Run `erl -noshell` with the project's compiled modules on the code path
+%% and Arguments after them, in Directory, and return {ExitStatus, Output}.
+run_erl(Directory, Arguments) ->
+    Erl = os:find_executable("erl"),
+    Paths = [filename:absname(P) || P <- code:get_path(),
+                                    string:find(P, "build") =/= nomatch],
+    Args = ["-noshell" | lists:append([["-pa", P] || P <- Paths])] ++ Arguments,
+    Port = open_port({spawn_executable, Erl},
+                     [{args, Args}, {cd, unicode:characters_to_list(Directory)},
+                      exit_status, stderr_to_stdout, binary, use_stdio, hide]),
+    collect_output(Port, []).
+
+collect_output(Port, Acc) ->
+    receive
+        {Port, {data, Data}} -> collect_output(Port, [Data | Acc]);
+        {Port, {exit_status, Status}} ->
+            {Status, iolist_to_binary(lists:reverse(Acc))}
     end.
