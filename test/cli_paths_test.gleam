@@ -62,6 +62,11 @@ pub fn resolved_path_entries_omit_inactive_output_for_client_mode_test() {
   ])
 }
 
+pub fn resolve_path_from_cwd_preserves_windows_backslash_drive_paths_test() {
+  cli.resolve_path_from_cwd("C:\\repo\\oaspec.yaml", "/work/project")
+  |> should.equal("C:\\repo\\oaspec.yaml")
+}
+
 // `oaspec generate --check` names its scratch directory with this suffix.
 // Two oaspec processes running at the same time must not share one, so the
 // suffix starts with the OS process id and ends with a counter.
