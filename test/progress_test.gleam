@@ -16,8 +16,11 @@
 //// depends on uptime.
 
 import gleam/list
+import gleam/string
 import gleeunit/should
+import oaspec/internal/openapi/parser
 import oaspec/internal/progress
+import simplifile
 
 pub fn noop_swallows_events_test() {
   let reporter = progress.noop()
@@ -143,6 +146,33 @@ pub fn timed_stage_emits_starting_and_completed_events_test() {
       Nil
     }
   }
+}
+
+pub fn parse_file_reports_the_size_of_a_large_spec_in_mib_test() {
+  // 2.5 MiB of trailing whitespace after a minimal JSON spec.
+  let path = "build/test-scratch/progress_large.json"
+  let assert Ok(Nil) = simplifile.create_directory_all("build/test-scratch")
+  let content =
+    "{\"openapi\":\"3.0.0\",\"info\":{\"title\":\"x\",\"version\":\"1\"},\"paths\":{}}"
+    <> string.repeat(" ", 5 * 512 * 1024)
+  let assert Ok(Nil) = simplifile.write(path, content)
+  let key = "progress_test_parse_file_size"
+  pdict_put(key, [])
+  let reporter =
+    progress.from_fn(fn(msg) {
+      let prev = case pdict_get(key) {
+        Ok(v) -> v
+        Error(Nil) -> []
+      }
+      pdict_put(key, [msg, ..prev])
+      Nil
+    })
+  let assert Ok(_) =
+    parser.parse_file_with_progress_and_locations(path, reporter)
+  let _ignored_delete = simplifile.delete(path)
+  let assert Ok(events) = pdict_get(key)
+  list.any(events, string.starts_with(_, "read " <> path <> " (2 MiB, took "))
+  |> should.be_true()
 }
 
 @external(erlang, "erlang", "put")

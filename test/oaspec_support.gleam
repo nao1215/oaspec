@@ -3817,6 +3817,38 @@ components:
   string.contains(ref, "#/components/schemas/") |> should.be_true()
 }
 
+pub fn hoist_name_collision_counts_up_past_a_taken_suffix_case() {
+  // PetAddress and PetAddress2 are both taken, so the hoisted schema
+  // gets the next suffix.
+  let yaml =
+    "
+openapi: 3.0.3
+info:
+  title: Test
+  version: 1.0.0
+paths: {}
+components:
+  schemas:
+    Pet:
+      type: object
+      properties:
+        address:
+          type: object
+          properties:
+            street: { type: string }
+    PetAddress:
+      type: object
+    PetAddress2:
+      type: object
+"
+  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Some(components) = hoist.hoist(spec).components
+  let assert Ok(openapi.Inline(openapi.ObjectSchema(properties: props, ..))) =
+    dict.get(components.schemas, "Pet")
+  let assert Ok(openapi.Reference(ref: ref, ..)) = dict.get(props, "address")
+  ref |> should.equal("#/components/schemas/PetAddress3")
+}
+
 pub fn hoist_case_normalized_name_collision_case() {
   let yaml =
     "
@@ -6387,6 +6419,58 @@ components:
   list.length(branches) |> should.equal(2)
   // Nullability must be detected from the sibling type field.
   meta.nullable |> should.be_true()
+}
+
+pub fn oneof_without_null_branch_is_not_nullable_case() {
+  let yaml =
+    "
+openapi: 3.1.0
+info:
+  title: T
+  version: 1.0.0
+paths: {}
+components:
+  schemas:
+    Value:
+      oneOf:
+        - type: string
+        - type: integer
+"
+  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Some(components) = spec.components
+  let assert Ok(openapi.Inline(openapi.OneOfSchema(metadata: meta, ..))) =
+    dict.get(components.schemas, "Value")
+  meta.nullable |> should.be_false()
+}
+
+pub fn parameter_without_allow_reserved_defaults_to_false_case() {
+  // The placeholder name also covers the last letter and digit of each
+  // range a name may use: z, Z and 9.
+  let yaml =
+    "
+openapi: 3.0.3
+info:
+  title: T
+  version: 1.0.0
+paths:
+  /a/{z9Z_-}:
+    get:
+      operationId: getA
+      parameters:
+        - name: z9Z_-
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: ok
+"
+  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(openapi.Value(item)) = dict.get(spec.paths, "/a/{z9Z_-}")
+  let assert Some(operation) = item.get
+  let assert [openapi.Value(parameter)] = operation.parameters
+  parameter.allow_reserved |> should.be_false()
 }
 
 pub fn openapi_31_anyof_with_sibling_null_type_parses_case() {
