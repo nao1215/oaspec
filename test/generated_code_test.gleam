@@ -315,6 +315,16 @@ pub fn guards_check_a_one_sided_numeric_bound_test() {
   |> should.be_true()
   string.contains(guards, "pub fn validate_rec_n_range(value: Float)")
   |> should.be_true()
+  // The composite validators call them.
+  string.contains(
+    guards,
+    "  let errors = case validate_top_root_exclusive_range(value) {",
+  )
+  |> should.be_true()
+  string.contains(guards, "  let errors = case validate_rec_i_range(value.i) {")
+  |> should.be_true()
+  string.contains(guards, "  let errors = case validate_rec_n_range(value.n) {")
+  |> should.be_true()
 }
 
 pub fn guards_unwrap_a_nullable_schema_test() {
@@ -337,16 +347,18 @@ pub fn guards_unwrap_a_nullable_schema_test() {
 }
 
 pub fn guards_of_a_multiple_of_number_import_float_test() {
-  guards_31(
-    "components:
+  let guards =
+    guards_31(
+      "components:
   schemas:
     Step:
       type: number
       multipleOf: 0.5
 ",
-  )
-  |> string.contains("import gleam/float\n")
-  |> should.be_true()
+    )
+  string.contains(guards, "import gleam/float\n") |> should.be_true()
+  // Nothing here checks a string length.
+  string.contains(guards, "import gleam/string\n") |> should.be_false()
 }
 
 pub fn router_of_a_boolean_array_path_parameter_imports_list_test() {
@@ -582,4 +594,41 @@ components:
 ",
   )
   |> should.equal(Error(Nil))
+}
+
+pub fn client_sends_a_deep_object_array_of_objects_as_json_test() {
+  generated_for(
+    spec(
+      "  /deep:
+    get:
+      operationId: getDeep
+      parameters:
+        - name: filter
+          in: query
+          style: deepObject
+          explode: true
+          required: true
+          schema:
+            type: object
+            required: [tags]
+            properties:
+              tags:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    a: { type: string }
+      responses:
+        '204':
+          description: ok
+",
+      "",
+    ),
+    config.Client,
+    "client.gleam",
+  )
+  |> string.contains(
+    "[#(\"filter[tags]\", json.to_string(json.array(v_inner, encode.encode_get_deep_param_filter_tags_item_json))), ..query]",
+  )
+  |> should.be_true()
 }
