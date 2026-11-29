@@ -575,8 +575,6 @@ type ConstraintTypes {
   ConstraintTypes(
     has_string: Bool,
     has_regexp: Bool,
-    has_integer: Bool,
-    has_float: Bool,
     has_list: Bool,
     has_float_multiple_of: Bool,
     has_dict: Bool,
@@ -590,7 +588,7 @@ fn collect_constraint_types(
 ) -> ConstraintTypes {
   list.fold(
     schemas,
-    ConstraintTypes(False, False, False, False, False, False, False),
+    ConstraintTypes(False, False, False, False, False),
     fn(acc, entry) {
       let #(_name, schema_ref) = entry
       collect_schema_constraint_types(acc, schema_ref, ctx, set.new())
@@ -650,28 +648,10 @@ fn collect_schema_constraint_types_inner(
           }
         }
       }
-    Ok(IntegerSchema(minimum: Some(_), ..))
-    | Ok(IntegerSchema(maximum: Some(_), ..))
-    | Ok(IntegerSchema(exclusive_minimum: Some(_), ..))
-    | Ok(IntegerSchema(exclusive_maximum: Some(_), ..))
-    | Ok(IntegerSchema(multiple_of: Some(_), ..)) ->
-      ConstraintTypes(..acc, has_integer: True)
-    // A NumberSchema with both `minimum` and
-    // `multipleOf` declared was hitting the range arm first (because
-    // pattern arms are tried top-down), which left
-    // `has_float_multiple_of` False — the resulting `guards.gleam`
-    // emitted `float.truncate` / `int.to_float` calls without the
-    // matching `gleam/float` / `gleam/int` imports. Putting the
-    // multipleOf arm first ensures both flags fire whenever
-    // `multiple_of` is Some, regardless of which other constraints
-    // happen to be present.
+    // Integer and number bounds need no import of their own. A number
+    // `multipleOf` check calls `float.truncate` and `int.to_float`.
     Ok(NumberSchema(multiple_of: Some(_), ..)) ->
-      ConstraintTypes(..acc, has_float: True, has_float_multiple_of: True)
-    Ok(NumberSchema(minimum: Some(_), ..))
-    | Ok(NumberSchema(maximum: Some(_), ..))
-    | Ok(NumberSchema(exclusive_minimum: Some(_), ..))
-    | Ok(NumberSchema(exclusive_maximum: Some(_), ..)) ->
-      ConstraintTypes(..acc, has_float: True)
+      ConstraintTypes(..acc, has_float_multiple_of: True)
     Ok(ArraySchema(min_items: Some(_), ..))
     | Ok(ArraySchema(max_items: Some(_), ..))
     | Ok(ArraySchema(unique_items: True, ..)) ->
