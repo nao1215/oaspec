@@ -845,7 +845,7 @@ fn run_check(files: List(context.GeneratedFile), cfg: config.Config) -> Nil {
 fn format_resolved_content(
   resolved: List(#(String, String)),
 ) -> Result(List(#(String, String)), CheckFormatError) {
-  let temp_dir = filepath.join(temp_dir(), "oaspec_check_" <> unique_id())
+  let temp_dir = filepath.join(temp_dir(), "oaspec_check_" <> unique_suffix())
   use _ <- result.try(
     simplifile.create_directory_all(temp_dir)
     |> result.map_error(ScratchFileFailed(
@@ -919,17 +919,10 @@ fn check_format_error_to_string(error: CheckFormatError) -> String {
 @external(erlang, "oaspec_ffi", "temp_dir")
 fn temp_dir() -> String
 
-/// Generate a unique ID string for temp directories.
-@external(erlang, "erlang", "unique_integer")
-fn unique_integer() -> Int
-
-fn unique_id() -> String {
-  let integer_value = unique_integer()
-  case integer_value < 0 {
-    True -> "n" <> int.to_string(-integer_value)
-    False -> int.to_string(integer_value)
-  }
-}
+/// A name part that no other call in this or any other oaspec process
+/// returns: the OS process id and a counter of this VM.
+@external(erlang, "oaspec_ffi", "unique_suffix")
+fn unique_suffix() -> String
 
 /// Execute the validation-only pipeline. With a multi-target
 /// config, every target is validated against the same parsed spec

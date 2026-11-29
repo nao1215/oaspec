@@ -1,3 +1,5 @@
+import gleam/int
+import gleam/string
 import gleeunit/should
 import oaspec/config
 import oaspec/internal/cli
@@ -59,3 +61,31 @@ pub fn resolved_path_entries_omit_inactive_output_for_client_mode_test() {
     #("output.client", "/work/project/gen/api"),
   ])
 }
+
+// `oaspec generate --check` names its scratch directory with this suffix.
+// Two oaspec processes running at the same time must not share one, so the
+// suffix starts with the OS process id and ends with a counter.
+pub fn unique_suffix_differs_between_vms_test() {
+  let here = unique_suffix()
+  let #(there_pid, there) = unique_suffix_in_new_vm()
+  assert_pid_and_counter(here, os_pid())
+  assert_pid_and_counter(there, there_pid)
+  should.not_equal(os_pid(), there_pid)
+  should.not_equal(here, unique_suffix())
+}
+
+fn assert_pid_and_counter(suffix: String, pid: String) -> Nil {
+  let assert Ok(#(prefix, counter)) = string.split_once(suffix, "_")
+  prefix |> should.equal(pid)
+  let assert Ok(n) = int.parse(counter)
+  should.be_true(n > 0)
+}
+
+@external(erlang, "oaspec_ffi", "unique_suffix")
+fn unique_suffix() -> String
+
+@external(erlang, "oaspec_test_helpers_ffi", "os_pid")
+fn os_pid() -> String
+
+@external(erlang, "oaspec_test_helpers_ffi", "unique_suffix_in_new_vm")
+fn unique_suffix_in_new_vm() -> #(String, String)
