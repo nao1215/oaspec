@@ -15,6 +15,7 @@ pub fn hoist_and_dedup_test() {
   let _ = support.hoist_response_inline_object_case()
   let _ = support.hoist_idempotent_case()
   let _ = support.hoist_name_collision_case()
+  let _ = support.hoist_name_collision_counts_up_past_a_taken_suffix_case()
   let _ = support.hoist_case_normalized_name_collision_case()
   let _ = support.dedup_resolves_request_param_field_name_collision_case()
   let _ = support.dedup_param_field_names_reserves_body_label_case()

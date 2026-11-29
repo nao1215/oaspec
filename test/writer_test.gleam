@@ -142,7 +142,9 @@ pub fn error_to_string_file_write_error_test() {
 // instead of only through the CLI suite.
 // ===================================================================
 
-const writer_test_root = "/tmp/oaspec_writer_test"
+// Under the project's build directory, not /tmp, so that copies of the
+// project tested at the same time (as metamon does) do not share it.
+const writer_test_root = "build/test-scratch/writer"
 
 fn writer_test_config(
   mode: config.GenerateMode,

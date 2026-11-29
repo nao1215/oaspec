@@ -673,6 +673,27 @@ pub fn filter_apply_path_glob_keeps_matching_paths_case() {
   kept |> should.equal(["/pets", "/pets/{petId}"])
 }
 
+pub fn filter_apply_keeps_a_path_whose_only_operation_is_not_get_case() {
+  // A path survives the filter when any one of its eight methods does,
+  // not only `get`.
+  ["post", "put", "delete", "patch", "head", "options", "trace"]
+  |> list.each(fn(method) {
+    let yaml =
+      "openapi: 3.0.0\n"
+      <> "info:\n  title: x\n  version: '1.0'\n"
+      <> "paths:\n  /x:\n    "
+      <> method
+      <> ":\n      operationId: only_"
+      <> method
+      <> "\n      responses:\n        '204':\n          description: ok\n"
+    let assert Ok(unresolved) = parser.parse_string(yaml)
+    let assert Ok(resolved) = resolve.resolve(unresolved)
+    filter.apply(resolved, config.Include(tags: [], paths: ["/x"]))
+    |> fn(s) { dict.keys(s.paths) }
+    |> should.equal(["/x"])
+  })
+}
+
 pub fn filter_apply_unknown_path_drops_everything_case() {
   let assert Ok(unresolved) = parser.parse_file("test/fixtures/petstore.yaml")
   let assert Ok(resolved) = resolve.resolve(unresolved)
@@ -3796,6 +3817,38 @@ components:
   string.contains(ref, "#/components/schemas/") |> should.be_true()
 }
 
+pub fn hoist_name_collision_counts_up_past_a_taken_suffix_case() {
+  // PetAddress and PetAddress2 are both taken, so the hoisted schema
+  // gets the next suffix.
+  let yaml =
+    "
+openapi: 3.0.3
+info:
+  title: Test
+  version: 1.0.0
+paths: {}
+components:
+  schemas:
+    Pet:
+      type: object
+      properties:
+        address:
+          type: object
+          properties:
+            street: { type: string }
+    PetAddress:
+      type: object
+    PetAddress2:
+      type: object
+"
+  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Some(components) = hoist.hoist(spec).components
+  let assert Ok(openapi.Inline(openapi.ObjectSchema(properties: props, ..))) =
+    dict.get(components.schemas, "Pet")
+  let assert Ok(openapi.Reference(ref: ref, ..)) = dict.get(props, "address")
+  ref |> should.equal("#/components/schemas/PetAddress3")
+}
+
 pub fn hoist_case_normalized_name_collision_case() {
   let yaml =
     "
@@ -6368,6 +6421,58 @@ components:
   meta.nullable |> should.be_true()
 }
 
+pub fn oneof_without_null_branch_is_not_nullable_case() {
+  let yaml =
+    "
+openapi: 3.1.0
+info:
+  title: T
+  version: 1.0.0
+paths: {}
+components:
+  schemas:
+    Value:
+      oneOf:
+        - type: string
+        - type: integer
+"
+  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Some(components) = spec.components
+  let assert Ok(openapi.Inline(openapi.OneOfSchema(metadata: meta, ..))) =
+    dict.get(components.schemas, "Value")
+  meta.nullable |> should.be_false()
+}
+
+pub fn parameter_without_allow_reserved_defaults_to_false_case() {
+  // The placeholder name also covers the last letter and digit of each
+  // range a name may use: z, Z and 9.
+  let yaml =
+    "
+openapi: 3.0.3
+info:
+  title: T
+  version: 1.0.0
+paths:
+  /a/{z9Z_-}:
+    get:
+      operationId: getA
+      parameters:
+        - name: z9Z_-
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: ok
+"
+  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(openapi.Value(item)) = dict.get(spec.paths, "/a/{z9Z_-}")
+  let assert Some(operation) = item.get
+  let assert [openapi.Value(parameter)] = operation.parameters
+  parameter.allow_reserved |> should.be_false()
+}
+
 pub fn openapi_31_anyof_with_sibling_null_type_parses_case() {
   // Same pattern but with anyOf instead of oneOf.
   let yaml =
@@ -7989,7 +8094,7 @@ paths:
 pub fn status_code_range_pattern_case() {
   // Range codes must produce valid Gleam patterns, not raw "2XX"
   http.status_code_to_int_pattern(openapi.StatusRange(2))
-  |> should.not_equal("2XX")
+  |> should.equal("status if status >= 200 && status <= 299")
 
   // Exact codes still work
   http.status_code_to_int_pattern(openapi.Status(200))
@@ -7998,6 +8103,31 @@ pub fn status_code_range_pattern_case() {
   // Default is wildcard
   http.status_code_to_int_pattern(openapi.DefaultStatus)
   |> should.equal("_")
+}
+
+/// A range code stands for its first status in a generated response, and
+/// sorts after every exact code and before the default.
+pub fn status_code_range_literal_and_order_case() {
+  http.status_code_to_int_literal(openapi.StatusRange(4))
+  |> should.equal("400")
+  http.sort_response_entries([
+    #(openapi.DefaultStatus, "default"),
+    #(openapi.StatusRange(5), "5XX"),
+    #(openapi.StatusRange(2), "2XX"),
+    #(openapi.Status(599), "599"),
+    #(openapi.Status(100), "100"),
+  ])
+  |> list.map(fn(entry) { entry.1 })
+  |> should.equal(["100", "599", "2XX", "5XX", "default"])
+}
+
+/// The integer path accepts exactly 100 to 599, like the string path.
+pub fn http_status_from_int_bounds_case() {
+  http.http_status_from_int(99) |> should.equal(Error(Nil))
+  http.http_status_from_int(100) |> should.equal(Ok(openapi.Status(100)))
+  http.http_status_from_int(599) |> should.equal(Ok(openapi.Status(599)))
+  http.http_status_from_int(600) |> should.equal(Error(Nil))
+  http.parse_status_code("100") |> should.equal(Ok(openapi.Status(100)))
 }
 
 /// status_code_suffix must handle range codes.
@@ -16835,7 +16965,8 @@ pub fn guard_schema_has_validator_nonexistent_case() {
 /// Config load should parse validate field from YAML.
 pub fn config_validate_field_case() {
   let yaml_content = "input: test.yaml\npackage: api\nvalidate: true\n"
-  let temp_path = "/tmp/oaspec_validate_test.yaml"
+  let temp_path = "build/test-scratch/validate_test.yaml"
+  let assert Ok(Nil) = simplifile.create_directory_all("build/test-scratch")
   let assert Ok(Nil) = simplifile.write(temp_path, yaml_content)
   let assert Ok(cfg) = config.load(temp_path)
   cfg.validate |> should.be_true()
@@ -16849,7 +16980,8 @@ pub fn config_validate_field_case() {
 /// still win — covered by `config_validate_default_client_test`.
 pub fn config_validate_default_when_omitted_case() {
   let yaml_content = "input: test.yaml\npackage: api\n"
-  let temp_path = "/tmp/oaspec_validate_default_test.yaml"
+  let temp_path = "build/test-scratch/validate_default_test.yaml"
+  let assert Ok(Nil) = simplifile.create_directory_all("build/test-scratch")
   let assert Ok(Nil) = simplifile.write(temp_path, yaml_content)
   let assert Ok(cfg) = config.load(temp_path)
   cfg.validate |> should.be_true()
