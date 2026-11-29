@@ -54,6 +54,8 @@ pub fn codegen_core_regressions_test() {
   let _ = support.generated_file_has_target_kind_case()
   let _ = support.response_code_range_2xx_generates_valid_gleam_case()
   let _ = support.status_code_range_pattern_case()
+  let _ = support.status_code_range_literal_and_order_case()
+  let _ = support.http_status_from_int_bounds_case()
   let _ = support.status_code_suffix_range_case()
   let _ = support.status_code_suffix_full_iana_registry_case()
   let _ = support.anyof_generates_union_type_not_string_case()

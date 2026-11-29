@@ -78,6 +78,8 @@ pub fn include_filter_test() {
   let _ = support.config_with_include_round_trip_case()
   let _ = support.filter_apply_empty_filter_returns_spec_unchanged_case()
   let _ = support.filter_apply_path_glob_keeps_matching_paths_case()
+  let _ =
+    support.filter_apply_keeps_a_path_whose_only_operation_is_not_get_case()
   let _ = support.filter_apply_unknown_path_drops_everything_case()
   let _ = support.filter_apply_tag_membership_keeps_tagged_operations_case()
   let _ = support.filter_apply_tags_or_paths_unions_case()

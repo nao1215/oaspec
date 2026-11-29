@@ -673,6 +673,27 @@ pub fn filter_apply_path_glob_keeps_matching_paths_case() {
   kept |> should.equal(["/pets", "/pets/{petId}"])
 }
 
+pub fn filter_apply_keeps_a_path_whose_only_operation_is_not_get_case() {
+  // A path survives the filter when any one of its eight methods does,
+  // not only `get`.
+  ["post", "put", "delete", "patch", "head", "options", "trace"]
+  |> list.each(fn(method) {
+    let yaml =
+      "openapi: 3.0.0\n"
+      <> "info:\n  title: x\n  version: '1.0'\n"
+      <> "paths:\n  /x:\n    "
+      <> method
+      <> ":\n      operationId: only_"
+      <> method
+      <> "\n      responses:\n        '204':\n          description: ok\n"
+    let assert Ok(unresolved) = parser.parse_string(yaml)
+    let assert Ok(resolved) = resolve.resolve(unresolved)
+    filter.apply(resolved, config.Include(tags: [], paths: ["/x"]))
+    |> fn(s) { dict.keys(s.paths) }
+    |> should.equal(["/x"])
+  })
+}
+
 pub fn filter_apply_unknown_path_drops_everything_case() {
   let assert Ok(unresolved) = parser.parse_file("test/fixtures/petstore.yaml")
   let assert Ok(resolved) = resolve.resolve(unresolved)
@@ -7989,7 +8010,7 @@ paths:
 pub fn status_code_range_pattern_case() {
   // Range codes must produce valid Gleam patterns, not raw "2XX"
   http.status_code_to_int_pattern(openapi.StatusRange(2))
-  |> should.not_equal("2XX")
+  |> should.equal("status if status >= 200 && status <= 299")
 
   // Exact codes still work
   http.status_code_to_int_pattern(openapi.Status(200))
@@ -7998,6 +8019,31 @@ pub fn status_code_range_pattern_case() {
   // Default is wildcard
   http.status_code_to_int_pattern(openapi.DefaultStatus)
   |> should.equal("_")
+}
+
+/// A range code stands for its first status in a generated response, and
+/// sorts after every exact code and before the default.
+pub fn status_code_range_literal_and_order_case() {
+  http.status_code_to_int_literal(openapi.StatusRange(4))
+  |> should.equal("400")
+  http.sort_response_entries([
+    #(openapi.DefaultStatus, "default"),
+    #(openapi.StatusRange(5), "5XX"),
+    #(openapi.StatusRange(2), "2XX"),
+    #(openapi.Status(599), "599"),
+    #(openapi.Status(100), "100"),
+  ])
+  |> list.map(fn(entry) { entry.1 })
+  |> should.equal(["100", "599", "2XX", "5XX", "default"])
+}
+
+/// The integer path accepts exactly 100 to 599, like the string path.
+pub fn http_status_from_int_bounds_case() {
+  http.http_status_from_int(99) |> should.equal(Error(Nil))
+  http.http_status_from_int(100) |> should.equal(Ok(openapi.Status(100)))
+  http.http_status_from_int(599) |> should.equal(Ok(openapi.Status(599)))
+  http.http_status_from_int(600) |> should.equal(Error(Nil))
+  http.parse_status_code("100") |> should.equal(Ok(openapi.Status(100)))
 }
 
 /// status_code_suffix must handle range codes.
