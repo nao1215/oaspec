@@ -1,7 +1,10 @@
+import gleam/dict
 import gleam/list
+import gleam/option
 import gleam/string
 import gleeunit/should
 import oaspec/internal/openapi/parser
+import oaspec/openapi
 import oaspec_support as support
 
 pub fn parser_smoke_test() {
@@ -259,4 +262,37 @@ paths:
 "
   let assert Error(d) = parser.parse_string(yaml)
   d.code |> should.equal("missing_field")
+}
+
+pub fn parse_string_reads_a_top_level_array_as_json_test() {
+  // A document that starts with `[` goes to the JSON parser, which points
+  // at the first character for the missing `openapi` field.
+  let assert Error(d) = parser.parse_string("[1, 2]")
+  #(d.code, d.source_loc, d.message)
+  |> should.equal(#(
+    "missing_field",
+    openapi.SourceLoc(1, 1),
+    "Missing required field: openapi",
+  ))
+}
+
+pub fn duplicate_security_scheme_names_keep_the_last_test() {
+  // Only components.responses rejects a repeated name; the other
+  // components sections, securitySchemes among them, keep the last entry.
+  let assert Ok(spec) =
+    parser.parse_string(
+      "openapi: 3.0.0
+info: { title: T, version: '1' }
+paths: {}
+components:
+  securitySchemes:
+    k: { type: http, scheme: basic }
+    k: { type: http, scheme: bearer }
+",
+    )
+  let assert option.Some(components) = spec.components
+  dict.to_list(components.security_schemes)
+  |> should.equal([
+    #("k", openapi.Value(openapi.HttpScheme("bearer", option.None))),
+  ])
 }
