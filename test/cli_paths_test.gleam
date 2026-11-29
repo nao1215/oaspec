@@ -59,3 +59,18 @@ pub fn resolved_path_entries_omit_inactive_output_for_client_mode_test() {
     #("output.client", "/work/project/gen/api"),
   ])
 }
+
+// `oaspec generate --check` names its scratch directory with this suffix.
+// Two oaspec processes running at the same time must not share one.
+pub fn unique_suffix_differs_between_vms_test() {
+  let here = unique_suffix()
+  let there = unique_suffix_in_new_vm()
+  should.not_equal(here, there)
+  should.not_equal(here, unique_suffix())
+}
+
+@external(erlang, "oaspec_ffi", "unique_suffix")
+fn unique_suffix() -> String
+
+@external(erlang, "oaspec_test_helpers_ffi", "unique_suffix_in_new_vm")
+fn unique_suffix_in_new_vm() -> String

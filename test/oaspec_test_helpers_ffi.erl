@@ -5,7 +5,7 @@
 %% gets isolated state without plumbing a `Subject` through the function
 %% under test.
 
--export([pdict_get/1, pdict_reset/1, capture_panic/1]).
+-export([pdict_get/1, pdict_reset/1, capture_panic/1, unique_suffix_in_new_vm/0]).
 
 %% Wrap erlang:get/1 so the Gleam side sees `Result(value, Nil)`.
 %% Returning a Result keeps the call site free of dynamic-typing
@@ -48,4 +48,19 @@ capture_panic(Thunk) ->
         exit:Exit ->
             Bin = unicode:characters_to_binary(io_lib:format("~p", [Exit])),
             {true, Bin}
+    end.
+
+%% Call oaspec_ffi:unique_suffix/0 in a second Erlang VM, started with the
+%% code path of this one, and return what it returned. A test compares it
+%% with the value from this VM, as two concurrent oaspec runs would.
+-spec unique_suffix_in_new_vm() -> binary().
+unique_suffix_in_new_vm() ->
+    {ok, Peer, _Node} = peer:start_link(#{
+        connection => standard_io,
+        args => lists:append([["-pa", Dir] || Dir <- code:get_path()])
+    }),
+    try
+        peer:call(Peer, oaspec_ffi, unique_suffix, [])
+    after
+        peer:stop(Peer)
     end.

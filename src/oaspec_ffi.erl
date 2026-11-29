@@ -5,7 +5,8 @@
     is_stdout_tty/0,
     no_color_set/0,
     monotonic_ms/0,
-    temp_dir/0
+    temp_dir/0,
+    unique_suffix/0
 ]).
 
 %% Find an executable on PATH. Returns {ok, Path} or {error, nil}.
@@ -87,3 +88,12 @@ temp_dir([]) ->
         {unix, _} -> <<"/tmp">>;
         _ -> <<".">>
     end.
+
+%% "<os pid>_<n>": unique within this VM by the counter, and across VMs
+%% running at the same time by the OS process id. A counter alone repeats
+%% across VMs, which start it from nearly the same value.
+-spec unique_suffix() -> binary().
+unique_suffix() ->
+    unicode:characters_to_binary(
+        [os:getpid(), "_", integer_to_list(erlang:unique_integer([positive]))]
+    ).
