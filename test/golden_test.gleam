@@ -163,7 +163,10 @@ fn assert_files_golden(
 fn format_generated_files(
   files: List(context.GeneratedFile),
 ) -> List(context.GeneratedFile) {
-  let temp_dir = "/tmp/oaspec_golden_test"
+  // Under the project's build directory, not /tmp: metamon runs the suite in
+  // several copies of the project at once, and a shared directory let one
+  // copy format and read back the files another copy wrote.
+  let temp_dir = "build/test-scratch/golden"
   // best-effort cleanup of any stale temp dir from previous runs
   let _ignored_delete = simplifile.delete(temp_dir)
   let assert Ok(Nil) = simplifile.create_directory_all(temp_dir)

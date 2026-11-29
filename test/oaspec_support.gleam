@@ -16835,7 +16835,8 @@ pub fn guard_schema_has_validator_nonexistent_case() {
 /// Config load should parse validate field from YAML.
 pub fn config_validate_field_case() {
   let yaml_content = "input: test.yaml\npackage: api\nvalidate: true\n"
-  let temp_path = "/tmp/oaspec_validate_test.yaml"
+  let temp_path = "build/test-scratch/validate_test.yaml"
+  let assert Ok(Nil) = simplifile.create_directory_all("build/test-scratch")
   let assert Ok(Nil) = simplifile.write(temp_path, yaml_content)
   let assert Ok(cfg) = config.load(temp_path)
   cfg.validate |> should.be_true()
@@ -16849,7 +16850,8 @@ pub fn config_validate_field_case() {
 /// still win — covered by `config_validate_default_client_test`.
 pub fn config_validate_default_when_omitted_case() {
   let yaml_content = "input: test.yaml\npackage: api\n"
-  let temp_path = "/tmp/oaspec_validate_default_test.yaml"
+  let temp_path = "build/test-scratch/validate_default_test.yaml"
+  let assert Ok(Nil) = simplifile.create_directory_all("build/test-scratch")
   let assert Ok(Nil) = simplifile.write(temp_path, yaml_content)
   let assert Ok(cfg) = config.load(temp_path)
   cfg.validate |> should.be_true()
