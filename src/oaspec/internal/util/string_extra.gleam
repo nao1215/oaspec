@@ -59,13 +59,22 @@ pub fn to_string(sb: StringTree) -> String {
   string_tree.to_string(sb)
 }
 
-/// Wrap a string in Gleam doc comment style.
+/// Wrap a string in Gleam doc comment style. Blank lines become a bare
+/// `///` and trailing whitespace is dropped, because `gleam format`
+/// leaves whitespace at the end of a comment line in place.
 pub fn doc_comment(sb: StringTree, text: String) -> StringTree {
   case text {
     "" -> sb
     _ -> {
       let lines = string.split(text, "\n")
-      list.fold(lines, sb, fn(sb, l) { sb |> line("/// " <> l) })
+      list.fold(lines, sb, fn(sb, l) { sb |> line(doc_line(l)) })
     }
+  }
+}
+
+fn doc_line(text: String) -> String {
+  case string.trim_end(text) {
+    "" -> "///"
+    trimmed -> "/// " <> trimmed
   }
 }

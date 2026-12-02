@@ -1,0 +1,232 @@
+// Public API of oaspec, from `gleam export package-interface`.
+// Regenerate with `python3 scripts/public_api.py update` and review the diff:
+// a removed or changed line breaks callers, and so does a new constructor.
+
+module oaspec
+  type GenerateError
+    InvalidSpec(errors: List(oaspec/openapi.Diagnostic))
+    InvalidConfig(error: oaspec/config.ConfigError)
+  type Generated
+    Generated(files: List(GeneratedFile), warnings: List(oaspec/openapi.Diagnostic))
+  type GeneratedFile
+    GeneratedFile(path: String, content: String, write_mode: WriteMode)
+  type WriteError
+    CannotCreateDirectory(path: String, reason: simplifile.FileError)
+    CannotWriteFile(path: String, reason: simplifile.FileError)
+  type WriteMode
+    Overwrite
+    SkipIfExists
+  fn generate(from: oaspec/openapi.OpenApiSpec(oaspec/openapi.Unresolved), with: oaspec/config.Config) -> Result(Generated, GenerateError)
+  fn main() -> Nil
+  fn parse_file(String) -> Result(oaspec/openapi.OpenApiSpec(oaspec/openapi.Unresolved), oaspec/openapi.Diagnostic)
+  fn parse_string(String) -> Result(oaspec/openapi.OpenApiSpec(oaspec/openapi.Unresolved), oaspec/openapi.Diagnostic)
+  fn resolve(oaspec/openapi.OpenApiSpec(oaspec/openapi.Unresolved)) -> Result(oaspec/openapi.OpenApiSpec(oaspec/openapi.Resolved), oaspec/openapi.Diagnostic)
+  fn validate(from: oaspec/openapi.OpenApiSpec(oaspec/openapi.Unresolved), with: oaspec/config.Config) -> Result(List(oaspec/openapi.Diagnostic), GenerateError)
+  fn write(Generated) -> Result(List(String), WriteError)
+
+module oaspec/config
+  type Config
+    Config(input: String, output_server: String, output_client: String, package: String, mode: GenerateMode, validate: Bool, include: Include, handler_layout: HandlerLayout)
+  type ConfigError
+    FileNotFound(path: String)
+    CannotReadFile(path: String, reason: simplifile.FileError)
+    InvalidYaml(detail: String)
+    MissingField(field: String)
+    InvalidValue(field: String, detail: String)
+  type GenerateMode
+    Server
+    Client
+    Both
+  type HandlerLayout
+    SingleFile
+    PerOperation
+  type Include
+    Include(tags: List(String), paths: List(String))
+  fn error_to_string(ConfigError) -> String
+  fn load(String) -> Result(Config, ConfigError)
+  fn load_all(String) -> Result(List(Config), ConfigError)
+
+module oaspec/openapi
+  type AdditionalProperties
+    Forbidden
+    Untyped
+    Typed(SchemaRef)
+    Unspecified
+  type Callback(a)
+    Callback(entries: gleam/dict.Dict(String, RefOr(PathItem(a))))
+  type Components(a)
+    Components(schemas: gleam/dict.Dict(String, SchemaRef), parameters: gleam/dict.Dict(String, RefOr(Parameter(a))), request_bodies: gleam/dict.Dict(String, RefOr(RequestBody(a))), responses: gleam/dict.Dict(String, RefOr(Response(a))), security_schemes: gleam/dict.Dict(String, RefOr(SecurityScheme)), path_items: gleam/dict.Dict(String, RefOr(PathItem(a))), headers: gleam/dict.Dict(String, Header), examples: gleam/dict.Dict(String, JsonValue), links: gleam/dict.Dict(String, Link), callbacks: gleam/dict.Dict(String, RefOr(Callback(a))))
+  type Contact
+    Contact(name: gleam/option.Option(String), url: gleam/option.Option(String), email: gleam/option.Option(String))
+  type Diagnostic
+    Diagnostic(code: String, phase: Phase, severity: Severity, target: Target, pointer: String, source_loc: SourceLoc, message: String, hint: gleam/option.Option(String))
+  type Discriminator
+    Discriminator(property_name: String, mapping: gleam/dict.Dict(String, String))
+  type Encoding
+    Encoding(content_type: gleam/option.Option(String), style: gleam/option.Option(ParameterStyle), explode: gleam/option.Option(Bool))
+  type ExternalDoc
+    ExternalDoc(url: String, description: gleam/option.Option(String))
+  type Header
+    Header(description: gleam/option.Option(String), required: Bool, schema: gleam/option.Option(SchemaRef))
+  type HttpStatusCode
+    Status(Int)
+    StatusRange(Int)
+    DefaultStatus
+  type Info
+    Info(title: String, description: gleam/option.Option(String), version: String, summary: gleam/option.Option(String), terms_of_service: gleam/option.Option(String), contact: gleam/option.Option(Contact), license: gleam/option.Option(License))
+  type JsonValue
+    JsonNull
+    JsonBool(Bool)
+    JsonInt(Int)
+    JsonFloat(Float)
+    JsonString(String)
+    JsonArray(List(JsonValue))
+    JsonObject(gleam/dict.Dict(String, JsonValue))
+  type License
+    License(name: String, url: gleam/option.Option(String))
+  type Link
+    Link(operation_id: gleam/option.Option(String), description: gleam/option.Option(String))
+  type MediaType
+    MediaType(schema: gleam/option.Option(SchemaRef), example: gleam/option.Option(JsonValue), examples: gleam/dict.Dict(String, JsonValue), encoding: gleam/dict.Dict(String, Encoding))
+  type OAuth2Flow
+    OAuth2Flow(authorization_url: gleam/option.Option(String), token_url: gleam/option.Option(String), refresh_url: gleam/option.Option(String), scopes: gleam/dict.Dict(String, String))
+  type OpenApiSpec(a)
+    OpenApiSpec(openapi: String, info: Info, paths: gleam/dict.Dict(String, RefOr(PathItem(a))), components: gleam/option.Option(Components(a)), servers: List(Server), security: List(SecurityRequirement), webhooks: gleam/dict.Dict(String, RefOr(PathItem(a))), tags: List(Tag), external_docs: gleam/option.Option(ExternalDoc), json_schema_dialect: gleam/option.Option(String))
+  type Operation(a)
+    Operation(operation_id: gleam/option.Option(String), summary: gleam/option.Option(String), description: gleam/option.Option(String), tags: List(String), parameters: List(RefOr(Parameter(a))), request_body: gleam/option.Option(RefOr(RequestBody(a))), responses: gleam/dict.Dict(HttpStatusCode, RefOr(Response(a))), deprecated: Bool, security: gleam/option.Option(List(SecurityRequirement)), callbacks: gleam/dict.Dict(String, RefOr(Callback(a))), servers: List(Server), external_docs: gleam/option.Option(ExternalDoc))
+  type OriginKind
+    UserAuthored
+    HoistedProperty(parent: String, property: String)
+    HoistedArrayItem(parent: String)
+    HoistedOneOfVariant(parent: String, index: Int)
+    HoistedAnyOfVariant(parent: String, index: Int)
+    HoistedAllOfPart(parent: String, index: Int)
+    HoistedRequestBody(operation_id: String)
+    HoistedResponse(operation_id: String, status: String)
+    HoistedParameter(operation_id: String, name: String)
+    HoistedAdditionalProperties(parent: String)
+  type Parameter(a)
+    Parameter(name: String, in_: ParameterIn, description: gleam/option.Option(String), required: Bool, payload: ParameterPayload, style: gleam/option.Option(ParameterStyle), explode: gleam/option.Option(Bool), deprecated: Bool, allow_reserved: Bool, examples: gleam/dict.Dict(String, JsonValue))
+  type ParameterIn
+    InPath
+    InQuery
+    InHeader
+    InCookie
+  type ParameterPayload
+    ParameterSchema(SchemaRef)
+    ParameterContent(gleam/dict.Dict(String, MediaType))
+  type ParameterStyle
+    FormStyle
+    SimpleStyle
+    DeepObjectStyle
+    MatrixStyle
+    LabelStyle
+    SpaceDelimitedStyle
+    PipeDelimitedStyle
+  type PathItem(a)
+    PathItem(summary: gleam/option.Option(String), description: gleam/option.Option(String), get: gleam/option.Option(Operation(a)), post: gleam/option.Option(Operation(a)), put: gleam/option.Option(Operation(a)), delete: gleam/option.Option(Operation(a)), patch: gleam/option.Option(Operation(a)), head: gleam/option.Option(Operation(a)), options: gleam/option.Option(Operation(a)), trace: gleam/option.Option(Operation(a)), parameters: List(RefOr(Parameter(a))), servers: List(Server))
+  type Phase
+    PhaseParse
+    PhaseNormalize
+    PhaseResolve
+    PhaseCapabilityCheck
+    PhaseValidate
+    PhaseCodegen
+  type RefOr(a)
+    Ref(String)
+    Value(a)
+  type RequestBody(a)
+    RequestBody(description: gleam/option.Option(String), content: gleam/dict.Dict(String, MediaType), required: Bool)
+  type Resolved
+    Resolved
+  type Response(a)
+    Response(description: gleam/option.Option(String), content: gleam/dict.Dict(String, MediaType), headers: gleam/dict.Dict(String, Header), links: gleam/dict.Dict(String, Link))
+  type SchemaMetadata
+    SchemaMetadata(description: gleam/option.Option(String), nullable: Bool, deprecated: Bool, title: gleam/option.Option(String), read_only: Bool, write_only: Bool, default: gleam/option.Option(JsonValue), example: gleam/option.Option(JsonValue), const_value: gleam/option.Option(JsonValue), raw_type: gleam/option.Option(List(String)), unsupported_keywords: List(String), internal: Bool, provenance: OriginKind)
+  type SchemaObject
+    StringSchema(metadata: SchemaMetadata, format: gleam/option.Option(String), enum_values: List(String), min_length: gleam/option.Option(Int), max_length: gleam/option.Option(Int), pattern: gleam/option.Option(String))
+    IntegerSchema(metadata: SchemaMetadata, format: gleam/option.Option(String), minimum: gleam/option.Option(Int), maximum: gleam/option.Option(Int), exclusive_minimum: gleam/option.Option(Int), exclusive_maximum: gleam/option.Option(Int), multiple_of: gleam/option.Option(Int))
+    NumberSchema(metadata: SchemaMetadata, format: gleam/option.Option(String), minimum: gleam/option.Option(Float), maximum: gleam/option.Option(Float), exclusive_minimum: gleam/option.Option(Float), exclusive_maximum: gleam/option.Option(Float), multiple_of: gleam/option.Option(Float))
+    BooleanSchema(metadata: SchemaMetadata)
+    ArraySchema(metadata: SchemaMetadata, items: SchemaRef, min_items: gleam/option.Option(Int), max_items: gleam/option.Option(Int), unique_items: Bool)
+    ObjectSchema(metadata: SchemaMetadata, properties: gleam/dict.Dict(String, SchemaRef), required: List(String), additional_properties: AdditionalProperties, min_properties: gleam/option.Option(Int), max_properties: gleam/option.Option(Int))
+    AllOfSchema(metadata: SchemaMetadata, schemas: List(SchemaRef))
+    OneOfSchema(metadata: SchemaMetadata, schemas: List(SchemaRef), discriminator: gleam/option.Option(Discriminator))
+    AnyOfSchema(metadata: SchemaMetadata, schemas: List(SchemaRef), discriminator: gleam/option.Option(Discriminator))
+  type SchemaRef
+    Inline(SchemaObject)
+    Reference(ref: String, name: String)
+  type SecurityRequirement
+    SecurityRequirement(schemes: List(SecuritySchemeRef))
+  type SecurityScheme
+    ApiKeyScheme(name: String, in_: SecuritySchemeIn)
+    HttpScheme(scheme: String, bearer_format: gleam/option.Option(String))
+    OAuth2Scheme(description: gleam/option.Option(String), flows: gleam/dict.Dict(String, OAuth2Flow))
+    OpenIdConnectScheme(open_id_connect_url: String, description: gleam/option.Option(String))
+    UnsupportedScheme(scheme_type: String)
+  type SecuritySchemeIn
+    SchemeInHeader
+    SchemeInQuery
+    SchemeInCookie
+  type SecuritySchemeRef
+    SecuritySchemeRef(scheme_name: String, scopes: List(String))
+  type Server
+    Server(url: String, description: gleam/option.Option(String), variables: gleam/dict.Dict(String, ServerVariable))
+  type ServerVariable
+    ServerVariable(default: String, enum_values: List(String), description: gleam/option.Option(String))
+  type Severity
+    SeverityError
+    SeverityWarning
+  type SourceLoc
+    SourceLoc(line: Int, column: Int)
+    NoSourceLoc
+  type Tag
+    Tag(name: String, description: gleam/option.Option(String), external_docs: gleam/option.Option(ExternalDoc))
+  type Target
+    TargetBoth
+    TargetClient
+    TargetServer
+  type Unresolved
+    Unresolved
+  fn diagnostic_to_string(Diagnostic) -> String
+
+module oaspec/transport
+  type Async(a)
+  type Body
+    EmptyBody
+    TextBody(String)
+    BytesBody(BitArray)
+  type Credential
+    ApiKey(scheme_name: String, value: String)
+    BearerToken(scheme_name: String, token: String)
+    BasicAuth(scheme_name: String, value: String)
+    DigestAuth(scheme_name: String, value: String)
+  type Request
+    Request(method: gleam/http.Method, base_url: gleam/option.Option(String), path: String, query: List(#(String, String)), headers: List(#(String, String)), body: Body, security: List(SecurityAlternative))
+  type Response
+    Response(status: Int, headers: List(#(String, String)), body: Body)
+  type SecurityAlternative
+    SecurityAlternative(requirements: List(SecurityRequirement))
+  type SecurityRequirement
+    ApiKeyHeader(scheme_name: String, header_name: String)
+    ApiKeyQuery(scheme_name: String, query_name: String)
+    ApiKeyCookie(scheme_name: String, cookie_name: String)
+    HttpAuthorization(scheme_name: String, prefix: String)
+  type TransportError
+    ConnectionFailed(detail: String)
+    Timeout
+    InvalidBaseUrl(detail: String)
+    TlsFailure(detail: String)
+    Unsupported(detail: String)
+  type alias AsyncSend = fn(Request) -> Async(Result(Response, TransportError))
+  type alias Send = fn(Request) -> Result(Response, TransportError)
+  fn await(async: Async(a), next: fn(a) -> Async(b)) -> Async(b)
+  fn from_callback(register: fn(fn(a) -> Nil) -> Nil) -> Async(a)
+  fn map(async: Async(a), with: fn(a) -> b) -> Async(b)
+  fn map_try(async: Async(Result(a, b)), with: fn(a) -> Result(c, b)) -> Async(Result(c, b))
+  fn resolve(value: a) -> Async(a)
+  fn run(async: Async(a), done: fn(a) -> Nil) -> Nil
+  fn try_await(async: Async(Result(a, b)), next: fn(a) -> Async(Result(c, b))) -> Async(Result(c, b))
+  fn with_base_url(send: fn(Request) -> a, base_url: String) -> fn(Request) -> a
+  fn with_default_headers(send: fn(Request) -> a, headers: List(#(String, String))) -> fn(Request) -> a
+  fn with_security(send: fn(Request) -> a, credentials: List(Credential)) -> fn(Request) -> a

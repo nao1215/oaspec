@@ -217,7 +217,7 @@ pub fn analyze(ctx: Context) -> ClientRequirements {
         let #(_, ref_or) = entry
         case ref_or {
           Value(response) ->
-            list.any(dict.to_list(response.content), fn(ce) {
+            list.any(single_content_entry(response), fn(ce) {
               let #(media_type_name, mt) = ce
               // */* and application/octet-stream responses
               // decode through `bytes_body`, not `dyn_decode`, so they
@@ -420,11 +420,12 @@ pub fn analyze(ctx: Context) -> ClientRequirements {
     || has_form_urlencoded_float
     || has_multipart_float
 
-  // Gate on `mt.schema = Some(_)` so the import-needs analyzer agrees
-  // with `client_response.gleam`'s emission gate. A schema-less
-  // wildcard / octet-stream response falls through to
-  // `empty_body_branch` and never calls `bytes_body(...)`, so emitting
-  // the helper anyway leaves it defined-but-unreferenced.
+  // Gate on `mt.schema = Some(_)` and on a single media type so the
+  // import-needs analyzer agrees with `client_response.gleam`'s
+  // emission gate. A schema-less wildcard / octet-stream response
+  // falls through to `empty_body_branch`, and a response with several
+  // media types is read as text; neither calls `bytes_body(...)`, so
+  // emitting the helper anyway leaves it defined-but-unreferenced.
   let needs_bytes_helper =
     list.any(operations, fn(op) {
       let context.AnalyzedOperation(_, operation, _, _) = op
@@ -432,7 +433,7 @@ pub fn analyze(ctx: Context) -> ClientRequirements {
         let #(_, ref_or) = entry
         case ref_or {
           Value(response) ->
-            list.any(dict.to_list(response.content), fn(ce) {
+            list.any(single_content_entry(response), fn(ce) {
               let #(name, mt) = ce
               case ct_util.from_string(name), mt.schema {
                 ct_util.ApplicationOctetStream, Some(_) -> True
@@ -979,4 +980,16 @@ fn any_operation_has_no_server(ctx: Context) -> Bool {
       _ -> False
     }
   })
+}
+
+/// The response's media type when it declares exactly one. A response
+/// with several media types is decoded as raw text whatever the media
+/// types are, so it never calls `bytes_body` or `dyn_decode`.
+fn single_content_entry(
+  response: openapi.Response(stage),
+) -> List(#(String, openapi.MediaType)) {
+  case dict.to_list(response.content) {
+    [entry] -> [entry]
+    _ -> []
+  }
 }

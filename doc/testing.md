@@ -23,6 +23,11 @@ The test fails if fewer than 50 fixtures qualify, so a broken filter cannot make
 ## Golden files
 
 `test/golden_test.gleam` compares the code generated for the documents in `golden/` (petstore, a document using most supported features, per-operation handlers) with the committed files byte for byte. `just update-golden` rewrites them after an intended change.
+It also fails when a generated line ends in whitespace, which `gleam format` leaves in comments.
+
+## Public API
+
+`test/public_api.txt`, `adapters/fetch/test/public_api.txt` and `adapters/httpc/test/public_api.txt` list every public type, constructor, type alias and function signature of oaspec, oaspec_fetch and oaspec_httpc, written by `scripts/public_api.py` from `gleam export package-interface`. The Quick workflow and `just public-api-check` fail when an API no longer matches its file, so a removed function, a changed signature or a new constructor, such as a new `TransportError` variant, shows up in review. After an intended change, run `just public-api-update` and commit the files.
 
 ## End-to-end tests and output snapshots
 

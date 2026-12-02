@@ -1,0 +1,10 @@
+// Public API of oaspec_httpc, from `gleam export package-interface`.
+// Regenerate with `python3 scripts/public_api.py update` and review the diff:
+// a removed or changed line breaks callers, and so does a new constructor.
+
+module oaspec/httpc
+  type Config
+  fn build(Config) -> fn(oaspec/transport.Request) -> Result(oaspec/transport.Response, oaspec/transport.TransportError)
+  fn config() -> Config
+  fn send(oaspec/transport.Request) -> Result(oaspec/transport.Response, oaspec/transport.TransportError)
+  fn with_timeout(cfg: Config, timeout_ms: Int) -> Config

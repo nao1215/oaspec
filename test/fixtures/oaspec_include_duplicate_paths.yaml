@@ -1,0 +1,8 @@
+input: petstore.yaml
+package: api
+mode: client
+include:
+  paths:
+    - "/pets/{petId}"
+    - "/pets"
+    - "/pets/{petId}"

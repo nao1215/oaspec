@@ -144,6 +144,7 @@ fn assert_files_golden(
   files: List(context.GeneratedFile),
   golden_dir: String,
 ) -> Nil {
+  list.each(files, assert_no_trailing_whitespace)
   let generated = format_generated_files(files)
   let golden =
     generated
@@ -157,6 +158,28 @@ fn assert_files_golden(
     let #(file, golden_file) = pair
     assert_matches_golden(file, expected_raw: golden_file.content)
   })
+}
+
+/// `gleam format` keeps whitespace at the end of a comment line, so a
+/// trailing space the generator writes would survive into the user's
+/// sources. Check the raw output before formatting.
+fn assert_no_trailing_whitespace(file: context.GeneratedFile) -> Nil {
+  let offending =
+    string.split(file.content, "\n")
+    |> list.index_map(fn(line, idx) { #(idx + 1, line) })
+    |> list.filter(fn(entry) { entry.1 != string.trim_end(entry.1) })
+    |> list.map(fn(entry) { int.to_string(entry.0) })
+  case offending {
+    [] -> Nil
+    lines ->
+      // nolint: avoid_panic -- test assertion
+      panic as {
+        "Trailing whitespace in "
+        <> file.path
+        <> " at lines "
+        <> string.join(lines, ", ")
+      }
+  }
 }
 
 /// Format generated files by writing to temp, running gleam format, and reading back.

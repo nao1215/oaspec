@@ -20,6 +20,8 @@ within `Changed` / `Fixed` and stay as-is.
 
 ### Fixed
 
+- A generated client whose only binary or primitive-JSON responses each declare several media types compiles with `--warnings-as-errors`. Such a response is decoded as text, but the client still defined the unused `bytes_body` helper and imported `gleam/dynamic/decode`.
+- A blank line inside a description is written as `///` in the generated doc comment, without the trailing space it carried before. `gleam format` does not remove that space.
 - `oaspec generate --check` names its scratch directory under the temp directory with the OS process id and a counter. It used only a counter of the Erlang VM, which starts from nearly the same value in every VM, so two `--check` runs at the same time (two configs in one CI job, for example) could pick the same directory and delete or format each other's files.
 - A generated server compiles for a path, query or header parameter that is an array of `$ref` string enum items, and for a header or cookie parameter that is a `$ref` string enum. It bound the raw String to the enum-typed field, or for a required header or cookie opened no case for the one it closed. Each item is now matched against the enum's values, and a value that is not one of them answers 400, also for an optional array. An array of inline enum items stays `List(String)`, as an inline enum parameter is `String`.
 - A required query array parameter with `style: pipeDelimited` or `spaceDelimited` and no `explode` is read as one delimited value, the default for those styles, as the optional one already was. It was read as one item per occurrence, so `?ids=1|2` did not parse.
