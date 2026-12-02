@@ -10,6 +10,8 @@ within `Changed` / `Fixed` and stay as-is.
 
 ## [Unreleased]
 
+## [0.75.1] - 2026-12-02
+
 ### Fixed
 
 - Reverted the breaking changes of 0.75.0, so generated code has the 0.74.x shape again. Do not use 0.75.0.
