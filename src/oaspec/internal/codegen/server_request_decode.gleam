@@ -7,7 +7,6 @@ import oaspec/internal/codegen/codec_helpers
 import oaspec/internal/codegen/context.{type Context}
 import oaspec/internal/codegen/ir_build
 import oaspec/internal/codegen/operation_ir
-import oaspec/internal/codegen/schema_utils
 import oaspec/internal/openapi/spec
 import oaspec/internal/util/content_type
 import oaspec/internal/util/naming
@@ -16,80 +15,11 @@ import oaspec/openapi.{
   ObjectSchema, Reference, Typed, Unspecified, Untyped, Value,
 }
 
-/// How a parameter carries a Bool: one value, or a list of them.
-pub type BoolShape {
-  BoolScalar
-  BoolList
-}
-
-/// The Bool shape of a parameter or field schema: a boolean, or an array
-/// whose items are booleans, inline or through a `$ref`. `None` for every
-/// other schema.
-pub fn bool_shape(
-  schema_ref: Option(SchemaRef),
-  ctx: Context,
-) -> Option(BoolShape) {
-  case schema_ref_body_field_kind(schema_ref, ctx) {
-    BodyFieldBool -> Some(BoolScalar)
-    BodyFieldBoolArray -> Some(BoolList)
-    BodyFieldUnknown
-    | BodyFieldString
-    | BodyFieldInt
-    | BodyFieldFloat
-    | BodyFieldStringArray
-    | BodyFieldIntArray
-    | BodyFieldFloatArray -> None
-  }
-}
-
-/// `Result(List(Bool), Nil)` for the `List(String)` expression `items`:
-/// every item, trimmed, must be `true` or `false`.
-pub fn bool_list_result_expr(items: String) -> String {
-  "list.try_map("
-  <> items
-  <> ", fn(item) { "
-  <> bool_result_expr("string.trim(item)")
-  <> " })"
-}
-
-/// `Result(Option(T), Nil)` for a value that may be absent: `Ok(None)` when
-/// `lookup` does not match `present`, the parsed value in `Some` when
-/// `parsed` is `Ok`, and `Error(Nil)` when a present value does not parse.
-fn optional_checked_result_expr(
-  lookup: String,
-  present: String,
-  parsed: String,
-) -> String {
-  "case "
-  <> lookup
-  <> " { "
-  <> present
-  <> " -> case "
-  <> parsed
-  <> " { Ok(value) -> Ok(Some(value)) _ -> Error(Nil) } _ -> Ok(None) }"
-}
-
-/// `Option(Bool)` for the String expression `value`, `None` when it is not
-/// `true` or `false`. The router checks every Bool it reads into a request
-/// before building it, so this only keeps the unchecked expressions total.
-fn bool_option_expr(value: String) -> String {
-  "case " <> bool_result_expr(value) <> " { Ok(b) -> Some(b) _ -> None }"
-}
-
-/// `List(Bool)` for the `List(String)` expression `items`, dropping the
-/// items that are not `true` or `false`. Like `bool_option_expr`, only
-/// reached where the router has not already checked the value.
-fn bool_list_filter_expr(items: String, trim: Bool) -> String {
-  let item = case trim {
-    True -> "string.trim(item)"
-    False -> "item"
-  }
-  "list.filter_map("
-  <> items
-  <> ", fn(item) { "
-  <> bool_result_expr(item)
-  <> " })"
-}
+/// Expression that case-insensitively parses a string to Bool.
+/// Accepts "true"/"True"/"TRUE" etc. as True, everything else as False.
+/// Generated clients send `true` / `false`.
+const bool_parse_expr =
+  "case string.lowercase(v) { \"true\" -> True _ -> False }"
 
 type DeepObjectProperty {
   DeepObjectProperty(
@@ -204,18 +134,20 @@ pub fn param_parse_expr(
       case schema_ref_body_field_kind(schema_ref, ctx) {
         BodyFieldInt -> "int.parse(" <> var_name <> ")"
         BodyFieldFloat -> "float.parse(" <> var_name <> ")"
-        BodyFieldBool -> bool_result_expr(var_name)
+        BodyFieldBool ->
+          "{ let v = " <> var_name <> " " <> bool_parse_expr <> " }"
         BodyFieldStringArray -> split
         BodyFieldIntArray -> "list.try_map(" <> split <> ", int.parse)"
         BodyFieldFloatArray -> "list.try_map(" <> split <> ", float.parse)"
-        BodyFieldBoolArray -> bool_list_result_expr(split)
+        BodyFieldBoolArray ->
+          "list.map(" <> split <> ", fn(v) { " <> bool_parse_expr <> " })"
         BodyFieldString | BodyFieldUnknown -> var_name
       }
   }
 }
 
 /// Return true when the parse expression returns a Result that the router
-/// must unwrap. Only string params are always safe.
+/// must unwrap. Bool and string params are always safe.
 pub fn param_needs_result_unwrap(
   param: openapi.Parameter(Resolved),
   ctx: Context,
@@ -230,11 +162,13 @@ pub fn param_needs_result_unwrap(
       case schema_ref_body_field_kind(spec.parameter_schema(param), ctx) {
         BodyFieldInt
         | BodyFieldFloat
-        | BodyFieldBool
         | BodyFieldIntArray
-        | BodyFieldFloatArray
-        | BodyFieldBoolArray -> True
-        BodyFieldString | BodyFieldStringArray | BodyFieldUnknown -> False
+        | BodyFieldFloatArray -> True
+        BodyFieldBool
+        | BodyFieldBoolArray
+        | BodyFieldString
+        | BodyFieldStringArray
+        | BodyFieldUnknown -> False
       }
   }
 }
@@ -250,21 +184,18 @@ fn path_param_enum(
 }
 
 /// Whether the path parameter's parse expression calls into
-/// `gleam/string` (a list split on commas).
+/// `gleam/string` (a Bool, or a list split on commas).
 pub fn path_param_needs_string(
   param: openapi.Parameter(Resolved),
   ctx: Context,
 ) -> Bool {
   case schema_ref_body_field_kind(spec.parameter_schema(param), ctx) {
-    BodyFieldStringArray
+    BodyFieldBool
+    | BodyFieldStringArray
     | BodyFieldIntArray
     | BodyFieldFloatArray
     | BodyFieldBoolArray -> True
-    BodyFieldBool
-    | BodyFieldInt
-    | BodyFieldFloat
-    | BodyFieldString
-    | BodyFieldUnknown -> False
+    BodyFieldInt | BodyFieldFloat | BodyFieldString | BodyFieldUnknown -> False
   }
 }
 
@@ -382,59 +313,47 @@ fn required_field_case(
   }
 }
 
-/// `Ok(True)` / `Ok(False)` for `true` / `false`, `Error(Nil)` for any
-/// other value of the String expression `value`, so that a value such as
-/// `TRUE`, `1`, `yes` or an empty string answers 400 instead of reading as
-/// False. OpenAPI and JSON Schema spell booleans in lowercase, and the
-/// generated client sends them that way.
-pub fn bool_result_expr(value: String) -> String {
-  "case "
+/// `Ok(True)` / `Ok(False)` for `true` / `false` in any case, `Error(Nil)`
+/// for any other value of the String expression `value`.
+fn bool_result_expr(value: String) -> String {
+  "case string.lowercase("
   <> value
-  <> " { \"true\" -> Ok(True) \"false\" -> Ok(False) _ -> Error(Nil) }"
+  <> ") { \"true\" -> Ok(True) \"false\" -> Ok(False) _ -> Error(Nil) }"
 }
 
-/// How the router parses a present optional parameter that it checks
-/// before building the request.
-type CheckedParse {
-  /// One value: `parse` takes the String expression of the value.
-  CheckedValue(parse: fn(String) -> String)
-  /// A list: `parse_items` takes the `List(String)` expression of the items.
-  CheckedList(parse_items: fn(String) -> String)
+/// `Result(Option(T), Nil)` for a value that may be absent: `Ok(None)` when
+/// `lookup` does not match `present`, the parsed value in `Some` when
+/// `parsed` is `Ok`, and `Error(Nil)` when a present value does not parse.
+fn optional_checked_result_expr(
+  lookup: String,
+  present: String,
+  parsed: String,
+) -> String {
+  "case "
+  <> lookup
+  <> " { "
+  <> present
+  <> " -> case "
+  <> parsed
+  <> " { Ok(value) -> Ok(Some(value)) _ -> Error(Nil) } _ -> Ok(None) }"
 }
 
-/// The `CheckedParse` of a Bool, a list of Bools or a list of enum items.
-/// `None` for every other schema.
-fn optional_checked_parse(
-  schema_ref: Option(SchemaRef),
-  ctx: Context,
-) -> Option(CheckedParse) {
-  case bool_shape(schema_ref, ctx), enum_array_items(schema_ref, ctx) {
-    Some(BoolScalar), _ -> Some(CheckedValue(bool_result_expr))
-    Some(BoolList), _ -> Some(CheckedList(bool_list_result_expr))
-    None, Some(#(type_name, values)) ->
-      Some(
-        CheckedList(fn(items) {
-          enum_list_result_expr(items, type_name, values)
-        }),
-      )
-    None, None -> None
-  }
-}
-
-/// For an optional query, header or cookie parameter that is a Bool, a
-/// list of Bools or a list of enum items, the expression of type
-/// `Result(Option(T), Nil)` that reads it. A present value that does not
-/// parse, such as a Bool other than `true` or `false` or an item that is not
-/// one of the enum's values, is `Error(Nil)`, which the router answers with
+/// For an optional query, header or cookie parameter that is an array of
+/// `$ref` string enum items, the expression of type
+/// `Result(Option(List(T)), Nil)` that reads it. A present item that is not
+/// one of the enum's values is `Error(Nil)`, which the router answers with
 /// 400. `None` for every other parameter.
 pub fn optional_checked_param_result_expr(
   param: openapi.Parameter(Resolved),
   ctx: Context,
 ) -> Option(String) {
-  use checked <- option.then(optional_checked_parse(
+  use #(type_name, values) <- option.then(enum_array_items(
     spec.parameter_schema(param),
     ctx,
   ))
+  let parse_items = fn(items) {
+    enum_list_result_expr(items, type_name, values)
+  }
   // A query value is a list of every occurrence; a header or cookie value
   // is one String. A path parameter is always required.
   use #(lookup, multi) <- option.then(case param.in_ {
@@ -450,85 +369,22 @@ pub fn optional_checked_param_result_expr(
     openapi.InPath -> None
   })
   let delim = operation_ir.delimiter_for_style(param.style)
-  let #(present, parsed) = case checked, multi {
-    CheckedValue(parse), True -> #("Ok([v, ..])", parse("v"))
-    CheckedValue(parse), False -> #("Ok(v)", parse("v"))
-    CheckedList(parse_items), True ->
+  let #(present, parsed) = case multi {
+    True ->
       case operation_ir.effective_explode(param) {
         True -> #("Ok(vs)", parse_items("vs"))
         False -> #(
           "Ok(vs)",
-          // An empty item, as in `?picks=` or `?picks=true,`, does not
+          // An empty item, as in `?picks=` or `?picks=a,`, does not
           // parse, so it answers 400 as it does for a required list.
           parse_items(
             "list.flat_map(vs, fn(v) { string.split(v, \"" <> delim <> "\") })",
           ),
         )
       }
-    CheckedList(parse_items), False -> #(
-      "Ok(v)",
-      parse_items("string.split(v, \",\")"),
-    )
+    False -> #("Ok(v)", parse_items("string.split(v, \",\")"))
   }
   Some(optional_checked_result_expr(lookup, present, parsed))
-}
-
-/// Whether a deep-object, form or multipart field is read in a nested case
-/// that answers 400 when it does not parse: a required field, and an
-/// optional Bool field, whose value must be `true` or `false` when present.
-fn field_needs_check(
-  required: Bool,
-  schema_ref: SchemaRef,
-  ctx: Context,
-) -> Bool {
-  required || option.is_some(bool_shape(Some(schema_ref), ctx))
-}
-
-/// The nested case that binds a field for which `field_needs_check` holds.
-/// An optional field is bound as an `Option`.
-fn checked_field_case(
-  key: String,
-  source: String,
-  trim: Bool,
-  binding: String,
-  required: Bool,
-  schema_ref: SchemaRef,
-  ctx: Context,
-) -> #(String, String) {
-  case required {
-    True -> required_field_case(key, source, trim, binding, schema_ref, ctx)
-    False -> {
-      let lookup = "dict.get(" <> source <> ", \"" <> key <> "\")"
-      let item = case trim {
-        True -> "string.trim(item)"
-        False -> "item"
-      }
-      // `field_needs_check` holds, so an optional field is a Bool or a
-      // list of Bools.
-      let #(present, parsed) = case body_field_kind(schema_ref, ctx) {
-        BodyFieldBoolArray -> #(
-          "Ok(vs)",
-          "list.try_map(vs, fn(item) { " <> bool_result_expr(item) <> " })",
-        )
-        BodyFieldBool
-        | BodyFieldUnknown
-        | BodyFieldString
-        | BodyFieldInt
-        | BodyFieldFloat
-        | BodyFieldStringArray
-        | BodyFieldIntArray
-        | BodyFieldFloatArray -> #("Ok([v, ..])", bool_result_expr("v"))
-      }
-      #(
-        "case "
-          <> optional_checked_result_expr(lookup, present, parsed)
-          <> " { Ok("
-          <> binding
-          <> ") -> ",
-        " _ -> Error(Nil) }",
-      )
-    }
-  }
 }
 
 /// Wrap the record constructor `constructor` in the nested `cases` so it
@@ -551,15 +407,9 @@ fn query_required_expr_with_schema(
   ctx: Context,
 ) -> String {
   let delim = operation_ir.delimiter_for_style(style)
-  // The router parses a Bool parameter in its own case and binds the
-  // result (see `query_required_open_parse_case` in server.gleam).
-  use <- bool.lazy_guard(bool_shape(schema_ref, ctx) == Some(BoolScalar), fn() {
-    bound_var <> "_parsed"
-  })
-  use <- bool.lazy_guard(bool_shape(schema_ref, ctx) == Some(BoolList), fn() {
-    bound_var <> "_parsed_list"
-  })
-  // Likewise an array of enum items.
+  // The router matches every item of an array of enum items in its own
+  // case and binds the result (see `query_required_open_parse_case` in
+  // server.gleam).
   use <- bool.lazy_guard(
     option.is_some(enum_array_items(schema_ref, ctx)),
     fn() { bound_var <> "_parsed_list" },
@@ -585,8 +435,30 @@ fn query_required_expr_with_schema(
       bound_var <> "_parsed_list"
     Some(Inline(openapi.ArraySchema(items: Inline(openapi.NumberSchema(..)), ..))) ->
       bound_var <> "_parsed_list"
+    Some(Inline(openapi.ArraySchema(
+      items: Inline(openapi.BooleanSchema(..)),
+      ..,
+    ))) ->
+      case explode {
+        Some(False) ->
+          "list.map(string.split("
+          <> bound_var
+          <> ", \""
+          <> delim
+          <> "\"), fn(item) { let v = string.trim(item) "
+          <> bool_parse_expr
+          <> " })"
+        _ ->
+          "list.map("
+          <> bound_var
+          <> ", fn(item) { let v = string.trim(item) "
+          <> bool_parse_expr
+          <> " })"
+      }
     Some(Inline(openapi.IntegerSchema(..))) -> bound_var <> "_parsed"
     Some(Inline(openapi.NumberSchema(..))) -> bound_var <> "_parsed"
+    Some(Inline(openapi.BooleanSchema(..))) ->
+      "{ let v = " <> bound_var <> " " <> bool_parse_expr <> " }"
     Some(ref) ->
       case schema_ref_string_enum(ref, ctx) {
         // Required enum query params rely on the router-side
@@ -838,20 +710,17 @@ fn query_optional_expr_with_schema(
         Some(False) ->
           "case dict.get(query, \""
           <> key
-          <> "\") { Ok(vs) -> Some("
-          <> bool_list_filter_expr(
-            "vs |> list.flat_map(fn(v) { string.split(v, \""
-              <> delim
-              <> "\") })",
-            True,
-          )
-          <> ") _ -> None }"
+          <> "\") { Ok(vs) -> Some(vs |> list.flat_map(fn(v) { string.split(v, \""
+          <> delim
+          <> "\") }) |> list.filter(fn(s) { string.trim(s) != \"\" }) |> list.map(fn(item) { let v = string.trim(item) "
+          <> bool_parse_expr
+          <> " })) _ -> None }"
         _ ->
           "case dict.get(query, \""
           <> key
-          <> "\") { Ok(vs) -> Some("
-          <> bool_list_filter_expr("vs", True)
-          <> ") _ -> None }"
+          <> "\") { Ok(vs) -> Some(list.map(vs, fn(item) { let v = string.trim(item) "
+          <> bool_parse_expr
+          <> " })) _ -> None }"
       }
     Some(Inline(openapi.IntegerSchema(..))) ->
       "case dict.get(query, \""
@@ -864,9 +733,9 @@ fn query_optional_expr_with_schema(
     Some(Inline(openapi.BooleanSchema(..))) ->
       "case dict.get(query, \""
       <> key
-      <> "\") { Ok([v, ..]) -> "
-      <> bool_option_expr("v")
-      <> " _ -> None }"
+      <> "\") { Ok([v, ..]) -> Some("
+      <> bool_parse_expr
+      <> ") _ -> None }"
     Some(ref) ->
       case schema_ref_string_enum(ref, ctx) {
         Some(#(type_name, values)) -> {
@@ -897,9 +766,9 @@ fn query_optional_expr_with_schema(
             Some(BooleanScalar) ->
               "case dict.get(query, \""
               <> key
-              <> "\") { Ok([v, ..]) -> "
-              <> bool_option_expr("v")
-              <> " _ -> None }"
+              <> "\") { Ok([v, ..]) -> Some("
+              <> bool_parse_expr
+              <> ") _ -> None }"
             None ->
               "case dict.get(query, \""
               <> key
@@ -956,23 +825,14 @@ fn deep_object_type_name(
   }
 }
 
-/// True when the deep-object parameter has a property that must be checked
-/// (see `field_needs_check`), so the router must look it up into a Result
-/// and answer 400 when it is missing or does not parse.
-pub fn deep_object_needs_check(
+/// True when the deep-object parameter has a required property, so the
+/// router must look it up into a Result and answer 400 when it is missing
+/// or does not parse.
+pub fn deep_object_has_required_properties(
   param: openapi.Parameter(Resolved),
   ctx: Context,
 ) -> Bool {
-  list.any(deep_object_properties(param, ctx), fn(prop) {
-    deep_object_property_needs_check(prop, ctx)
-  })
-}
-
-fn deep_object_property_needs_check(
-  prop: DeepObjectProperty,
-  ctx: Context,
-) -> Bool {
-  field_needs_check(prop.required, prop.schema_ref, ctx)
+  list.any(deep_object_properties(param, ctx), fn(prop) { prop.required })
 }
 
 /// Expression of type `Result(T, Nil)` (or `Result(Option(T), Nil)` for an
@@ -1045,14 +905,13 @@ fn deep_object_constructor_result_expr(
 ) -> String {
   let cases =
     deep_object_properties(param, ctx)
-    |> list.filter(fn(prop) { deep_object_property_needs_check(prop, ctx) })
+    |> list.filter(fn(prop) { prop.required })
     |> list.map(fn(prop) {
-      checked_field_case(
+      required_field_case(
         key <> "[" <> prop.name <> "]",
         "query",
         True,
         deep_object_binding(prop),
-        prop.required,
         prop.schema_ref,
         ctx,
       )
@@ -1067,9 +926,9 @@ fn deep_object_binding(prop: DeepObjectProperty) -> String {
   "deep_" <> prop.field_name
 }
 
-/// Record constructor for the deep-object parameter. Properties that must
-/// be checked are read from the `deep_<field>` variables that
-/// `deep_object_constructor_result_expr` binds; the others are looked up
+/// Record constructor for the deep-object parameter. Required properties
+/// are read from the `deep_<field>` variables that
+/// `deep_object_constructor_result_expr` binds; optional ones are looked up
 /// inline.
 fn deep_object_constructor_expr(
   key: String,
@@ -1081,7 +940,7 @@ fn deep_object_constructor_expr(
     deep_object_properties(param, ctx)
     |> list.map(fn(prop) {
       let prop_key = key <> "[" <> prop.name <> "]"
-      let value_expr = case deep_object_property_needs_check(prop, ctx) {
+      let value_expr = case prop.required {
         True -> deep_object_binding(prop)
         False ->
           query_optional_expr_with_schema(
@@ -1205,13 +1064,6 @@ fn deep_object_param_needs(
   list.any(deep_object_properties(param, ctx), predicate)
 }
 
-/// The pattern of an empty request body in the route arm: a multipart arm
-/// reads its body as a BitArray, every other arm as a String.
-fn empty_body_pattern(rb: openapi.RequestBody(Resolved)) -> String {
-  use <- bool.guard(request_body_uses_multipart(rb), "<<>>")
-  "\"\""
-}
-
 pub fn request_body_uses_form_urlencoded(
   rb: openapi.RequestBody(Resolved),
 ) -> Bool {
@@ -1253,43 +1105,6 @@ pub fn operation_uses_octet_stream_body(
 ) -> Bool {
   case operation.request_body {
     Some(Value(rb)) -> request_body_uses_octet_stream(rb)
-    _ -> False
-  }
-}
-
-/// True when the multipart body has a `format: binary` part or an array of
-/// them. Such a part is raw bytes, so the router takes `body: BitArray`.
-pub fn request_body_has_bytes_part(
-  rb: openapi.RequestBody(Resolved),
-  ctx: Context,
-) -> Bool {
-  list.any(multipart_body_properties(rb, ctx), fn(prop) {
-    option.is_some(schema_utils.bytes_field(prop.schema_ref, ctx))
-  })
-}
-
-/// True when the router reads a field of the multipart body from the UTF-8
-/// view of its parts, `multipart_body`. A body without binary parts always
-/// does.
-pub fn request_body_has_text_part(
-  rb: openapi.RequestBody(Resolved),
-  ctx: Context,
-) -> Bool {
-  !request_body_has_bytes_part(rb, ctx)
-  || list.any(multipart_body_properties(rb, ctx), fn(prop) {
-    option.is_none(schema_utils.bytes_field(prop.schema_ref, ctx))
-  })
-}
-
-/// True when the router hands the operation's body over as bytes: an
-/// `application/octet-stream` body, or a multipart body with a binary part.
-pub fn operation_reads_body_as_bytes(
-  operation: openapi.Operation(Resolved),
-  ctx: Context,
-) -> Bool {
-  case operation.request_body {
-    Some(Value(rb)) ->
-      request_body_uses_octet_stream(rb) || request_body_has_bytes_part(rb, ctx)
     _ -> False
   }
 }
@@ -1492,8 +1307,7 @@ fn form_urlencoded_object_result_expr(
 }
 
 /// True when a field of the form object, at any nesting level, must be
-/// checked: a primitive field for which `field_needs_check` holds, or a
-/// nested object that has one.
+/// checked: a required primitive field, or a nested object that has one.
 fn form_urlencoded_properties_need_check(
   properties: List(DeepObjectProperty),
   ctx: Context,
@@ -1509,7 +1323,7 @@ fn form_urlencoded_properties_need_check(
           ctx,
           nesting_depth + 1,
         )
-      False -> field_needs_check(prop.required, prop.schema_ref, ctx)
+      False -> prop.required
     }
   })
 }
@@ -1567,10 +1381,7 @@ fn form_urlencoded_field_parts(
       ctx,
       nesting_depth + 1,
     )
-  case
-    nested_checked,
-    !is_object && field_needs_check(prop.required, prop.schema_ref, ctx)
-  {
+  case nested_checked, !is_object && prop.required {
     True, _ -> {
       let nested =
         form_urlencoded_object_result_expr(
@@ -1602,12 +1413,11 @@ fn form_urlencoded_field_parts(
     }
     False, True -> #(
       [
-        checked_field_case(
+        required_field_case(
           key,
           "form_body",
           True,
           binding,
-          prop.required,
           prop.schema_ref,
           ctx,
         ),
@@ -1616,7 +1426,7 @@ fn form_urlencoded_field_parts(
     )
     False, False -> {
       // Reached only for a nested object without a field to check or an
-      // optional primitive field that is not a Bool.
+      // optional primitive field.
       let value_expr = case is_object, prop.required {
         True, True ->
           form_urlencoded_object_required_expr(
@@ -1766,9 +1576,8 @@ fn multipart_body_constructor_expr(
 }
 
 /// The record constructor of a multipart body and the nested cases that
-/// bind every field that must be checked (see `field_needs_check`). A body
-/// without such a field has no cases, so its constructor can be used on
-/// its own.
+/// bind every required field. A body without a required field has no
+/// cases, so its constructor can be used on its own.
 fn multipart_body_parts(
   rb: openapi.RequestBody(Resolved),
   op_id: String,
@@ -1778,21 +1587,14 @@ fn multipart_body_parts(
     multipart_body_properties(rb, ctx)
     |> list.map(fn(prop) {
       let binding = "body_" <> prop.field_name
-      // A binary part is read from the raw parts; every other field from
-      // their UTF-8 view.
-      let source = case schema_utils.bytes_field(prop.schema_ref, ctx) {
-        Some(_) -> "multipart_parts"
-        None -> "multipart_body"
-      }
-      case field_needs_check(prop.required, prop.schema_ref, ctx) {
+      case prop.required {
         True -> #(
           [
-            checked_field_case(
+            required_field_case(
               prop.name,
-              source,
+              "multipart_body",
               False,
               binding,
-              prop.required,
               prop.schema_ref,
               ctx,
             ),
@@ -1803,11 +1605,8 @@ fn multipart_body_parts(
           [],
           prop.field_name
             <> ": "
-            <> body_optional_expr(
+            <> multipart_body_optional_expr_with_schema(
             prop.name,
-            source,
-            False,
-            "_",
             Some(prop.schema_ref),
             ctx,
           ),
@@ -1867,7 +1666,7 @@ pub fn checked_body_result_expr(
         content_type.MultipartFormData ->
           case
             list.any(multipart_body_properties(rb, ctx), fn(prop) {
-              field_needs_check(prop.required, prop.schema_ref, ctx)
+              prop.required
             })
           {
             True -> {
@@ -1890,9 +1689,7 @@ pub fn checked_body_result_expr(
   case rb.required {
     True -> result
     False ->
-      "case body { "
-      <> empty_body_pattern(rb)
-      <> " -> Ok(None) _ -> case "
+      "case body { \"\" -> Ok(None) _ -> case "
       <> result
       <> " { Ok(value) -> Ok(Some(value)) _ -> Error(Nil) } }"
   }
@@ -2014,6 +1811,7 @@ fn form_urlencoded_properties_need(
 pub fn query_schema_needs_string(schema_ref: Option(SchemaRef)) -> Bool {
   case schema_ref {
     Some(Inline(openapi.ArraySchema(..))) -> True
+    Some(Inline(openapi.BooleanSchema(..))) -> True
     _ -> False
   }
 }
@@ -2063,6 +1861,14 @@ fn form_body_optional_expr_with_schema(
   ctx: Context,
 ) -> String {
   body_optional_expr(key, "form_body", True, "_", schema_ref, ctx)
+}
+
+fn multipart_body_optional_expr_with_schema(
+  key: String,
+  schema_ref: Option(SchemaRef),
+  ctx: Context,
+) -> String {
+  body_optional_expr(key, "multipart_body", False, "_", schema_ref, ctx)
 }
 
 /// Inline string-enum dispatch for an optional form/multipart body
@@ -2149,9 +1955,9 @@ fn body_optional_expr_kind(
     BodyFieldBoolArray ->
       "case "
       <> lookup
-      <> " { Ok(vs) -> Some("
-      <> bool_list_filter_expr("vs", trim_items)
-      <> ") "
+      <> " { Ok(vs) -> Some(list.map(vs, fn(item) { "
+      <> array_item_bool_parse(trim_items)
+      <> " })) "
       <> miss
       <> " -> None }"
     BodyFieldInt ->
@@ -2169,9 +1975,9 @@ fn body_optional_expr_kind(
     BodyFieldBool ->
       "case "
       <> lookup
-      <> " { Ok([v, ..]) -> "
-      <> bool_option_expr("v")
-      <> " "
+      <> " { Ok([v, ..]) -> Some("
+      <> bool_parse_expr
+      <> ") "
       <> miss
       <> " -> None }"
     _ ->
@@ -2193,6 +1999,14 @@ fn array_item_int_parse(trim: Bool) -> String {
 fn array_item_float_parse(trim: Bool) -> String {
   use <- bool.guard(!trim, "case float.parse(item) { Ok(n) -> n _ -> 0.0 }")
   "let trimmed = string.trim(item) case float.parse(trimmed) { Ok(n) -> n _ -> 0.0 }"
+}
+
+/// Parse expression for array items: bool, with optional trimming.
+fn array_item_bool_parse(trim: Bool) -> String {
+  case trim {
+    True -> "let v = string.trim(item) " <> bool_parse_expr
+    False -> "let v = item " <> bool_parse_expr
+  }
 }
 
 /// Generate expression for a required header parameter.
@@ -2267,15 +2081,9 @@ fn single_value_required_expr(
   schema_ref: Option(SchemaRef),
   ctx: Context,
 ) -> String {
-  // The router parses a Bool parameter in its own case and binds the
-  // result (see `single_value_required_open_parse_case` in server.gleam).
-  use <- bool.lazy_guard(bool_shape(schema_ref, ctx) == Some(BoolScalar), fn() {
-    bound_var <> "_parsed"
-  })
-  use <- bool.lazy_guard(bool_shape(schema_ref, ctx) == Some(BoolList), fn() {
-    bound_var <> "_parsed_list"
-  })
-  // Likewise a `$ref` enum and an array of enum items.
+  // The router parses a `$ref` enum and an array of enum items in its own
+  // case and binds the result (see `single_value_required_open_parse_case`
+  // in server.gleam).
   use <- bool.lazy_guard(
     option.is_some(enum_array_items(schema_ref, ctx)),
     fn() { bound_var <> "_parsed_list" },
@@ -2297,8 +2105,19 @@ fn single_value_required_expr(
       bound_var <> "_parsed_list"
     Some(Inline(openapi.ArraySchema(items: Inline(openapi.NumberSchema(..)), ..))) ->
       bound_var <> "_parsed_list"
+    Some(Inline(openapi.ArraySchema(
+      items: Inline(openapi.BooleanSchema(..)),
+      ..,
+    ))) ->
+      "list.map(string.split("
+      <> bound_var
+      <> ", \",\"), fn(item) { "
+      <> array_item_bool_parse(True)
+      <> " })"
     Some(Inline(openapi.IntegerSchema(..))) -> bound_var <> "_parsed"
     Some(Inline(openapi.NumberSchema(..))) -> bound_var <> "_parsed"
+    Some(Inline(openapi.BooleanSchema(..))) ->
+      "{ let v = " <> bound_var <> " " <> bool_parse_expr <> " }"
     _ -> bound_var
   }
 }
@@ -2380,9 +2199,11 @@ fn single_value_optional_primitive_expr(
       <> lookup
       <> " { Ok("
       <> var
-      <> ") -> Some("
-      <> bool_list_filter_expr("string.split(" <> var <> ", \",\")", True)
-      <> ") "
+      <> ") -> Some(list.map(string.split("
+      <> var
+      <> ", \",\"), fn(item) { "
+      <> array_item_bool_parse(True)
+      <> " })) "
       <> miss
       <> " -> None }"
     Some(Inline(openapi.IntegerSchema(..))) ->
@@ -2410,9 +2231,9 @@ fn single_value_optional_primitive_expr(
       <> lookup
       <> " { Ok("
       <> var
-      <> ") -> "
-      <> bool_option_expr(var)
-      <> " "
+      <> ") -> Some("
+      <> bool_parse_expr
+      <> ") "
       <> miss
       <> " -> None }"
     _ ->
@@ -2468,12 +2289,7 @@ pub fn generate_body_decode_expr(
           let body_expr = multipart_body_constructor_expr(rb, op_id, ctx)
           case rb.required {
             True -> body_expr
-            False ->
-              "case body { "
-              <> empty_body_pattern(rb)
-              <> " -> None _ -> Some("
-              <> body_expr
-              <> ") }"
+            False -> "case body { \"\" -> None _ -> Some(" <> body_expr <> ") }"
           }
         }
         _ -> {

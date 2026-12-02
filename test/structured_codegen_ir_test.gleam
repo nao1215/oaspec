@@ -379,32 +379,9 @@ const octet_stream_upload =
           description: ok
 "
 
-pub fn router_ir_binary_bodies_alone_need_no_text_arm_test() {
-  // Neither an octet-stream body nor a multipart body is decoded from text.
-  let requirements = router_requirements(octet_stream_upload <> "  /parts:
-    post:
-      operationId: sendParts
-      requestBody:
-        required: true
-        content:
-          multipart/form-data:
-            schema:
-              type: object
-              required: [file]
-              properties:
-                file: { type: string, format: binary }
-      responses:
-        '204':
-          description: ok
-", False)
-  requirements.has_binary_request_body |> should.be_true()
-  requirements.has_text_arm_in_bytes_route |> should.be_false()
-}
-
 pub fn router_ir_octet_stream_body_alone_needs_no_text_arm_test() {
   let requirements = router_requirements(octet_stream_upload, False)
   requirements.has_binary_request_body |> should.be_true()
-  requirements.has_text_arm_in_bytes_route |> should.be_false()
 }
 
 pub fn router_ir_inline_query_array_needs_list_test() {

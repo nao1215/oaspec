@@ -10,6 +10,13 @@ within `Changed` / `Fixed` and stay as-is.
 
 ## [Unreleased]
 
+### Fixed
+
+- Reverted the breaking changes of 0.75.0, so generated code has the 0.74.x shape again. Do not use 0.75.0.
+  - A generated server reads a Bool parameter or form, multipart or deepObject field as in 0.74.x: case-insensitively, and any value other than `true` is `False`. The 0.75.0 fix that answered 400 for other values is reverted with it, because it changed what 0.74.x accepted.
+  - A `type: string, format: binary` part of a `multipart/form-data` body is a `String` again. Generated clients send a multipart body as text, a generated server's `route` takes `body: String`, and the JSON encoder and decoder of a multipart body record no longer use base64.
+- The other fixes from 0.75.0 stay: the unused `bytes_body` helper and imports for multi-content responses, the trailing space on blank doc comment lines, the `--check` scratch directory, enum parameters and arrays of enum items, and `pipeDelimited` / `spaceDelimited` required query arrays.
+
 ## [0.75.0] - 2026-12-02
 
 ### Breaking
