@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://raw.githubusercontent.com/nao1215/atago/v0.26.3/schema/atago.schema.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/nao1215/atago/v0.31.0/schema/atago.schema.json
 version: "1"
 
 suite:
@@ -8,7 +8,7 @@ scenarios:
   - name: init writes the default oaspec.yaml template
     steps:
       - fixture:
-          file: project/.keep
+          path: project/.keep
           content: ""
       - run:
           command: ${env:OASPEC_BIN} init
@@ -32,7 +32,7 @@ scenarios:
   - name: init honors --output for a custom target path
     steps:
       - fixture:
-          file: project/.keep
+          path: project/.keep
           content: ""
       - run:
           command: ${env:OASPEC_BIN} init --output=custom.yaml
@@ -52,7 +52,7 @@ scenarios:
   - name: init refuses to overwrite an existing target
     steps:
       - fixture:
-          file: project/oaspec.yaml
+          path: project/oaspec.yaml
           content: "already here\n"
       - run:
           command: ${env:OASPEC_BIN} init
@@ -67,10 +67,10 @@ scenarios:
   - name: init template round-trips through validate with a real spec
     steps:
       - fixture:
-          file: project/.keep
+          path: project/.keep
           content: ""
       - fixture:
-          file: project/openapi.yaml
+          path: project/openapi.yaml
           from: ../test/fixtures/petstore.yaml
       - run:
           command: ${env:OASPEC_BIN} init --output=oaspec.yaml

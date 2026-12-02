@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://raw.githubusercontent.com/nao1215/atago/v0.26.3/schema/atago.schema.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/nao1215/atago/v0.31.0/schema/atago.schema.json
 version: "1"
 
 suite:
@@ -8,33 +8,33 @@ scenarios:
   - name: check_sync reports success on a consistent minimal tree
     steps:
       - fixture:
-          file: project/scripts/check_sync.sh
+          path: project/scripts/check_sync.sh
           from: ../scripts/check_sync.sh
       - fixture:
-          file: project/gleam.toml
+          path: project/gleam.toml
           content: |
             name = "oaspec"
             version = "0.68.0"
       - fixture:
-          file: project/CHANGELOG.md
+          path: project/CHANGELOG.md
           content: |
             ## [Unreleased]
       - fixture:
-          file: project/src/oaspec/internal/codegen/context.gleam
+          path: project/src/oaspec/internal/codegen/context.gleam
           content: |
             pub const version = "0.68.0"
       - fixture:
-          file: project/test/sample_test.gleam
+          path: project/test/sample_test.gleam
           content: |
             pub fn smoke_test() {
               Nil
             }
       - fixture:
-          file: project/test/fixtures/sample.yaml
+          path: project/test/fixtures/sample.yaml
           content: |
             openapi: "3.0.3"
       - fixture:
-          file: project/test/fixtures/oss_sample.json
+          path: project/test/fixtures/oss_sample.json
           content: |
             {}
       - run:
@@ -57,33 +57,33 @@ scenarios:
   - name: check_sync reports actionable drift when versions diverge
     steps:
       - fixture:
-          file: project/scripts/check_sync.sh
+          path: project/scripts/check_sync.sh
           from: ../scripts/check_sync.sh
       - fixture:
-          file: project/gleam.toml
+          path: project/gleam.toml
           content: |
             name = "oaspec"
             version = "99.99.99"
       - fixture:
-          file: project/CHANGELOG.md
+          path: project/CHANGELOG.md
           content: |
             ## [Unreleased]
       - fixture:
-          file: project/src/oaspec/internal/codegen/context.gleam
+          path: project/src/oaspec/internal/codegen/context.gleam
           content: |
             pub const version = "0.68.0"
       - fixture:
-          file: project/test/sample_test.gleam
+          path: project/test/sample_test.gleam
           content: |
             pub fn smoke_test() {
               Nil
             }
       - fixture:
-          file: project/test/fixtures/sample.yaml
+          path: project/test/fixtures/sample.yaml
           content: |
             openapi: "3.0.3"
       - fixture:
-          file: project/test/fixtures/oss_sample.json
+          path: project/test/fixtures/oss_sample.json
           content: |
             {}
       - run:
