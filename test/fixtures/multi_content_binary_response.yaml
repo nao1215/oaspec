@@ -1,0 +1,33 @@
+openapi: "3.0.3"
+info:
+  title: Multi-Content Binary Response
+  description: |
+    The only response with a body declares several media types: a JSON
+    string and two vendor `application/*` types that classify as binary.
+    A response with more than one media type is decoded as raw text, so
+    the client calls neither `bytes_body` nor `dyn_decode`.
+
+    Defining the helper or importing the decoder module anyway leaves
+    them unused, and `gleam build --warnings-as-errors` rejects the
+    module.
+  version: "1.0.0"
+paths:
+  /compare:
+    get:
+      operationId: compareRefs
+      summary: Compare two refs
+      responses:
+        "200":
+          description: The comparison in the requested format
+          content:
+            application/json:
+              schema:
+                type: string
+            application/vnd.example.diff:
+              schema:
+                type: string
+            application/vnd.example.patch:
+              schema:
+                type: string
+        "404":
+          description: Not found

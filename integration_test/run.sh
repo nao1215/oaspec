@@ -94,6 +94,13 @@ verify_generated_format() {
   # line, trailing space, etc.) is caught here.
   # shellcheck disable=SC2086 -- intentional word-splitting on find output
   gleam format --check $files || fail "Generated code under $target_dir is not gleam-formatted (regression)."
+
+  # `gleam format` keeps whitespace at the end of a comment line, so the
+  # format gate above does not catch a `/// ` the generator wrote.
+  # shellcheck disable=SC2086 -- intentional word-splitting on find output
+  if grep -n '[[:space:]]$' $files; then
+    fail "Generated code under $target_dir has trailing whitespace (regression)."
+  fi
 }
 
 cd "$PROJECT_ROOT"
@@ -4069,5 +4076,74 @@ cd "$PROJECT_ROOT"
 rm -rf "$DEEPOBJ_DIR"
 
 info "Issue #502 deepObject nested properties integration test passed."
+
+# -------------------------------------------------------
+# Step: part of the GitHub REST API as a JavaScript client.
+# -------------------------------------------------------
+# Four GitHub paths with every component they reach, generated as a
+# client into a nested package through `targets:`. `include.paths`
+# lists one path twice. The compare endpoint answers in JSON or as a
+# vendor diff / patch type, so the response is decoded as text and the
+# client must not define helpers it never calls. Built for JavaScript
+# with `--warnings-as-errors`.
+info "Testing a GitHub API subset as a JavaScript client..."
+
+GH_SUBSET_DIR="$SCRIPT_DIR/github_subset_test"
+rm -rf "$GH_SUBSET_DIR"
+mkdir -p "$GH_SUBSET_DIR/src"
+
+cat > "$GH_SUBSET_DIR/oaspec.yaml" << 'YAML_EOF'
+input: test/fixtures/github_api_subset.json
+mode: client
+validate: true
+targets:
+  - package: github_subset_test/internal/github
+    output:
+      dir: ./integration_test/github_subset_test/src
+    include:
+      paths:
+        - "/repos/{owner}/{repo}/compare/{basehead}"
+        - "/repos/{owner}/{repo}/issues/{issue_number}/comments"
+        - "/repos/{owner}/{repo}/issues/comments/{comment_id}"
+        - "/repos/{owner}/{repo}/issues/{issue_number}/comments"
+        - "/repos/{owner}/{repo}/contents/{path}"
+YAML_EOF
+
+cd "$PROJECT_ROOT"
+
+gleam run -- generate --config="$GH_SUBSET_DIR/oaspec.yaml"
+
+cat > "$GH_SUBSET_DIR/gleam.toml" << 'TOML_EOF'
+name = "github_subset_test"
+version = "0.1.0"
+target = "javascript"
+
+[dependencies]
+gleam_stdlib = ">= 0.44.0 and < 2.0.0"
+gleam_json = ">= 3.0.0 and < 4.0.0"
+gleam_http = ">= 4.0.0 and < 5.0.0"
+oaspec = { path = "../.." }
+TOML_EOF
+
+cat > "$GH_SUBSET_DIR/src/github_subset_test.gleam" << 'GLEAM_EOF'
+pub fn main() {
+  Nil
+}
+GLEAM_EOF
+
+cd "$GH_SUBSET_DIR"
+gleam deps download
+
+verify_generated_format src/github_subset_test/internal/github
+if gleam build --target javascript --warnings-as-errors 2>&1; then
+  info "PASS: GitHub API subset client compiles for JavaScript (warnings-as-errors)."
+else
+  fail "GitHub API subset client failed to compile for JavaScript."
+fi
+
+cd "$PROJECT_ROOT"
+rm -rf "$GH_SUBSET_DIR"
+
+info "GitHub API subset integration test passed."
 
 info "All integration tests passed!"

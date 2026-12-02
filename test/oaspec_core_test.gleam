@@ -83,6 +83,7 @@ pub fn include_filter_test() {
   let _ = support.filter_apply_unknown_path_drops_everything_case()
   let _ = support.filter_apply_tag_membership_keeps_tagged_operations_case()
   let _ = support.filter_apply_tags_or_paths_unions_case()
+  let _ = support.include_duplicate_paths_match_single_listing_case()
   let _ = support.filter_path_matches_exact_and_glob_case()
   let _ = support.reachability_prune_drops_unreferenced_components_case()
   let _ =
@@ -139,6 +140,9 @@ pub fn content_type_helpers_test() {
   let _ =
     support.client_omits_bytes_body_helper_when_response_has_no_schema_case()
   let _ = support.client_keeps_bytes_body_when_response_has_schema_case()
+  let _ =
+    support.client_omits_bytes_and_dyn_decode_for_multi_content_response_case()
+  let _ = support.generated_code_has_no_trailing_whitespace_case()
   let _ = support.generate_emits_per_substage_progress_events_case()
   let _ =
     support.generate_completes_within_budget_for_synthetic_large_spec_case()

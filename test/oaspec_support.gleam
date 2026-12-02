@@ -18191,6 +18191,86 @@ pub fn client_keeps_bytes_body_when_response_has_schema_case() {
   |> should.be_true()
 }
 
+/// A response with several media types is decoded as raw text, even
+/// when some of those media types classify as binary or carry a
+/// primitive JSON schema. Neither `bytes_body` nor the `dyn_decode`
+/// import may be emitted for it, or the generated client fails
+/// `gleam build --warnings-as-errors` with unused-code warnings.
+pub fn client_omits_bytes_and_dyn_decode_for_multi_content_response_case() {
+  let path = "test/fixtures/multi_content_binary_response.yaml"
+  let assert Ok(unresolved) = parser.parse_file(path)
+  let cfg =
+    config.Config(
+      input: path,
+      output_server: "./test_output/api",
+      output_client: "./test_output_client/api",
+      package: "api",
+      mode: config.Client,
+      validate: False,
+      include: config.Include(tags: [], paths: []),
+      handler_layout: config.SingleFile,
+    )
+  let assert Ok(summary) = generate.generate(unresolved, cfg)
+  let assert Ok(client_file) =
+    list.find(summary.files, fn(f) { f.path == "client.gleam" })
+  string.contains(client_file.content, "use text <- result.try(text_body(")
+  |> should.be_true()
+  string.contains(client_file.content, "fn bytes_body(")
+  |> should.be_false()
+  string.contains(client_file.content, "dyn_decode")
+  |> should.be_false()
+}
+
+/// No generated line ends in whitespace. A blank line inside a
+/// multi-line description used to come out as `/// ` with a trailing
+/// space, which `gleam format` leaves alone.
+pub fn generated_code_has_no_trailing_whitespace_case() {
+  let path = "test/fixtures/github_api_subset.json"
+  let assert Ok(unresolved) = parser.parse_file(path)
+  let cfg =
+    config.Config(
+      input: path,
+      output_server: "./test_output/api",
+      output_client: "./test_output_client/api",
+      package: "api",
+      mode: config.Both,
+      validate: True,
+      include: config.Include(tags: [], paths: []),
+      handler_layout: config.SingleFile,
+    )
+  let assert Ok(summary) = generate.generate(unresolved, cfg)
+  let offending =
+    list.flat_map(summary.files, fn(f) {
+      string.split(f.content, "\n")
+      |> list.index_map(fn(l, i) { #(i + 1, l) })
+      |> list.filter(fn(entry) { entry.1 != string.trim_end(entry.1) })
+      |> list.map(fn(entry) { f.path <> ":" <> int.to_string(entry.0) })
+    })
+  offending |> should.equal([])
+}
+
+/// Listing the same path twice in `include.paths` is accepted and
+/// generates the same files as listing it once.
+pub fn include_duplicate_paths_match_single_listing_case() {
+  let assert Ok(cfg) =
+    config.load("test/fixtures/oaspec_include_duplicate_paths.yaml")
+  cfg.include.paths
+  |> should.equal(["/pets/{petId}", "/pets", "/pets/{petId}"])
+  let assert Ok(unresolved) = parser.parse_file("test/fixtures/petstore.yaml")
+  let render = fn(paths) {
+    let cfg =
+      config.Config(
+        ..cfg,
+        input: "test/fixtures/petstore.yaml",
+        include: config.Include(tags: [], paths: paths),
+      )
+    let assert Ok(summary) = generate.generate(unresolved, cfg)
+    list.map(summary.files, fn(f) { #(f.path, f.content) })
+  }
+  render(cfg.include.paths)
+  |> should.equal(render(["/pets/{petId}", "/pets"]))
+}
+
 /// An empty-object schema (no properties, additionalProperties:
 /// false) collapses the encoder body to `json.object([])` — the
 /// `value` parameter is bound but never read, so `gleam build
