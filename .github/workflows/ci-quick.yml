@@ -53,6 +53,12 @@ jobs:
       - name: Check version and count sync
         run: bash scripts/check_sync.sh
 
+      - name: Public API snapshots
+        run: |
+          python3 scripts/public_api.py check
+          python3 scripts/public_api.py check adapters/fetch
+          python3 scripts/public_api.py check adapters/httpc
+
       # After editing any workflow, regenerate actions.lock with
       # `python3 .github/scripts/lock_actions.py` (needs
       # `gh extension install github/gh-actions-lock --pin v0.4.1`).

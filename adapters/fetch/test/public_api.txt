@@ -1,0 +1,8 @@
+// Public API of oaspec_fetch, from `gleam export package-interface`.
+// Regenerate with `python3 scripts/public_api.py update` and review the diff:
+// a removed or changed line breaks callers, and so does a new constructor.
+
+module oaspec/fetch
+  fn from_promise(promise: gleam/javascript/promise.Promise(a)) -> oaspec/transport.Async(a)
+  fn send(oaspec/transport.Request) -> oaspec/transport.Async(Result(oaspec/transport.Response, oaspec/transport.TransportError))
+  fn to_promise(async: oaspec/transport.Async(a)) -> gleam/javascript/promise.Promise(a)

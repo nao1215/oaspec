@@ -22,6 +22,19 @@ format-check:
 typecheck:
   gleam check
 
+# Compare the public API of oaspec and both adapters with their
+# test/public_api.txt.
+public-api-check:
+  python3 scripts/public_api.py check
+  python3 scripts/public_api.py check adapters/fetch
+  python3 scripts/public_api.py check adapters/httpc
+
+# Rewrite the snapshots after an intended API change.
+public-api-update:
+  python3 scripts/public_api.py update
+  python3 scripts/public_api.py update adapters/fetch
+  python3 scripts/public_api.py update adapters/httpc
+
 lint:
   gleam run -m glinter -- --stats
 
@@ -59,6 +72,7 @@ bench-compare:
 check: clean
   gleam format --check src/ test/
   gleam check
+  just public-api-check
   gleam run -m glinter -- --stats
   gleam build --warnings-as-errors
   gleam test
