@@ -10,6 +10,8 @@ within `Changed` / `Fixed` and stay as-is.
 
 ## [Unreleased]
 
+## [0.75.0] - 2026-12-02
+
 ### Breaking
 
 - A generated server reads a Bool parameter or form, multipart or deepObject field only from the lowercase literals `true` and `false`, which OpenAPI uses and the generated client sends. `TRUE`, `True` and other spellings now answer 400; they were read case-insensitively before.
