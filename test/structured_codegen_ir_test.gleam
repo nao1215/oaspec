@@ -1,14 +1,18 @@
 import gleam/list
+import gleam/string
 import gleeunit/should
 import oaspec/config
+import oaspec/internal/codegen/client as client_gen
 import oaspec/internal/codegen/client_ir
 import oaspec/internal/codegen/context
 import oaspec/internal/codegen/guards
 import oaspec/internal/codegen/router_ir
+import oaspec/internal/codegen/server as server_gen
 import oaspec/internal/openapi/dedup
 import oaspec/internal/openapi/hoist
 import oaspec/internal/openapi/parser
 import oaspec/internal/openapi/resolve
+import simplifile
 
 const guard_integration_spec =
   "
@@ -379,9 +383,12 @@ const octet_stream_upload =
           description: ok
 "
 
-pub fn router_ir_octet_stream_body_alone_needs_no_text_arm_test() {
+pub fn router_ir_octet_stream_body_alone_needs_no_bit_array_import_test() {
+  // The route arms convert `body` to a String only for a body that is not
+  // octet-stream, so an octet-stream body alone needs no `gleam/bit_array`.
   let requirements = router_requirements(octet_stream_upload, False)
   requirements.has_binary_request_body |> should.be_true()
+  requirements.needs_bit_array_import |> should.be_false()
 }
 
 pub fn router_ir_inline_query_array_needs_list_test() {
@@ -546,5 +553,224 @@ pub fn router_ir_optional_field_inside_a_form_object_needs_option_test() {
     ),
     False,
   ).needs_option
+  |> should.be_true()
+}
+
+/// A multipart upload whose body has the `properties` given, indented as
+/// the value of `properties:`, and requires the names in `required`.
+fn multipart_upload(required: String, properties: String) -> String {
+  "  /upload:
+    post:
+      operationId: upload
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: " <> required <> "
+              properties:
+" <> properties <> "      responses:
+        '204':
+          description: ok
+"
+}
+
+pub fn client_ir_optional_multipart_array_field_needs_some_and_none_test() {
+  // The field is written in a `Some(v) -> ... None -> parts` arm.
+  let requirements =
+    client_requirements(multipart_upload(
+      "[]",
+      "                tags: { type: array, items: { type: string } }\n",
+    ))
+  requirements.needs_some_ctor |> should.be_true()
+}
+
+pub fn client_ir_optional_multipart_object_field_needs_some_test() {
+  let requirements =
+    client_requirements(multipart_upload(
+      "[]",
+      "                meta: { type: object, properties: { a: { type: string } } }\n",
+    ))
+  requirements.needs_some_ctor |> should.be_true()
+}
+
+pub fn client_ir_required_multipart_array_field_needs_no_some_test() {
+  let requirements =
+    client_requirements(multipart_upload(
+      "[tags]",
+      "                tags: { type: array, items: { type: string } }\n",
+    ))
+  requirements.needs_some_ctor |> should.be_false()
+}
+
+pub fn client_ir_optional_multipart_scalar_field_needs_no_some_test() {
+  let requirements =
+    client_requirements(multipart_upload(
+      "[]",
+      "                name: { type: string }\n",
+    ))
+  requirements.needs_some_ctor |> should.be_false()
+}
+
+pub fn client_ir_non_object_multipart_body_needs_no_some_test() {
+  let requirements =
+    client_requirements(
+      "  /upload:
+    post:
+      operationId: upload
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema: { type: string }
+      responses:
+        '204':
+          description: ok
+",
+    )
+  requirements.needs_some_ctor |> should.be_false()
+}
+
+pub fn client_ir_json_body_with_optional_array_needs_no_some_test() {
+  let requirements =
+    client_requirements(
+      "  /upload:
+    post:
+      operationId: upload
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                tags: { type: array, items: { type: string } }
+      responses:
+        '204':
+          description: ok
+",
+    )
+  requirements.needs_some_ctor |> should.be_false()
+}
+
+pub fn client_ir_optional_multipart_array_field_needs_none_with_servers_test() {
+  // With a server on every operation, only the multipart field needs `None`.
+  let requirements =
+    make_ctx_from_yaml(
+      "openapi: 3.0.3\ninfo:\n  title: T\n  version: 1.0.0\nservers:\n  - url: https://example.com\npaths:\n"
+        <> multipart_upload(
+        "[]",
+        "                tags: { type: array, items: { type: string } }\n",
+      ),
+      False,
+    )
+    |> client_ir.analyze
+  requirements.needs_none_ctor |> should.be_true()
+}
+
+fn generated(yaml_paths: String, file: String, server: Bool) -> String {
+  let ctx = make_ctx_from_yaml(spec_with_paths(yaml_paths), False)
+  let files = case server {
+    True -> server_gen.generate(ctx)
+    False -> client_gen.generate(ctx)
+  }
+  let assert Ok(found) = list.find(files, fn(f) { f.path == file })
+  found.content
+}
+
+pub fn client_multipart_binary_part_has_a_filename_and_octet_stream_type_test() {
+  let content =
+    generated(
+      multipart_upload(
+        "[file, label]",
+        "                file: { type: string, format: binary }\n                label: { type: string }\n",
+      ),
+      "client.gleam",
+      False,
+    )
+  string.contains(
+    content,
+    "name=\\\"file\\\"; filename=\\\"file\\\"\\r\\nContent-Type: application/octet-stream",
+  )
+  |> should.be_true()
+  string.contains(content, "name=\\\"label\\\"\\r\\n\\r\\n")
+  |> should.be_true()
+}
+
+pub fn router_multipart_array_fields_are_not_trimmed_test() {
+  // Multipart parts carry their values verbatim, unlike form fields.
+  let content =
+    generated(
+      multipart_upload(
+        "[tags]",
+        "                tags: { type: array, items: { type: string } }\n                counts: { type: array, items: { type: integer } }\n",
+      ),
+      "router.gleam",
+      True,
+    )
+  string.contains(content, "Ok(vs) -> { let body_tags = vs ")
+  |> should.be_true()
+  string.contains(content, "case int.parse(item) { Ok(n) -> n _ -> 0 }")
+  |> should.be_true()
+}
+
+pub fn router_optional_bool_array_header_trims_items_test() {
+  let content =
+    generated(
+      "  /h:
+    get:
+      operationId: getH
+      parameters:
+        - name: X-Picks
+          in: header
+          schema: { type: array, items: { type: boolean } }
+      responses:
+        '204':
+          description: ok
+",
+      "router.gleam",
+      True,
+    )
+  string.contains(content, "let v = string.trim(item)")
+  |> should.be_true()
+}
+
+pub fn router_deep_object_without_required_properties_is_not_checked_test() {
+  let content =
+    generated(
+      "  /d:
+    get:
+      operationId: getD
+      parameters:
+        - name: filter
+          in: query
+          style: deepObject
+          explode: true
+          schema:
+            type: object
+            properties:
+              a: { type: string }
+      responses:
+        '204':
+          description: ok
+",
+      "router.gleam",
+      True,
+    )
+  string.contains(content, "filter__deep") |> should.be_false()
+}
+
+pub fn router_binds_only_the_checked_optional_param_to_its_checked_var_test() {
+  let assert Ok(yaml) = simplifile.read("test/fixtures/server_enum_params.yaml")
+  let ctx = make_ctx_from_yaml(yaml, False)
+  let assert Ok(router) =
+    list.find(server_gen.generate(ctx), fn(f) { f.path == "router.gleam" })
+  string.contains(router.content, "x_kinds: x_kinds_raw_parsed_list,")
+  |> should.be_true()
+  string.contains(
+    router.content,
+    "x_maybe_kinds: x_maybe_kinds__header_checked,",
+  )
   |> should.be_true()
 }
