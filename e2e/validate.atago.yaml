@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://raw.githubusercontent.com/nao1215/atago/v0.26.3/schema/atago.schema.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/nao1215/atago/v0.31.0/schema/atago.schema.json
 version: "1"
 
 suite:
@@ -22,10 +22,10 @@ scenarios:
   - name: validate accepts a valid spec without generating files
     steps:
       - fixture:
-          file: project/openapi.yaml
+          path: project/openapi.yaml
           from: ../test/fixtures/petstore.yaml
       - fixture:
-          file: project/oaspec.yaml
+          path: project/oaspec.yaml
           content: |
             input: ./openapi.yaml
             package: api
@@ -52,7 +52,7 @@ scenarios:
   - name: validate fails when the config file does not exist
     steps:
       - fixture:
-          file: project/.keep
+          path: project/.keep
           content: ""
       - run:
           command: ${env:OASPEC_BIN} validate --config=missing.yaml
@@ -67,10 +67,10 @@ scenarios:
   - name: validate exits non-zero when the underlying spec fails to parse
     steps:
       - fixture:
-          file: project/openapi.yaml
+          path: project/openapi.yaml
           from: ../test/fixtures/error_missing_info.yaml
       - fixture:
-          file: project/oaspec.yaml
+          path: project/oaspec.yaml
           content: |
             input: ./openapi.yaml
             package: api
@@ -89,10 +89,10 @@ scenarios:
   - name: validate accepts the --mode=client override
     steps:
       - fixture:
-          file: project/openapi.yaml
+          path: project/openapi.yaml
           from: ../test/fixtures/petstore.yaml
       - fixture:
-          file: project/oaspec.yaml
+          path: project/oaspec.yaml
           content: |
             input: ./openapi.yaml
             package: api
@@ -112,10 +112,10 @@ scenarios:
   - name: validate accepts the space-separated --config form
     steps:
       - fixture:
-          file: project/openapi.yaml
+          path: project/openapi.yaml
           from: ../test/fixtures/petstore.yaml
       - fixture:
-          file: project/oaspec.yaml
+          path: project/oaspec.yaml
           content: |
             input: ./openapi.yaml
             package: api
