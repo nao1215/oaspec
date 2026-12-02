@@ -423,10 +423,6 @@ String.",
     True -> se.raw(sb, runtime_snippets.multipart_helpers)
     False -> sb
   }
-  let sb = case requirements.has_multipart_text_part {
-    True -> se.raw(sb, runtime_snippets.multipart_text_fields)
-    False -> sb
-  }
 
   let sb = case requirements.has_nested_form_urlencoded_body {
     True -> se.raw(sb, runtime_snippets.form_object_present)
@@ -475,31 +471,26 @@ String.",
         || option.is_some(operation.request_body)
 
       // When the route signature is `body: BitArray`
-      // (because some operation in this spec reads raw bytes), every
-      // text arm needs to shadow `body` with the String conversion at
-      // the top so the existing per-content-type decoding code can keep
-      // treating `body` as a String. Octet-stream arms use `body`
-      // directly. A multipart arm always parses bytes, so in a
-      // `body: String` route it shadows `body` with its UTF-8 bytes.
+      // (because some other operation in this spec declares
+      // `application/octet-stream`), every non-binary arm needs to
+      // shadow `body` with the String conversion at the top so the
+      // existing per-content-type decoding code can keep treating
+      // `body` as a String. Binary arms use `body` directly.
       let arm_sb =
         sb
         |> se.indent(2, "\"" <> method_str <> "\", " <> path_pattern <> " -> {")
       let arm_sb = case
         requirements.has_binary_request_body,
         option.is_some(operation.request_body),
-        decode_helpers.operation_uses_octet_stream_body(operation),
-        decode_helpers.operation_uses_multipart_body(operation)
+        decode_helpers.operation_uses_octet_stream_body(operation)
       {
-        True, True, False, False ->
+        True, True, False ->
           arm_sb
           |> se.indent(
             3,
             "let body = bit_array.to_string(body) |> result.unwrap(\"\")",
           )
-        False, True, _, True ->
-          arm_sb
-          |> se.indent(3, "let body = bit_array.from_string(body)")
-        _, _, _, _ -> arm_sb
+        _, _, _ -> arm_sb
       }
       arm_sb
       |> generate_route_body(op_id, fn_name, operation, has_params, ctx)
@@ -613,15 +604,15 @@ fn generate_safe_request_and_dispatch(
     list.filter(params, fn(p) {
       p.in_ == openapi.InQuery
       && operation_ir.is_deep_object_param(p, ctx)
-      && decode_helpers.deep_object_needs_check(p, ctx)
+      && decode_helpers.deep_object_has_required_properties(p, ctx)
     })
   let required_header_params =
     list.filter(params, fn(p) { p.in_ == openapi.InHeader && p.required })
   let required_cookie_params =
     list.filter(params, fn(p) { p.in_ == openapi.InCookie && p.required })
-  // Optional query / header / cookie params that are a Bool, a list of
-  // Bools or a list of enum items. A present value that does not parse
-  // answers 400, so each is read into a Result first.
+  // Optional query / header / cookie params that are a list of enum
+  // items. A present item that does not parse answers 400, so each is
+  // read into a Result first.
   let checked_optional_params =
     list.filter_map(params, fn(p) {
       use <- bool.guard(
@@ -813,36 +804,14 @@ fn generate_safe_request_and_dispatch(
       case decode_helpers.request_body_uses_form_urlencoded(rb) {
         True -> sb |> se.indent(3, "let form_body = parse_form_body(body)")
         False ->
-          case
-            decode_helpers.request_body_uses_multipart(rb),
-            decode_helpers.request_body_has_bytes_part(rb, ctx),
-            decode_helpers.request_body_has_text_part(rb, ctx)
-          {
-            // Binary parts are read from `multipart_parts`, text fields
-            // from its UTF-8 view `multipart_body`.
-            True, True, True ->
+          case decode_helpers.request_body_uses_multipart(rb) {
+            True ->
               sb
               |> se.indent(
                 3,
-                "let multipart_parts = parse_multipart_body(body, headers)",
+                "let multipart_body = parse_multipart_body(body, headers)",
               )
-              |> se.indent(
-                3,
-                "let multipart_body = multipart_text_fields(multipart_parts)",
-              )
-            True, True, False ->
-              sb
-              |> se.indent(
-                3,
-                "let multipart_parts = parse_multipart_body(body, headers)",
-              )
-            True, False, _ ->
-              sb
-              |> se.indent(
-                3,
-                "let multipart_body = multipart_text_fields(parse_multipart_body(body, headers))",
-              )
-            False, _, _ -> sb
+            False -> sb
           }
       }
     _ -> sb
@@ -874,9 +843,9 @@ fn generate_safe_request_and_dispatch(
     list.fold(params_with_field_names, sb, fn(sb, entry) {
       let #(param, field_name) = entry
       let trailing = ","
-      let checked_optional_bool =
+      let checked_optional =
         list.any(checked_optional_params, fn(checked) { checked.0 == param })
-      use <- bool.lazy_guard(checked_optional_bool, fn() {
+      use <- bool.lazy_guard(checked_optional, fn() {
         sb
         |> se.indent(
           4,
@@ -899,7 +868,8 @@ fn generate_safe_request_and_dispatch(
           let raw_var = naming.to_snake_case(param.name) <> "_raw"
           let is_deep_object = operation_ir.is_deep_object_param(param, ctx)
           let checked_deep_object =
-            is_deep_object && decode_helpers.deep_object_needs_check(param, ctx)
+            is_deep_object
+            && decode_helpers.deep_object_has_required_properties(param, ctx)
           use <- bool.guard(
             checked_deep_object,
             naming.to_snake_case(param.name) <> "__deep",
@@ -1051,7 +1021,7 @@ fn generate_safe_request_and_dispatch(
 }
 
 /// The variable a checked optional param is bound to once it parsed,
-/// such as `verbose__query_checked`. The router's own variables contain
+/// such as `colors__query_checked`. The router's own variables contain
 /// `__`, which `naming.to_snake_case` never produces, so it cannot collide
 /// with a parameter variable, and the location keeps a query and a cookie
 /// parameter of the same name apart.
@@ -1080,8 +1050,7 @@ fn query_param_explode_array(p: openapi.Parameter(Resolved)) -> Bool {
 /// - scalar Integer/Number → `case int.parse(<raw>) { Ok(<raw>_parsed) -> {`
 /// - array of Integer/Number with explode=true → `case list.try_map(<raw>, int.parse) { Ok(<raw>_parsed_list) -> {`
 /// - array of Integer/Number with explode=false → split first, then try_map.
-/// - Bool or array of Bool → match `true` / `false`, see `open_bool_parse`.
-/// String / array-of-string need no extra case.
+/// String / Bool / array-of-string / array-of-bool need no extra case.
 fn query_required_open_parse_case(
   sb: se.StringBuilder,
   p: openapi.Parameter(Resolved),
@@ -1097,9 +1066,6 @@ fn query_required_open_parse_case(
     True -> raw_var
     False -> "string.split(" <> raw_var <> ", \"" <> delim <> "\")"
   }
-  use <- bool.lazy_guard(is_bool_param(p, ctx), fn() {
-    open_bool_parse(sb, p, raw_var, items, ctx)
-  })
   use <- bool.lazy_guard(is_enum_array_param(p, ctx), fn() {
     open_enum_array_parse(sb, p, raw_var, items, ctx)
   })
@@ -1188,39 +1154,6 @@ fn array_float_parse_expr(
   }
 }
 
-/// Open the case that parses a required Bool param (`<raw>_parsed`) or
-/// list of Bools (`<raw>_parsed_list`) from `raw_var`, whose items are
-/// `items` for a list. Returns `sb` unchanged for any other param.
-fn open_bool_parse(
-  sb: se.StringBuilder,
-  p: openapi.Parameter(Resolved),
-  raw_var: String,
-  items: String,
-  ctx: Context,
-) -> se.StringBuilder {
-  case decode_helpers.bool_shape(spec.parameter_schema(p), ctx) {
-    Some(decode_helpers.BoolScalar) ->
-      sb
-      |> se.indent(
-        3,
-        "case " <> decode_helpers.bool_result_expr(raw_var) <> " {",
-      )
-      |> se.indent(4, "Ok(" <> raw_var <> "_parsed) -> {")
-    Some(decode_helpers.BoolList) ->
-      sb
-      |> se.indent(
-        3,
-        "case " <> decode_helpers.bool_list_result_expr(items) <> " {",
-      )
-      |> se.indent(4, "Ok(" <> raw_var <> "_parsed_list) -> {")
-    None -> sb
-  }
-}
-
-fn is_bool_param(p: openapi.Parameter(Resolved), ctx: Context) -> Bool {
-  option.is_some(decode_helpers.bool_shape(spec.parameter_schema(p), ctx))
-}
-
 /// Open the case that matches every item of a required array of enum items
 /// against the enum and binds the list to `<raw>_parsed_list`. `items` is
 /// the `List(String)` of raw items. Returns `sb` unchanged for any other
@@ -1265,10 +1198,7 @@ fn close_query_required_parse_case(
     )
     |> se.indent(3, "}")
   }
-  use <- bool.lazy_guard(
-    is_bool_param(p, ctx) || is_enum_array_param(p, ctx),
-    fn() { close(sb) },
-  )
+  use <- bool.lazy_guard(is_enum_array_param(p, ctx), fn() { close(sb) })
   case spec.parameter_schema(p) {
     Some(openapi.Inline(openapi.IntegerSchema(..)))
     | Some(openapi.Inline(openapi.NumberSchema(..)))
@@ -1293,7 +1223,7 @@ fn close_query_required_parse_case(
 }
 
 /// For headers / cookies, open the case that parses a required param whose
-/// value must parse: an Integer, Number, Bool or `$ref` string enum, or a
+/// value must parse: an Integer, Number or `$ref` string enum, or a
 /// comma-separated array of them. String arrays are split by a single
 /// inline `list.map(string.split(...))` expression and get no parse case.
 fn single_value_required_open_parse_case(
@@ -1302,15 +1232,6 @@ fn single_value_required_open_parse_case(
   ctx: Context,
 ) -> se.StringBuilder {
   let raw_var = naming.to_snake_case(p.name) <> "_raw"
-  use <- bool.lazy_guard(is_bool_param(p, ctx), fn() {
-    open_bool_parse(
-      sb,
-      p,
-      raw_var,
-      "string.split(" <> raw_var <> ", \",\")",
-      ctx,
-    )
-  })
   use <- bool.lazy_guard(is_enum_array_param(p, ctx), fn() {
     open_enum_array_parse(
       sb,
@@ -1390,10 +1311,7 @@ fn close_single_value_required_parse_case(
     )
     |> se.indent(3, "}")
   }
-  use <- bool.lazy_guard(
-    is_bool_param(p, ctx) || is_enum_array_param(p, ctx),
-    fn() { close(sb) },
-  )
+  use <- bool.lazy_guard(is_enum_array_param(p, ctx), fn() { close(sb) })
   case spec.parameter_schema(p) {
     Some(openapi.Inline(openapi.IntegerSchema(..)))
     | Some(openapi.Inline(openapi.NumberSchema(..)))

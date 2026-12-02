@@ -12,7 +12,6 @@ import oaspec/internal/codegen/decoders
 import oaspec/internal/codegen/encoders
 import oaspec/internal/codegen/ir_build
 import oaspec/internal/codegen/operation_ir
-import oaspec/internal/codegen/schema_utils
 import oaspec/internal/codegen/server as server_gen
 import oaspec/internal/codegen/server_request_decode
 import oaspec/internal/codegen/types as types_gen
@@ -259,11 +258,10 @@ pub fn server_request_decode_schema_ref_body_field_kind_none_test() {
 }
 
 pub fn server_request_decode_query_schema_needs_string_test() {
-  // A Bool is matched against `true` / `false` without `gleam/string`.
   server_request_decode.query_schema_needs_string(
     Some(openapi.Inline(test_helpers.bool_schema())),
   )
-  |> should.be_false()
+  |> should.be_true()
   server_request_decode.query_schema_needs_string(
     Some(openapi.Inline(test_helpers.string_schema())),
   )
@@ -706,7 +704,7 @@ pub fn client_request_is_deep_object_param_string_test() {
   |> should.be_false()
 }
 
-pub fn schema_utils_is_binary_string_true_test() {
+pub fn client_request_multipart_field_is_binary_true_test() {
   let ctx = test_helpers.make_minimal_ctx()
   let binary_schema =
     openapi.StringSchema(
@@ -717,13 +715,13 @@ pub fn schema_utils_is_binary_string_true_test() {
       max_length: None,
       pattern: None,
     )
-  schema_utils.is_binary_string(openapi.Inline(binary_schema), ctx)
+  client_request.multipart_field_is_binary(openapi.Inline(binary_schema), ctx)
   |> should.be_true()
 }
 
-pub fn schema_utils_is_binary_string_false_test() {
+pub fn client_request_multipart_field_is_binary_false_test() {
   let ctx = test_helpers.make_minimal_ctx()
-  schema_utils.is_binary_string(
+  client_request.multipart_field_is_binary(
     openapi.Inline(test_helpers.string_schema()),
     ctx,
   )

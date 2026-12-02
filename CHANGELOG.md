@@ -10,6 +10,13 @@ within `Changed` / `Fixed` and stay as-is.
 
 ## [Unreleased]
 
+### Fixed
+
+- Reverted the breaking changes of 0.75.0, so generated code has the 0.74.x shape again. Do not use 0.75.0.
+  - A generated server reads Bool values as in 0.74.x, without regard to case. A Bool parameter, or an optional form, multipart or deepObject field, is `False` for any value other than `true`; a required field still answers 400 for a value that is neither `true` nor `false`. The 0.75.0 fix that answered 400 for every such value is reverted with it, because it changed what 0.74.x accepted. A header or cookie parameter whose schema is a `$ref` to a boolean or to an array of booleans again generates a server that does not compile, as in 0.74.x.
+  - A `type: string, format: binary` part of a `multipart/form-data` body is a `String` again. Generated clients send a multipart body as text, a generated server's `route` takes `body: String`, and the JSON encoder and decoder of a multipart body record no longer use base64.
+- The other fixes from 0.75.0 stay: the unused `bytes_body` helper and imports for multi-content responses, the trailing space on blank doc comment lines, the `--check` scratch directory, enum parameters and arrays of enum items, and `pipeDelimited` / `spaceDelimited` required query arrays.
+
 ## [0.75.0] - 2026-12-02
 
 ### Breaking
