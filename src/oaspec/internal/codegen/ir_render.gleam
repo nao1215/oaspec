@@ -13,21 +13,11 @@ import oaspec/internal/util/string_extra as se
 
 /// Render a complete IR Module to a Gleam source string.
 pub fn render(module: Module) -> String {
-  let sb =
+  let header =
     se.file_header(context.version)
     |> se.imports(ir.module_imports(module))
-
-  let sb =
-    list.fold(ir.module_declarations(module), sb, fn(sb, decl) {
-      render_declaration(sb, decl)
-    })
-
-  let sb =
-    list.fold(ir.module_header_records(module), sb, fn(sb, rec) {
-      render_header_record(sb, rec)
-    })
-
-  se.to_string(sb)
+  list.fold(ir.module_declarations(module), header, render_declaration)
+  |> se.to_string
 }
 
 /// Render a single declaration (doc comment + type definition).
@@ -54,72 +44,42 @@ fn render_type_def(
       |> se.blank_line()
 
     RecordType(name:, fields:) -> {
-      let sb = sb |> se.line("pub type " <> name <> " {")
-      let field_strs = list.map(fields, fn(f) { f.name <> ": " <> f.type_expr })
-      let sb =
-        sb
-        |> se.indent(1, name <> "(" <> string.join(field_strs, ", ") <> ")")
-      sb
-      |> se.line("}")
-      |> se.blank_line()
+      let fields =
+        list.map(fields, fn(field) { field.name <> ": " <> field.type_expr })
+      render_variants(sb, name, [constructor(name, fields)])
     }
 
-    UnionType(name:, variants:) -> {
-      let sb = sb |> se.line("pub type " <> name <> " {")
-      let sb =
-        list.fold(variants, sb, fn(sb, variant) {
-          case variant {
-            VariantWithType(name: vname, inner_type:) ->
-              sb |> se.indent(1, vname <> "(" <> inner_type <> ")")
-            VariantEmpty(name: vname) -> sb |> se.indent(1, vname)
-            VariantWithTypeAndHeaders(name: vname, inner_type:, headers_type:) ->
-              sb
-              |> se.indent(
-                1,
-                vname <> "(" <> inner_type <> ", " <> headers_type <> ")",
-              )
-            VariantWithHeaders(name: vname, headers_type:) ->
-              sb |> se.indent(1, vname <> "(" <> headers_type <> ")")
-            VariantDefault(name: vname, inner_type:, headers_type:) -> {
-              let parts = case inner_type, headers_type {
-                None, None -> ["Int"]
-                Some(t), None -> ["Int", t]
-                None, Some(h) -> ["Int", h]
-                Some(t), Some(h) -> ["Int", t, h]
-              }
-              sb
-              |> se.indent(1, vname <> "(" <> string.join(parts, ", ") <> ")")
-            }
-          }
-        })
-      sb
-      |> se.line("}")
-      |> se.blank_line()
-    }
+    UnionType(name:, variants:) ->
+      render_variants(sb, name, list.map(variants, render_variant))
 
-    EnumType(name:, variants:) -> {
-      let sb = sb |> se.line("pub type " <> name <> " {")
-      let sb =
-        list.fold(variants, sb, fn(sb, variant_name) {
-          sb |> se.indent(1, variant_name)
-        })
-      sb
-      |> se.line("}")
-      |> se.blank_line()
-    }
+    EnumType(name:, variants:) -> render_variants(sb, name, variants)
   }
 }
 
-/// Render a response header record type.
-fn render_header_record(
+fn render_variants(
   sb: se.StringBuilder,
-  rec: ir.ResponseHeaderRecord,
+  name: String,
+  variants: List(String),
 ) -> se.StringBuilder {
-  let name = rec.name
-  let field_strs = list.map(rec.fields, fn(f) { f.name <> ": " <> f.type_expr })
-  sb
-  |> se.line("pub type " <> name <> " {")
-  |> se.indent(1, name <> "(" <> string.join(field_strs, ", ") <> ")")
+  let sb = sb |> se.line("pub type " <> name <> " {")
+  list.fold(variants, sb, fn(sb, variant) { se.indent(sb, 1, variant) })
   |> se.line("}")
   |> se.blank_line()
+}
+
+fn render_variant(variant: ir.Variant) -> String {
+  case variant {
+    VariantEmpty(name:) -> name
+    VariantWithType(name:, inner_type:) -> constructor(name, [inner_type])
+    VariantWithHeaders(name:, headers_type:) ->
+      constructor(name, [headers_type])
+    VariantWithTypeAndHeaders(name:, inner_type:, headers_type:) ->
+      constructor(name, [inner_type, headers_type])
+    VariantDefault(name:, inner_type:, headers_type:) ->
+      constructor(name, ["Int", ..option.values([inner_type, headers_type])])
+  }
+}
+
+fn constructor(name: String, fields: List(String)) -> String {
+  name <> "(" <> string.join(fields, ", ") <> ")"
 }

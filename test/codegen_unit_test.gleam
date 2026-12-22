@@ -13,6 +13,7 @@ import oaspec/internal/codegen/decoders
 import oaspec/internal/codegen/encoders
 import oaspec/internal/codegen/ir_build
 import oaspec/internal/codegen/operation_ir
+import oaspec/internal/codegen/schema_utils
 import oaspec/internal/codegen/server as server_gen
 import oaspec/internal/codegen/server_request_decode
 import oaspec/internal/codegen/types as types_gen
@@ -732,20 +733,20 @@ pub fn client_request_multipart_field_is_binary_false_test() {
 // ir_build tests
 // ===================================================================
 
-pub fn ir_build_sorted_entries_empty_test() {
-  ir_build.sorted_entries(dict.new())
+pub fn schema_utils_sorted_entries_empty_test() {
+  schema_utils.sorted_entries(dict.new())
   |> should.equal([])
 }
 
-pub fn ir_build_sorted_entries_ordering_test() {
+pub fn schema_utils_sorted_entries_ordering_test() {
   let entries = dict.from_list([#("cherry", 3), #("apple", 1), #("banana", 2)])
-  ir_build.sorted_entries(entries)
+  schema_utils.sorted_entries(entries)
   |> should.equal([#("apple", 1), #("banana", 2), #("cherry", 3)])
 }
 
-pub fn ir_build_sorted_entries_single_test() {
+pub fn schema_utils_sorted_entries_single_test() {
   let entries = dict.from_list([#("only", 42)])
-  ir_build.sorted_entries(entries)
+  schema_utils.sorted_entries(entries)
   |> should.equal([#("only", 42)])
 }
 

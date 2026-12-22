@@ -16,6 +16,7 @@ import oaspec/internal/codegen/ir_build
 import oaspec/internal/codegen/operation_ir
 import oaspec/internal/codegen/runtime_snippets
 import oaspec/internal/codegen/schema_dispatch
+import oaspec/internal/codegen/schema_utils
 import oaspec/internal/openapi/spec
 import oaspec/internal/util/http
 import oaspec/internal/util/naming
@@ -132,7 +133,7 @@ fn generate_default_base_url(
 ) -> se.StringBuilder {
   case context.spec(ctx).servers {
     [first_server, ..] -> {
-      let variables = ir_build.sorted_entries(first_server.variables)
+      let variables = schema_utils.sorted_entries(first_server.variables)
       let resolved_url =
         substitute_server_variables(first_server.url, variables)
       let defaults_doc = case variables {
@@ -252,7 +253,7 @@ fn deep_object_properties_and_required(
     Some(schema_ref) ->
       case context.resolve_schema_ref(schema_ref, ctx) |> option.from_result {
         Some(openapi.ObjectSchema(properties:, required:, ..)) -> #(
-          ir_build.sorted_entries(properties),
+          schema_utils.sorted_entries(properties),
           required,
         )
         _ -> #([], [])
@@ -475,7 +476,7 @@ fn emit_deep_object_nested_object(
   parent_path: String,
   ctx: Context,
 ) -> se.StringBuilder {
-  let entries = ir_build.sorted_entries(inner_props)
+  let entries = schema_utils.sorted_entries(inner_props)
   // The hoist pass exposes each nested deepObject sub-object under
   // `<parent_path>_<outer_prop>`, so inline-enum encoders for inner
   // fields resolve relative to that path.
@@ -639,7 +640,7 @@ fn generate_client_function(
   }
   let sb = case operation.request_body {
     Some(Value(rb)) -> {
-      let content_entries = ir_build.sorted_entries(rb.content)
+      let content_entries = schema_utils.sorted_entries(rb.content)
       case content_entries {
         [_, _, ..] -> {
           let ct_names =
@@ -772,7 +773,7 @@ fn generate_client_function(
             <> naming.schema_to_type_name(op_id)
             <> "Response"
             <> http.status_code_suffix(status_code)
-          let content_entries = ir_build.sorted_entries(response.content)
+          let content_entries = schema_utils.sorted_entries(response.content)
           // When the response declares headers, the
           // response variant constructor takes an extra typed headers
           // record. Build the headers descriptor here and thread it
@@ -933,7 +934,7 @@ fn build_call_args(
 
   let body_args = case operation.request_body {
     Some(Value(rb)) -> {
-      let content_entries = ir_build.sorted_entries(rb.content)
+      let content_entries = schema_utils.sorted_entries(rb.content)
       case content_entries {
         [_, _, ..] -> ["content_type: content_type", "body: body"]
         _ -> ["body: body"]
@@ -1036,7 +1037,7 @@ fn generate_build_body(
   // Determine effective base URL.
   let effective_server_url = case operation.servers {
     [first_server, ..] -> {
-      let variables = ir_build.sorted_entries(first_server.variables)
+      let variables = schema_utils.sorted_entries(first_server.variables)
       let resolved = substitute_server_variables(first_server.url, variables)
       Some(resolved)
     }
@@ -1214,7 +1215,7 @@ fn generate_build_body(
   // Body content-type header.
   let sb = case operation.request_body {
     Some(Value(rb)) -> {
-      let content_entries = ir_build.sorted_entries(rb.content)
+      let content_entries = schema_utils.sorted_entries(rb.content)
       let ct_expr = case content_entries {
         // Multi-content: user-provided value via `content_type:` arg.
         [_, _, ..] -> "content_type"
@@ -1293,7 +1294,7 @@ fn generate_body_emission(
   op_id: String,
   ctx: Context,
 ) -> se.StringBuilder {
-  let content_entries = ir_build.sorted_entries(rb.content)
+  let content_entries = schema_utils.sorted_entries(rb.content)
   case content_entries {
     [_, _, ..] -> {
       case rb.required {

@@ -1,11 +1,13 @@
 import gleam/dict
 import gleam/int
 import gleam/list
+import gleam/option.{None}
 import gleam/set
 import oaspec/internal/codegen/context.{type Context}
 import oaspec/openapi.{
-  type AdditionalProperties, type SchemaRef, AllOfSchema, Forbidden, Inline,
-  ObjectSchema, Reference, Typed, Unspecified, Untyped,
+  type AdditionalProperties, type SchemaMetadata, type SchemaObject,
+  type SchemaRef, AllOfSchema, Forbidden, Inline, ObjectSchema, Reference, Typed,
+  Unspecified, Untyped,
 }
 
 /// Result of merging allOf sub-schemas.
@@ -41,6 +43,24 @@ pub fn merge_allof_schemas(
       required: [],
       additional_properties: Unspecified,
     ),
+  )
+}
+
+/// The object schema an allOf stands for, with `metadata` of the allOf.
+pub fn merged_object(
+  metadata: SchemaMetadata,
+  schemas: List(SchemaRef),
+  ctx: Context,
+) -> SchemaObject {
+  let MergedAllOf(properties:, required:, additional_properties:) =
+    merge_allof_schemas(schemas, ctx)
+  ObjectSchema(
+    metadata:,
+    properties:,
+    required:,
+    additional_properties:,
+    min_properties: None,
+    max_properties: None,
   )
 }
 

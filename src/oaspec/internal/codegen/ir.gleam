@@ -5,36 +5,19 @@ import gleam/option.{type Option}
 
 /// A complete generated Gleam source file.
 ///
-/// Opaque: construct via `module/3`, read via `module_header/1`,
-/// `module_imports/1`, and `module_declarations/1`. The internal shape
-/// can then evolve (e.g. to track file-level doc comments) without
-/// rippling into every renderer pass.
+/// Opaque: construct via `module/2`, read via `module_imports/1` and
+/// `module_declarations/1`. The internal shape can then evolve (e.g. to
+/// track file-level doc comments) without rippling into every renderer pass.
 pub opaque type Module {
-  Module(
-    header: String,
-    imports: List(String),
-    declarations: List(Declaration),
-    header_records: List(ResponseHeaderRecord),
-  )
+  Module(imports: List(String), declarations: List(Declaration))
 }
 
-/// Construct a `Module` from its three component pieces.
+/// Construct a `Module` from its imports and declarations.
 pub fn module(
-  header header: String,
   imports imports: List(String),
   declarations declarations: List(Declaration),
 ) -> Module {
-  Module(header:, imports:, declarations:, header_records: [])
-}
-
-/// Construct a `Module` with header records.
-pub fn module_with_header_records(
-  header header: String,
-  imports imports: List(String),
-  declarations declarations: List(Declaration),
-  header_records header_records: List(ResponseHeaderRecord),
-) -> Module {
-  Module(header:, imports:, declarations:, header_records:)
+  Module(imports:, declarations:)
 }
 
 /// Module imports, in the order they should be rendered.
@@ -122,14 +105,4 @@ pub type Variant {
     inner_type: Option(String),
     headers_type: Option(String),
   )
-}
-
-/// A typed record for response headers.
-pub type ResponseHeaderRecord {
-  ResponseHeaderRecord(name: String, fields: List(Field))
-}
-
-/// Response header records inside the module.
-pub fn module_header_records(m: Module) -> List(ResponseHeaderRecord) {
-  m.header_records
 }

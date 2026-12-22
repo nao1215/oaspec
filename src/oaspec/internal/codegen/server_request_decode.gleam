@@ -5,8 +5,8 @@ import gleam/option.{type Option, None, Some}
 import gleam/string
 import oaspec/internal/codegen/codec_helpers
 import oaspec/internal/codegen/context.{type Context}
-import oaspec/internal/codegen/ir_build
 import oaspec/internal/codegen/operation_ir
+import oaspec/internal/codegen/schema_utils
 import oaspec/internal/openapi/spec
 import oaspec/internal/util/content_type
 import oaspec/internal/util/naming
@@ -799,7 +799,7 @@ fn deep_object_properties(
     _ -> #(dict.new(), [])
   }
   let #(properties, required_fields) = details
-  ir_build.sorted_entries(properties)
+  schema_utils.sorted_entries(properties)
   |> list.map(fn(entry) {
     let #(prop_name, prop_ref) = entry
     DeepObjectProperty(
@@ -1123,7 +1123,7 @@ fn object_properties_from_schema_ref(
     _ -> #(dict.new(), [])
   }
   let #(properties, required_fields) = details
-  ir_build.sorted_entries(properties)
+  schema_utils.sorted_entries(properties)
   |> list.map(fn(entry) {
     let #(prop_name, prop_ref) = entry
     DeepObjectProperty(

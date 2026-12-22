@@ -89,7 +89,7 @@ pub fn build_request_object_call_args(
         list.map(all_params, fn(p) { "req." <> field_name_for(field_names, p) })
       case operation.request_body {
         Some(Value(rb)) -> {
-          let content_entries = ir_build.sorted_entries(rb.content)
+          let content_entries = schema_utils.sorted_entries(rb.content)
           case content_entries {
             [_, _, ..] -> None
             _ -> Some(string.join(list.append(param_refs, ["req.body"]), ", "))
@@ -131,7 +131,7 @@ pub fn build_param_list(
         True -> body_type
         False -> "Option(" <> body_type <> ")"
       }
-      let content_entries = ir_build.sorted_entries(rb.content)
+      let content_entries = schema_utils.sorted_entries(rb.content)
       case content_entries {
         // Multi-content: add content_type param before body
         [_, _, ..] -> [
@@ -228,7 +228,7 @@ pub fn get_body_type(
   rb: openapi.RequestBody(Resolved),
   op_id: String,
 ) -> String {
-  let content_entries = ir_build.sorted_entries(rb.content)
+  let content_entries = schema_utils.sorted_entries(rb.content)
   case content_entries {
     // Multiple content types: use pre-serialized String
     [_, _, ..] -> "String"
@@ -258,7 +258,7 @@ pub fn get_body_encode_expr(
   rb: openapi.RequestBody(Resolved),
   op_id: String,
 ) -> String {
-  let content_entries = ir_build.sorted_entries(rb.content)
+  let content_entries = schema_utils.sorted_entries(rb.content)
   case content_entries {
     [#(_, media_type), ..] ->
       case media_type.schema {
@@ -295,18 +295,18 @@ pub fn generate_multipart_body(
   // resolve to `encode.encode_<op_id>_request_<field>_to_string`.
   let parent_name = naming.to_snake_case(op_id) <> "_request"
   let boundary = "----oaspec-boundary"
-  let content_entries = ir_build.sorted_entries(rb.content)
+  let content_entries = schema_utils.sorted_entries(rb.content)
   let #(properties, required_fields) = case content_entries {
     [#(_, media_type), ..] ->
       case media_type.schema {
         Some(Inline(openapi.ObjectSchema(properties:, required:, ..))) -> #(
-          ir_build.sorted_entries(properties),
+          schema_utils.sorted_entries(properties),
           required,
         )
         Some(Reference(..) as schema_ref) ->
           case context.resolve_schema_ref(schema_ref, ctx) {
             Ok(openapi.ObjectSchema(properties:, required:, ..)) -> {
-              #(ir_build.sorted_entries(properties), required)
+              #(schema_utils.sorted_entries(properties), required)
             }
             _ -> #([], [])
           }
@@ -858,7 +858,7 @@ fn emit_form_object_recurse(
   let resolved = context.resolve_schema_ref(schema_ref, ctx)
   case resolved {
     Ok(openapi.ObjectSchema(properties:, required:, ..)) -> {
-      let props = ir_build.sorted_entries(properties)
+      let props = schema_utils.sorted_entries(properties)
       list.fold(props, sb, fn(sb, entry) {
         let #(prop_name, prop_ref) = entry
         let prop_field = naming.to_snake_case(prop_name)
@@ -1056,7 +1056,7 @@ fn generate_form_nested_object(
   let resolved = context.resolve_schema_ref(field_schema, ctx)
   let sub_props = case resolved {
     Ok(openapi.ObjectSchema(properties:, required:, ..)) -> #(
-      ir_build.sorted_entries(properties),
+      schema_utils.sorted_entries(properties),
       required,
     )
     _ -> #([], [])
@@ -1304,7 +1304,7 @@ fn emit_bracket_props(
   let resolved = context.resolve_schema_ref(field_schema, ctx)
   case resolved {
     Ok(openapi.ObjectSchema(properties:, required:, ..)) -> {
-      let props = ir_build.sorted_entries(properties)
+      let props = schema_utils.sorted_entries(properties)
       list.fold(props, sb, fn(sb, entry) {
         let #(prop_name, prop_ref) = entry
         let prop_field = naming.to_snake_case(prop_name)
@@ -1535,12 +1535,12 @@ pub fn generate_form_urlencoded_body(
   // `<snake_case(op_id)>_request_<field>`, matching the
   // `encode.encode_<...>_to_string` helpers `encoders.gleam` emits.
   let parent_name = naming.to_snake_case(op_id) <> "_request"
-  let content_entries = ir_build.sorted_entries(rb.content)
+  let content_entries = schema_utils.sorted_entries(rb.content)
   let #(properties, required_fields, encoding) = case content_entries {
     [#(_, media_type), ..] ->
       case media_type.schema {
         Some(Inline(openapi.ObjectSchema(properties:, required:, ..))) -> #(
-          ir_build.sorted_entries(properties),
+          schema_utils.sorted_entries(properties),
           required,
           media_type.encoding,
         )
@@ -1548,7 +1548,7 @@ pub fn generate_form_urlencoded_body(
           case context.resolve_schema_ref(schema_ref, ctx) {
             Ok(openapi.ObjectSchema(properties:, required:, ..)) -> {
               #(
-                ir_build.sorted_entries(properties),
+                schema_utils.sorted_entries(properties),
                 required,
                 media_type.encoding,
               )

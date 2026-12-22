@@ -6,8 +6,9 @@
 //// `codec_helpers.gleam`.
 
 import gleam/bool
+import gleam/dict.{type Dict}
 import gleam/list
-import gleam/option.{None, Some}
+import gleam/option.{type Option, None, Some}
 import oaspec/internal/codegen/allof_merge
 import oaspec/internal/codegen/codec_helpers
 import oaspec/internal/codegen/context.{
@@ -21,19 +22,17 @@ import oaspec/internal/openapi/dedup
 import oaspec/internal/util/naming
 import oaspec/internal/util/string_extra as se
 import oaspec/openapi.{
-  type Resolved, type SchemaRef, AllOfSchema, AnyOfSchema, ArraySchema,
-  BooleanSchema, Forbidden, Inline, IntegerSchema, NumberSchema, ObjectSchema,
-  OneOfSchema, Reference, StringSchema, Typed, Unspecified, Untyped, Value,
+  type SchemaRef, AllOfSchema, AnyOfSchema, ArraySchema, BooleanSchema,
+  Forbidden, Inline, IntegerSchema, NumberSchema, ObjectSchema, OneOfSchema,
+  Reference, StringSchema, Typed, Unspecified, Untyped,
 }
 
 /// Generate the `encode.gleam` module for the resolved spec.
 pub fn generate(ctx: Context) -> List(GeneratedFile) {
-  let operations = context.operations(ctx)
-  let content = generate_encoders(ctx, operations)
   [
     GeneratedFile(
       path: "encode.gleam",
-      content: content,
+      content: generate_encoders(ctx, context.operations(ctx)),
       target: context.SharedTarget,
       write_mode: context.Overwrite,
     ),
@@ -47,117 +46,48 @@ fn generate_encoders(
 ) -> String {
   let schemas = context.component_schemas(ctx)
 
-  // Check if types module is needed
-  let needs_types = codec_helpers.needs_types(schemas)
-
-  // Check if dict/list modules are needed (for additionalProperties encoding)
-  let needs_dict =
-    list.any(schemas, fn(entry) {
-      let #(_, schema_ref) = entry
-      case schema_ref {
-        Inline(ObjectSchema(additional_properties: Typed(_), ..)) -> True
-        Inline(ObjectSchema(additional_properties: Untyped, ..)) -> True
-        _ -> False
-      }
-    })
-
-  // Check if dynamic module is needed (for untyped additionalProperties encoding)
+  // Untyped additionalProperties are encoded with the encode_dynamic helper.
   let needs_dynamic =
     list.any(schemas, fn(entry) {
-      let #(_, schema_ref) = entry
-      case schema_ref {
+      case entry.1 {
         Inline(ObjectSchema(additional_properties: Untyped, ..)) -> True
         _ -> False
       }
     })
-
-  // Object schemas with at least one optional non-nullable
-  // property emit `case value.<f> { option.None -> [] option.Some(x) -> ... }`
-  // wrapped in `list.flatten([...])`. Both the option module and the list
-  // module need to be imported for those modules to resolve.
-  let needs_option_and_list =
-    list.any(schemas, fn(entry) {
-      let #(_, schema_ref) = entry
-      case schema_ref {
-        Inline(ObjectSchema(properties:, required:, ..)) ->
-          properties
-          |> ir_build.sorted_entries
-          |> list.any(fn(p) {
-            let #(prop_name, prop_ref) = p
-            !list.contains(required, prop_name)
-            && !schema_utils.schema_ref_is_nullable(prop_ref, ctx)
-          })
-        _ -> False
-      }
-    })
-
-  let base_imports = case needs_dict, needs_dynamic {
-    True, True -> [
-      "gleam/dict",
-      "gleam/dynamic",
-      "gleam/dynamic/decode",
-      "gleam/json",
-      "gleam/list",
-    ]
-    True, False -> ["gleam/dict", "gleam/json", "gleam/list"]
-    _, _ -> ["gleam/json"]
-  }
-  // A top-level encoder for a `nullable: true` primitive
-  // or array schema is generated with a bare `Option(...)` parameter
-  // type. Bringing `type Option` into scope is only needed in that
-  // case; the more common record-encoder path that uses
-  // `option.None`/`option.Some` is fine with just `gleam/option`.
-  let needs_bare_option_type =
-    list.any(schemas, fn(entry) {
-      let #(_, schema_ref) = entry
-      codec_helpers.schema_ref_has_bare_option_type(schema_ref)
-    })
-  let option_import_line = case needs_bare_option_type {
-    True -> "gleam/option.{type Option}"
-    False -> "gleam/option"
-  }
-  let base_imports = case needs_option_and_list {
-    True ->
-      base_imports
-      |> ensure_import("gleam/list")
-      |> ensure_import(option_import_line)
-    False -> base_imports
-  }
-  let imports = case needs_types {
-    True ->
-      list.append(base_imports, [
-        context.config(ctx).package <> "/types",
-      ])
-    False -> base_imports
-  }
-
-  let sb =
+  let header =
     se.file_header(context.version)
-    |> se.imports(imports)
+    |> se.imports(encoder_imports(schemas, needs_dynamic, ctx))
 
   // First pass: generate inline enum encoders
   let sb =
-    list.fold(schemas, sb, fn(sb, entry) {
-      let #(name, schema_ref) = entry
-      generate_inline_enum_encoders(sb, name, schema_ref, ctx)
+    list.fold(schemas, header, fn(sb, entry) {
+      generate_inline_enum_encoders(sb, entry.0, entry.1, ctx)
     })
 
   // Second pass: generate main type encoders
   let sb =
     list.fold(schemas, sb, fn(sb, entry) {
-      let #(name, schema_ref) = entry
-      generate_encoder(sb, name, schema_ref, ctx)
+      generate_encoder(sb, entry.0, entry.1, ctx)
     })
 
-  // Generate encoders for anonymous inline schemas from operations
-  let sb = generate_anonymous_encoders(sb, ctx, operations)
+  // Generate encoders for anonymous inline schemas from operations. Only
+  // requestBody schemas need them (for client body encoding).
+  let sb =
+    list.fold(operations, sb, fn(sb, operation) {
+      case schema_utils.inline_request_body_schema(operation.operation, ctx) {
+        Some(schema_obj) -> {
+          let name =
+            naming.to_snake_case(operation.operation_id) <> "_request_body"
+          generate_encoder(sb, name, Inline(schema_obj), ctx)
+        }
+        None -> sb
+      }
+    })
 
-  // Generate encode_dynamic helper if needed for untyped additionalProperties.
-  //
-  // The fallback `_ -> json.null()` arm covers unsupported dynamic
-  // classifications (List, Dict, Tuple, etc.). Emitting the type name as a
-  // string would silently corrupt payloads; null at least fails loud when
-  // the receiving end doesn't tolerate it.
+  // The fallback `_ -> json.null()` arm of encode_dynamic covers unsupported
+  // dynamic classifications (List, Dict, Tuple, etc.). Emitting the type name
+  // as a string would silently corrupt payloads; null at least fails loud
+  // when the receiving end doesn't tolerate it.
   let sb = case needs_dynamic {
     True ->
       sb
@@ -169,6 +99,72 @@ fn generate_encoders(
   }
 
   se.to_string(sb)
+}
+
+fn encoder_imports(
+  schemas: List(#(String, SchemaRef)),
+  needs_dynamic: Bool,
+  ctx: Context,
+) -> List(String) {
+  let needs_dict =
+    list.any(schemas, fn(entry) {
+      case entry.1 {
+        Inline(ObjectSchema(additional_properties: Typed(_), ..))
+        | Inline(ObjectSchema(additional_properties: Untyped, ..)) -> True
+        _ -> False
+      }
+    })
+  let imports = case needs_dict, needs_dynamic {
+    True, True -> [
+      "gleam/dict",
+      "gleam/dynamic",
+      "gleam/dynamic/decode",
+      "gleam/json",
+      "gleam/list",
+    ]
+    True, False -> ["gleam/dict", "gleam/json", "gleam/list"]
+    False, _ -> ["gleam/json"]
+  }
+  // Object schemas with at least one omittable property emit
+  // `case value.<f> { option.None -> [] option.Some(x) -> ... }`
+  // wrapped in `list.flatten([...])`. Both the option module and the list
+  // module need to be imported for those modules to resolve.
+  let has_omittable_property =
+    list.any(schemas, fn(entry) {
+      case entry.1 {
+        Inline(ObjectSchema(properties:, required:, ..)) ->
+          dict.to_list(properties)
+          |> list.any(fn(property) {
+            is_omittable(property.0, property.1, required, ctx)
+          })
+        _ -> False
+      }
+    })
+  let imports = case has_omittable_property {
+    True ->
+      imports
+      |> ensure_import("gleam/list")
+      |> ensure_import(codec_helpers.option_import(schemas))
+    False -> imports
+  }
+  case codec_helpers.needs_types(schemas) {
+    True -> list.append(imports, [context.config(ctx).package <> "/types"])
+    False -> imports
+  }
+}
+
+/// A property that is in `properties` but not in `required`
+/// and is not `nullable: true` MUST be omitted entirely from the JSON
+/// object when its `Option` field is `None` — emitting `"<key>": null`
+/// is schema-invalid (only `nullable: true` allows null on the wire).
+fn is_omittable(
+  prop_name: String,
+  prop_ref: SchemaRef,
+  required: List(String),
+  ctx: Context,
+) -> Bool {
+  !list.contains(required, prop_name)
+  && !schema_utils.schema_ref_is_nullable(prop_ref, ctx)
 }
 
 /// Generate inline enum encoders found in object / allOf properties,
@@ -185,76 +181,24 @@ fn generate_inline_enum_encoders(
   schema_ref: SchemaRef,
   ctx: Context,
 ) -> se.StringBuilder {
-  let #(props, required) = codec_helpers.object_properties(schema_ref, ctx)
-  list.fold(props, sb, fn(sb, entry) {
-    let #(prop_name, prop_ref) = entry
-    case schema_utils.constant_property_value(prop_ref, prop_name, required) {
-      // A required inline single-value string-enum has no
-      // matching type in `types.gleam`, so generating an encoder for
-      // it would reference a non-existent type. Skip it; the parent
-      // object's encoder inlines the constant `json.string("...")`.
-      Some(_) -> sb
-      None ->
-        case prop_ref {
-          Inline(StringSchema(enum_values:, ..)) if enum_values != [] -> {
-            let enum_name =
-              ir_build.inline_enum_type_name_for(parent_name, prop_name, ctx)
-            generate_encoder(sb, enum_name, prop_ref, ctx)
-          }
-          // Recurse into nested object / allOf properties so their
-          // inline enums are emitted with the matching nested-path
-          // helper names.
-          Inline(ObjectSchema(..)) | Inline(AllOfSchema(..)) -> {
-            let nested_parent =
-              parent_name <> "_" <> naming.to_snake_case(prop_name)
-            generate_inline_enum_encoders(sb, nested_parent, prop_ref, ctx)
-          }
-          _ -> sb
-        }
+  let #(properties, required) = codec_helpers.object_properties(schema_ref, ctx)
+  use sb, #(name, property) <- list.fold(properties, sb)
+  case
+    schema_utils.constant_property_value(property, name, required),
+    property
+  {
+    None, Inline(StringSchema(enum_values: [_, ..], ..)) -> {
+      let enum_name = ir_build.inline_enum_type_name_for(parent_name, name, ctx)
+      generate_encoder(sb, enum_name, property, ctx)
     }
-  })
-}
-
-/// Generate encoders for anonymous inline schemas (response/requestBody).
-fn generate_anonymous_encoders(
-  sb: se.StringBuilder,
-  ctx: Context,
-  operations: List(context.AnalyzedOperation),
-) -> se.StringBuilder {
-  list.fold(operations, sb, fn(sb, op) {
-    let context.AnalyzedOperation(op_id, operation, _path, _method) = op
-    // Only requestBody inline schemas need encoders (for client body encoding)
-    generate_anonymous_request_body_encoder(sb, op_id, operation, ctx)
-  })
-}
-
-/// Generate encoder for an inline requestBody schema.
-fn generate_anonymous_request_body_encoder(
-  sb: se.StringBuilder,
-  op_id: String,
-  operation: openapi.Operation(Resolved),
-  ctx: Context,
-) -> se.StringBuilder {
-  case operation.request_body {
-    Some(Value(rb)) -> {
-      let content_entries = ir_build.sorted_entries(rb.content)
-      case content_entries {
-        [#(_, media_type), ..] ->
-          case media_type.schema {
-            Some(Inline(schema_obj)) -> {
-              // Filter out readOnly properties from request body encoders
-              let filtered_schema =
-                schema_utils.filter_read_only_properties(schema_obj, ctx)
-              let name = naming.to_snake_case(op_id) <> "_request_body"
-              generate_encoder(sb, name, Inline(filtered_schema), ctx)
-            }
-            _ -> sb
-          }
-        _ -> sb
-      }
+    // Recurse into nested object / allOf properties so their
+    // inline enums are emitted with the matching nested-path
+    // helper names.
+    None, Inline(ObjectSchema(..)) | None, Inline(AllOfSchema(..)) -> {
+      let nested_parent = parent_name <> "_" <> naming.to_snake_case(name)
+      generate_inline_enum_encoders(sb, nested_parent, property, ctx)
     }
-    Some(openapi.Ref(_)) -> sb
-    None -> sb
+    _, _ -> sb
   }
 }
 
@@ -282,7 +226,7 @@ fn discriminated_inner(
       // The record's fields, named as the type generator names them:
       // constant properties are left out before deduplicating.
       let props =
-        ir_build.sorted_entries(properties)
+        schema_utils.sorted_entries(properties)
         |> list.filter(fn(entry) {
           schema_utils.constant_property_value(entry.1, entry.0, required)
           == None
@@ -343,644 +287,456 @@ fn generate_encoder(
 ) -> se.StringBuilder {
   let type_name = naming.schema_to_type_name(name)
   let fn_name = "encode_" <> naming.to_snake_case(name)
-  let json_fn_name = fn_name <> "_json"
 
   case schema_ref {
-    Inline(ObjectSchema(properties:, required:, additional_properties:, ..)) -> {
-      // When additional_properties is Typed or Untyped we emit a `base_props`
-      // list and merge in dict entries; Forbidden and Unspecified
-      // both go through `json.object([...])` directly with no AP merge.
-      let has_ap = case additional_properties {
-        Typed(_) | Untyped -> True
-        Forbidden | Unspecified -> False
-      }
-
-      // Filter out readOnly properties -- they should not be sent to the server
-      let all_props = ir_build.sorted_entries(properties)
-      let all_deduped_names =
-        dedup.dedup_property_names(list.map(all_props, fn(e) { e.0 }))
-      // Build list of (prop_name, prop_ref, field_name) with readOnly filtered out
-      let props_with_names =
-        list.map2(all_props, all_deduped_names, fn(entry, field_name) {
-          let #(prop_name, prop_ref) = entry
-          #(prop_name, prop_ref, field_name)
-        })
-        |> list.filter(fn(entry) {
-          let #(_, prop_ref, _) = entry
-          !schema_utils.schema_ref_is_read_only(prop_ref, ctx)
-        })
-
-      // When the encoder body never references `value`, the parameter
-      // is bound but never read. Two shapes hit this:
-      //   (a) no surviving properties AND no additional_properties
-      //       merge — body collapses to `json.object([])`.
-      //   (b) every surviving property is a constant (`required` +
-      //       single-value enum), so each tuple emits the wire literal
-      //       directly without reading `value.<field>`.
-      // In both cases the `_json` variant takes `_value:`. The String
-      // variant below still pipes through `_json(value)` and keeps its
-      // own `value:` binding.
-      let all_constant = case props_with_names {
-        [] -> False
-        _ ->
-          list.all(props_with_names, fn(entry) {
-            let #(prop_name, prop_ref, _) = entry
-            case
-              schema_utils.constant_property_value(
-                prop_ref,
-                prop_name,
-                required,
-              )
-            {
-              Some(_) -> True
-              None -> False
-            }
-          })
-      }
-      let body_reads_value = case has_ap, props_with_names, all_constant {
-        False, [], _ -> False
-        False, _, True -> False
-        _, _, _ -> True
-      }
-      let json_value_param = case body_reads_value {
-        True -> "value"
-        False -> "_value"
-      }
-
-      // _json version: returns json.Json
-      let sb =
-        sb
-        |> se.line(
-          "pub fn "
-          <> json_fn_name
-          <> "("
-          <> json_value_param
-          <> ": types."
-          <> type_name
-          <> ") -> json.Json {",
-        )
-
-      // A property that is in `properties` but not in `required`
-      // and is not `nullable: true` MUST be omitted entirely from the JSON
-      // object when its `Option` field is `None` — emitting `"<key>": null`
-      // is schema-invalid (only `nullable: true` allows null on the wire).
-      // When any property falls into that bucket we switch the encoder
-      // shape from a static `[<pairs>]` literal to `list.flatten([<lists>])`
-      // so each optional-non-nullable property can contribute either an
-      // empty list (None) or a singleton pair list (Some).
-      let has_omittable =
-        list.any(props_with_names, fn(entry) {
-          let #(prop_name, prop_ref, _) = entry
-          !list.contains(required, prop_name)
-          && !schema_utils.schema_ref_is_nullable(prop_ref, ctx)
-        })
-
-      let sb = case has_ap, has_omittable {
-        True, False ->
-          sb
-          |> se.indent(1, "let base_props = [")
-        True, True ->
-          sb
-          |> se.indent(1, "let base_props = list.flatten([")
-        False, False ->
-          sb
-          |> se.indent(1, "json.object([")
-        False, True ->
-          sb
-          |> se.indent(1, "json.object(list.flatten([")
-      }
-      let sb =
-        list.index_fold(props_with_names, sb, fn(sb, entry, idx) {
-          let #(prop_name, prop_ref, field_name) = entry
-          let is_required = list.contains(required, prop_name)
-          let trailing = case idx == list.length(props_with_names) - 1 {
-            True -> ""
-            False -> ","
-          }
-
-          // A required inline single-value string-enum
-          // property is elided from the generated record; the wire
-          // value is fixed at codegen time. Inline `json.string(...)`
-          // here so the encoder never tries to read a field that does
-          // not exist on the Gleam record. The downstream `case`
-          // branches still pick the right tuple/list-of-lists shape
-          // because the property is required and non-nullable.
-          let encoder_expr = case
-            schema_utils.constant_property_value(prop_ref, prop_name, required)
-          {
-            Some(constant_value) ->
-              "json.string(\""
-              <> codec_helpers.escape_for_string_literal(constant_value)
-              <> "\")"
-            None ->
-              schema_ref_to_json_encoder(
-                "value." <> field_name,
-                prop_ref,
-                name,
-                prop_name,
-                ctx,
-              )
-          }
-
-          // Required+nullable properties have Gleam type
-          // Option(T) and must use json.nullable, not the bare encoder.
-          let is_nullable = schema_utils.schema_ref_is_nullable(prop_ref, ctx)
-          let is_omittable = !is_required && !is_nullable
-          case has_omittable, is_required, is_nullable, is_omittable {
-            // No optional-non-nullable in the schema → static list, current shape.
-            False, True, False, _ ->
-              sb
-              |> se.indent(
-                2,
-                "#(\"" <> prop_name <> "\", " <> encoder_expr <> ")" <> trailing,
-              )
-            False, _, _, _ ->
-              sb
-              |> se.indent(
-                2,
-                "#(\""
-                  <> prop_name
-                  <> "\", json.nullable(value."
-                  <> field_name
-                  <> ", "
-                  <> schema_ref_to_json_encoder_fn(
-                  prop_ref,
-                  name,
-                  prop_name,
-                  ctx,
-                )
-                  <> "))"
-                  <> trailing,
-              )
-            // Schema has at least one optional-non-nullable → list-of-lists.
-            True, _, _, True -> {
-              // Omit the key when the value is None.
-              // Re-derive the encoder expression with `x` substituted for
-              // `value.<field>` so we encode the unwrapped Some value.
-              let some_encoder_expr =
-                schema_ref_to_json_encoder("x", prop_ref, name, prop_name, ctx)
-              sb
-              |> se.indent(2, "case value." <> field_name <> " {")
-              |> se.indent(3, "option.None -> []")
-              |> se.indent(
-                3,
-                "option.Some(x) -> [#(\""
-                  <> prop_name
-                  <> "\", "
-                  <> some_encoder_expr
-                  <> ")]",
-              )
-              |> se.indent(2, "}" <> trailing)
-            }
-            True, True, False, _ ->
-              sb
-              |> se.indent(
-                2,
-                "[#(\""
-                  <> prop_name
-                  <> "\", "
-                  <> encoder_expr
-                  <> ")]"
-                  <> trailing,
-              )
-            True, _, _, _ ->
-              // Required+nullable or optional+nullable: keep `json.nullable`
-              // (None → wire-format null is permitted because nullable: true).
-              sb
-              |> se.indent(
-                2,
-                "[#(\""
-                  <> prop_name
-                  <> "\", json.nullable(value."
-                  <> field_name
-                  <> ", "
-                  <> schema_ref_to_json_encoder_fn(
-                  prop_ref,
-                  name,
-                  prop_name,
-                  ctx,
-                )
-                  <> "))]"
-                  <> trailing,
-              )
-          }
-        })
-
-      let close_props_list = case has_omittable {
-        True -> "])"
-        False -> "]"
-      }
-      let sb = case additional_properties {
-        Typed(ap_ref) -> {
-          let inner_encoder_fn =
-            schema_ref_to_json_encoder_fn(
-              ap_ref,
-              name,
-              "additional_properties",
-              ctx,
-            )
-          // Each statement of the lambda body is emitted via
-          // a separate `se.indent` call rather than as embedded `\n`
-          // inside one string, which keeps the statements readable.
-          sb
-          |> se.indent(1, close_props_list)
-          |> se.indent(1, "let extra_props =")
-          |> se.indent(2, "dict.to_list(value.additional_properties)")
-          |> se.indent(2, "|> list.map(fn(entry) {")
-          |> se.indent(3, "let #(k, v) = entry")
-          |> se.indent(3, "#(k, " <> inner_encoder_fn <> "(v))")
-          |> se.indent(2, "})")
-          |> se.indent(1, "json.object(list.append(base_props, extra_props))")
-        }
-        Untyped -> {
-          // Untyped additional_properties (Dynamic) are re-encoded using
-          // dynamic type inspection to preserve round-trip fidelity.
-          // Same multi-step builder shape as the Typed branch.
-          sb
-          |> se.indent(1, close_props_list)
-          |> se.indent(1, "let extra_props =")
-          |> se.indent(2, "dict.to_list(value.additional_properties)")
-          |> se.indent(2, "|> list.map(fn(entry) {")
-          |> se.indent(3, "let #(k, v) = entry")
-          |> se.indent(3, "#(k, encode_dynamic(v))")
-          |> se.indent(2, "})")
-          |> se.indent(1, "json.object(list.append(base_props, extra_props))")
-        }
-        Forbidden | Unspecified ->
-          sb
-          |> se.indent(1, case has_omittable {
-            True -> "]))"
-            False -> "])"
-          })
-      }
-
-      let sb =
-        sb
-        |> se.line("}")
-        |> se.blank_line()
-
-      // String version: wraps _json
-      sb
-      |> se.line(
-        "pub fn " <> fn_name <> "(value: types." <> type_name <> ") -> String {",
+    Inline(ObjectSchema(properties:, required:, additional_properties:, ..)) ->
+      generate_object_encoder(
+        sb,
+        name,
+        fn_name,
+        properties,
+        required,
+        additional_properties,
+        ctx,
       )
-      |> se.indent(1, json_fn_name <> "(value) |> json.to_string()")
-      |> se.line("}")
-      |> se.blank_line()
-    }
 
-    Inline(StringSchema(enum_values:, ..)) if enum_values != [] -> {
-      let enc_deduped_variants = dedup.dedup_enum_variants(enum_values)
-      // _json version: returns json.Json
-      let sb =
-        sb
-        |> se.line(
-          "pub fn "
-          <> json_fn_name
-          <> "(value: types."
-          <> type_name
-          <> ") -> json.Json {",
-        )
-        |> se.indent(1, "let str = case value {")
-
-      let component_type_names = context.component_type_names(ctx)
-      let sb =
-        list.fold(list.zip(enum_values, enc_deduped_variants), sb, fn(sb, pair) {
-          let #(value, variant_suffix) = pair
-          let variant =
-            naming.dedup_enum_variant_name(
-              naming.schema_to_type_name(type_name) <> variant_suffix,
-              component_type_names,
-            )
-          sb
-          |> se.indent(2, "types." <> variant <> " -> \"" <> value <> "\"")
-        })
-
-      let sb =
-        sb
-        |> se.indent(1, "}")
-        |> se.indent(1, "json.string(str)")
-        |> se.line("}")
-        |> se.blank_line()
-
-      // String version (JSON-encoded with quotes)
-      let sb =
-        sb
-        |> se.line(
-          "pub fn "
-          <> fn_name
-          <> "(value: types."
-          <> type_name
-          <> ") -> String {",
-        )
-        |> se.indent(1, json_fn_name <> "(value) |> json.to_string()")
-        |> se.line("}")
-        |> se.blank_line()
-
-      // Plain string version for URL/header serialization (no JSON quotes)
-      let to_string_fn_name = fn_name <> "_to_string"
-      let sb =
-        sb
-        |> se.line(
-          "pub fn "
-          <> to_string_fn_name
-          <> "(value: types."
-          <> type_name
-          <> ") -> String {",
-        )
-        |> se.indent(1, "case value {")
-
-      let sb =
-        list.fold(list.zip(enum_values, enc_deduped_variants), sb, fn(sb, pair) {
-          let #(value, variant_suffix) = pair
-          let variant =
-            naming.dedup_enum_variant_name(
-              naming.schema_to_type_name(type_name) <> variant_suffix,
-              component_type_names,
-            )
-          sb
-          |> se.indent(2, "types." <> variant <> " -> \"" <> value <> "\"")
-        })
-
-      sb
-      |> se.indent(1, "}")
-      |> se.line("}")
-      |> se.blank_line()
-    }
+    Inline(StringSchema(enum_values: [_, ..] as enum_values, ..)) ->
+      generate_enum_encoder(sb, type_name, fn_name, enum_values, ctx)
 
     Inline(AllOfSchema(metadata:, schemas:)) -> {
-      let merged = allof_merge.merge_allof_schemas(schemas, ctx)
-      let merged_schema =
-        Inline(ObjectSchema(
-          metadata:,
-          properties: merged.properties,
-          required: merged.required,
-          additional_properties: merged.additional_properties,
-          min_properties: option.None,
-          max_properties: option.None,
-        ))
-      generate_encoder(sb, name, merged_schema, ctx)
+      let merged = allof_merge.merged_object(metadata, schemas, ctx)
+      generate_encoder(sb, name, Inline(merged), ctx)
     }
 
     Inline(OneOfSchema(schemas:, discriminator:, ..)) -> {
-      // oneOf encoder: pattern match on tagged union variants
-      let all_refs =
-        list.all(schemas, fn(s) {
-          case s {
-            Reference(..) -> True
-            _ -> False
-          }
-        })
-      case all_refs {
-        False ->
-          panic as {
-            "oaspec: oneOf schema '"
-            <> name
-            <> "' contains inline variant(s) which are not supported for encoder generation. "
-            <> "Move all oneOf variants to components/schemas and use $ref instead."
-          }
-        True -> {
-          let sb =
-            sb
-            |> se.line(
-              "pub fn "
-              <> json_fn_name
-              <> "(value: types."
-              <> type_name
-              <> ") -> json.Json {",
-            )
-            |> se.indent(1, "case value {")
-          let sb =
-            list.fold(schemas, sb, fn(sb, s_ref) {
-              case s_ref {
-                Reference(name:, ref:) -> {
-                  let variant_type = naming.schema_to_type_name(name)
-                  let variant_name = type_name <> variant_type
-                  let inner_encoder =
-                    "encode_" <> naming.to_snake_case(name) <> "_json"
-                  let #(binding, inner) = case discriminator {
-                    Some(disc) -> discriminated_inner(disc, name, ref, ctx)
-                    None -> #("inner", "inner")
-                  }
-                  sb
-                  |> se.indent(
-                    2,
-                    "types."
-                      <> variant_name
-                      <> "("
-                      <> binding
-                      <> ") -> "
-                      <> inner_encoder
-                      <> "("
-                      <> inner
-                      <> ")",
-                  )
-                }
-                _ -> sb
-              }
-            })
-          let sb =
-            sb
-            |> se.indent(1, "}")
-            |> se.line("}")
-            |> se.blank_line()
-          sb
-          |> se.line(
-            "pub fn "
-            <> fn_name
-            <> "(value: types."
-            <> type_name
-            <> ") -> String {",
-          )
-          |> se.indent(1, json_fn_name <> "(value) |> json.to_string()")
-          |> se.line("}")
-          |> se.blank_line()
-        }
-      }
+      require_references(name, "oneOf", schemas)
+      generate_oneof_encoder(
+        sb,
+        type_name,
+        fn_name,
+        schemas,
+        discriminator,
+        ctx,
+      )
     }
 
     Inline(AnyOfSchema(schemas:, ..)) -> {
-      // anyOf encoder: encode the first non-None field from the record
-      let all_refs =
-        list.all(schemas, fn(s) {
-          case s {
-            Reference(..) -> True
-            _ -> False
-          }
-        })
-      case all_refs {
-        False ->
-          panic as {
-            "oaspec: anyOf schema '"
-            <> name
-            <> "' contains inline variant(s) which are not supported for encoder generation. "
-            <> "Move all anyOf variants to components/schemas and use $ref instead."
-          }
-        True -> {
-          let variant_fields =
-            list.map(schemas, fn(s_ref) {
-              case s_ref {
-                Reference(name:, ..) -> #(
-                  naming.to_snake_case(name),
-                  "encode_" <> naming.to_snake_case(name) <> "_json",
-                )
-                Inline(_) -> #("unknown", "json.null")
-              }
-            })
-          // _json version: try each field in order, encode first Some
-          let sb =
-            sb
-            |> se.line(
-              "pub fn "
-              <> json_fn_name
-              <> "(value: types."
-              <> type_name
-              <> ") -> json.Json {",
-            )
-          let sb =
-            list.fold(variant_fields, sb, fn(sb, field) {
-              let #(field_name, encoder_fn) = field
-              sb
-              |> se.indent(1, "case value." <> field_name <> " {")
-              |> se.indent(2, "option.Some(v) -> " <> encoder_fn <> "(v)")
-              |> se.indent(2, "option.None ->")
-            })
-          let sb =
-            sb
-            |> se.indent({ list.length(variant_fields) + 1 }, "json.null()")
-          // Close all the case expressions
-          let sb =
-            list.fold(variant_fields, sb, fn(sb, _) { sb |> se.indent(1, "}") })
-          let sb =
-            sb
-            |> se.line("}")
-            |> se.blank_line()
-          // String version
-          sb
-          |> se.line(
-            "pub fn "
-            <> fn_name
-            <> "(value: types."
-            <> type_name
-            <> ") -> String {",
-          )
-          |> se.indent(1, json_fn_name <> "(value) |> json.to_string()")
-          |> se.line("}")
-          |> se.blank_line()
-        }
-      }
+      require_references(name, "anyOf", schemas)
+      generate_anyof_encoder(sb, type_name, fn_name, schemas)
     }
 
-    Inline(StringSchema(metadata:, enum_values: [], ..)) -> {
-      let #(gleam_type, json_expr) = case metadata.nullable {
-        True -> #("Option(String)", "json.nullable(value, json.string)")
-        False -> #("String", "json.string(value)")
-      }
-      generate_primitive_encoder(
+    Inline(StringSchema(metadata:, enum_values: [], ..) as schema_obj)
+    | Inline(IntegerSchema(metadata:, ..) as schema_obj)
+    | Inline(NumberSchema(metadata:, ..) as schema_obj)
+    | Inline(BooleanSchema(metadata:) as schema_obj) ->
+      generate_simple_encoder(
         sb,
         fn_name,
-        json_fn_name,
-        gleam_type,
-        json_expr,
+        schema_dispatch.schema_type(schema_obj),
+        case metadata.nullable {
+          True ->
+            "json.nullable(value, "
+            <> schema_dispatch.json_encoder_fn(schema_ref)
+            <> ")"
+          False -> schema_dispatch.json_encoder_expr(schema_ref, "value")
+        },
       )
-    }
-
-    Inline(IntegerSchema(metadata:, ..)) -> {
-      let #(gleam_type, json_expr) = case metadata.nullable {
-        True -> #("Option(Int)", "json.nullable(value, json.int)")
-        False -> #("Int", "json.int(value)")
-      }
-      generate_primitive_encoder(
-        sb,
-        fn_name,
-        json_fn_name,
-        gleam_type,
-        json_expr,
-      )
-    }
-
-    Inline(NumberSchema(metadata:, ..)) -> {
-      let #(gleam_type, json_expr) = case metadata.nullable {
-        True -> #("Option(Float)", "json.nullable(value, json.float)")
-        False -> #("Float", "json.float(value)")
-      }
-      generate_primitive_encoder(
-        sb,
-        fn_name,
-        json_fn_name,
-        gleam_type,
-        json_expr,
-      )
-    }
-
-    Inline(BooleanSchema(metadata:)) -> {
-      let #(gleam_type, json_expr) = case metadata.nullable {
-        True -> #("Option(Bool)", "json.nullable(value, json.bool)")
-        False -> #("Bool", "json.bool(value)")
-      }
-      generate_primitive_encoder(
-        sb,
-        fn_name,
-        json_fn_name,
-        gleam_type,
-        json_expr,
-      )
-    }
 
     Inline(ArraySchema(metadata:, items:, ..)) -> {
       // A top-level nullable array schema gets its type
       // alias rendered as `Option(List(T))`, so the encoder must accept
       // `Option(List(T))` and use `json.nullable(value, ...)` instead
-      // of the bare `json.array(...)` it had been emitting.
-      let inner_type = codec_helpers.qualified_schema_ref_type(items)
-      let list_type = "List(" <> inner_type <> ")"
+      // of the bare `json.array(...)`.
+      let list_type =
+        "List(" <> codec_helpers.qualified_schema_ref_type(items) <> ")"
       // Items dispatch through `json_encoder_fn_for_array_items` so the
       // parent schema name is never spliced into an inline-enum
       // encoder reference (the IR collapses array items of inline
       // string-enums to `List(String)`).
-      let inner_encoder = json_encoder_fn_for_array_items(items, name, "", ctx)
-      let array_expr = "json.array(value, " <> inner_encoder <> ")"
-      let #(gleam_type, json_expr) = case metadata.nullable {
-        True -> #(
-          "Option(" <> list_type <> ")",
-          "json.nullable(value, fn(value) { " <> array_expr <> " })",
-        )
-        False -> #(list_type, array_expr)
+      let array_expr =
+        "json.array(value, "
+        <> json_encoder_fn_for_array_items(items, name, "", ctx)
+        <> ")"
+      case metadata.nullable {
+        True ->
+          generate_simple_encoder(
+            sb,
+            fn_name,
+            "Option(" <> list_type <> ")",
+            "json.nullable(value, fn(value) { " <> array_expr <> " })",
+          )
+        False -> generate_simple_encoder(sb, fn_name, list_type, array_expr)
       }
-      generate_primitive_encoder(
-        sb,
-        fn_name,
-        json_fn_name,
-        gleam_type,
-        json_expr,
-      )
     }
 
-    _ -> sb
+    Reference(..) -> sb
   }
 }
 
-/// Generate encoder for a primitive type (String, Int, Float, Bool) or Array.
-fn generate_primitive_encoder(
+/// Encoders exist only for unions of component schemas. The validator
+/// rejects the rest, so reaching the panic is a generator bug.
+fn require_references(
+  name: String,
+  keyword: String,
+  schemas: List(SchemaRef),
+) -> Nil {
+  use <- bool.guard(schema_utils.all_references(schemas), Nil)
+  panic as {
+    "oaspec: "
+    <> keyword
+    <> " schema '"
+    <> name
+    <> "' contains inline variant(s) which are not supported for encoder generation. "
+    <> "Move all "
+    <> keyword
+    <> " variants to components/schemas and use $ref instead."
+  }
+}
+
+/// Open the `<fn_name>_json` function, which returns `json.Json`.
+fn open_json_encoder(
   sb: se.StringBuilder,
   fn_name: String,
-  json_fn_name: String,
+  parameter: String,
   gleam_type: String,
-  json_expr: String,
 ) -> se.StringBuilder {
   sb
   |> se.line(
-    "pub fn " <> json_fn_name <> "(value: " <> gleam_type <> ") -> json.Json {",
+    "pub fn "
+    <> fn_name
+    <> "_json("
+    <> parameter
+    <> ": "
+    <> gleam_type
+    <> ") -> json.Json {",
   )
-  |> se.indent(1, json_expr)
+}
+
+/// Close the `<fn_name>_json` function and add the `<fn_name>` one, which
+/// returns the JSON text.
+fn close_json_encoder(
+  sb: se.StringBuilder,
+  fn_name: String,
+  gleam_type: String,
+) -> se.StringBuilder {
+  sb
   |> se.line("}")
   |> se.blank_line()
   |> se.line(
     "pub fn " <> fn_name <> "(value: " <> gleam_type <> ") -> String {",
   )
-  |> se.indent(1, json_fn_name <> "(value) |> json.to_string()")
+  |> se.indent(1, fn_name <> "_json(value) |> json.to_string()")
   |> se.line("}")
   |> se.blank_line()
+}
+
+fn generate_object_encoder(
+  sb: se.StringBuilder,
+  name: String,
+  fn_name: String,
+  properties: Dict(String, SchemaRef),
+  required: List(String),
+  additional_properties: openapi.AdditionalProperties,
+  ctx: Context,
+) -> se.StringBuilder {
+  let gleam_type = schema_dispatch.component_type(name)
+  // When additional_properties is Typed or Untyped we emit a `base_props`
+  // list and merge in dict entries; Forbidden and Unspecified
+  // both go through `json.object([...])` directly with no merge.
+  let encode_additional_property = case additional_properties {
+    Typed(value_ref) ->
+      Some(schema_ref_to_json_encoder_fn(
+        value_ref,
+        name,
+        "additional_properties",
+        ctx,
+      ))
+    // Untyped values (Dynamic) are re-encoded using
+    // dynamic type inspection to preserve round-trip fidelity.
+    Untyped -> Some("encode_dynamic")
+    Forbidden | Unspecified -> None
+  }
+
+  let all_properties = schema_utils.sorted_entries(properties)
+  let field_names =
+    dedup.dedup_property_names(list.map(all_properties, fn(entry) { entry.0 }))
+  // Filter out readOnly properties -- they should not be sent to the server
+  let fields =
+    list.zip(all_properties, field_names)
+    |> list.filter(fn(field) {
+      !schema_utils.schema_ref_is_read_only(field.0.1, ctx)
+    })
+  let has_omittable =
+    list.any(fields, fn(field) {
+      let #(#(prop_name, prop_ref), _) = field
+      is_omittable(prop_name, prop_ref, required, ctx)
+    })
+
+  // The body never reads `value` when it has no additional_properties to
+  // merge and every field (if any) is a constant (`required` +
+  // single-value enum), whose wire literal is emitted directly. The `_json`
+  // variant then takes `_value:`. The String variant still pipes through
+  // `_json(value)` and keeps its own `value:` binding.
+  let all_constant =
+    list.all(fields, fn(field) {
+      let #(#(prop_name, prop_ref), _) = field
+      schema_utils.constant_property_value(prop_ref, prop_name, required)
+      != None
+    })
+  let parameter = case encode_additional_property, all_constant {
+    None, True -> "_value"
+    None, False | Some(_), _ -> "value"
+  }
+
+  // When a property is omittable the encoder switches from a static
+  // `[<pairs>]` literal to `list.flatten([<lists>])`, so each omittable
+  // property can contribute either an empty list (None) or a singleton
+  // pair list (Some).
+  let #(open_list, close_list) = case has_omittable {
+    True -> #("list.flatten([", "])")
+    False -> #("[", "]")
+  }
+  let sb =
+    sb
+    |> open_json_encoder(fn_name, parameter, gleam_type)
+    |> se.indent(1, case encode_additional_property {
+      Some(_) -> "let base_props = " <> open_list
+      None -> "json.object(" <> open_list
+    })
+  let last_index = list.length(fields) - 1
+  let sb =
+    list.index_fold(fields, sb, fn(sb, field, index) {
+      let #(#(prop_name, prop_ref), field_name) = field
+      let separator = case index == last_index {
+        True -> ""
+        False -> ","
+      }
+      emit_field_encoder(
+        sb,
+        name,
+        prop_name,
+        prop_ref,
+        field_name,
+        required,
+        has_omittable,
+        separator,
+        ctx,
+      )
+    })
+  case encode_additional_property {
+    Some(encode_value) ->
+      sb
+      |> se.indent(1, close_list)
+      |> se.indent(1, "let extra_props =")
+      |> se.indent(2, "dict.to_list(value.additional_properties)")
+      |> se.indent(2, "|> list.map(fn(entry) {")
+      |> se.indent(3, "let #(k, v) = entry")
+      |> se.indent(3, "#(k, " <> encode_value <> "(v))")
+      |> se.indent(2, "})")
+      |> se.indent(1, "json.object(list.append(base_props, extra_props))")
+    None -> sb |> se.indent(1, close_list <> ")")
+  }
+  |> close_json_encoder(fn_name, gleam_type)
+}
+
+/// Emit one element of the encoder's property list: a key/value pair, or
+/// a list of pairs when `in_lists` is set.
+fn emit_field_encoder(
+  sb: se.StringBuilder,
+  parent_name: String,
+  prop_name: String,
+  prop_ref: SchemaRef,
+  field_name: String,
+  required: List(String),
+  in_lists: Bool,
+  separator: String,
+  ctx: Context,
+) -> se.StringBuilder {
+  let pair = fn(encoder) { "#(\"" <> prop_name <> "\", " <> encoder <> ")" }
+  case is_omittable(prop_name, prop_ref, required, ctx) {
+    // Omit the key when the value is None.
+    True ->
+      sb
+      |> se.indent(2, "case value." <> field_name <> " {")
+      |> se.indent(3, "option.None -> []")
+      |> se.indent(
+        3,
+        "option.Some(x) -> ["
+          <> pair(schema_ref_to_json_encoder(
+          "x",
+          prop_ref,
+          parent_name,
+          prop_name,
+          ctx,
+        ))
+          <> "]",
+      )
+      |> se.indent(2, "}" <> separator)
+    False -> {
+      let encoder = case
+        schema_utils.constant_property_value(prop_ref, prop_name, required),
+        schema_utils.schema_ref_is_nullable(prop_ref, ctx)
+      {
+        // A required inline single-value string-enum
+        // property is elided from the generated record; the wire
+        // value is fixed at codegen time. Inline `json.string(...)`
+        // here so the encoder never tries to read a field that does
+        // not exist on the Gleam record.
+        Some(constant_value), _ ->
+          "json.string(\""
+          <> codec_helpers.escape_for_string_literal(constant_value)
+          <> "\")"
+        // Nullable properties have Gleam type
+        // Option(T) and must use json.nullable, not the bare encoder.
+        None, True ->
+          "json.nullable(value."
+          <> field_name
+          <> ", "
+          <> schema_ref_to_json_encoder_fn(
+            prop_ref,
+            parent_name,
+            prop_name,
+            ctx,
+          )
+          <> ")"
+        None, False ->
+          schema_ref_to_json_encoder(
+            "value." <> field_name,
+            prop_ref,
+            parent_name,
+            prop_name,
+            ctx,
+          )
+      }
+      se.indent(sb, 2, case in_lists {
+        True -> "[" <> pair(encoder) <> "]" <> separator
+        False -> pair(encoder) <> separator
+      })
+    }
+  }
+}
+
+fn generate_enum_encoder(
+  sb: se.StringBuilder,
+  type_name: String,
+  fn_name: String,
+  enum_values: List(String),
+  ctx: Context,
+) -> se.StringBuilder {
+  let gleam_type = "types." <> type_name
+  let variants =
+    list.zip(
+      ir_build.enum_variant_names(type_name, enum_values, ctx),
+      enum_values,
+    )
+  let emit_variants = fn(sb) {
+    use sb, #(variant, value) <- list.fold(variants, sb)
+    se.indent(sb, 2, "types." <> variant <> " -> \"" <> value <> "\"")
+  }
+  sb
+  |> open_json_encoder(fn_name, "value", gleam_type)
+  |> se.indent(1, "let str = case value {")
+  |> emit_variants
+  |> se.indent(1, "}")
+  |> se.indent(1, "json.string(str)")
+  |> close_json_encoder(fn_name, gleam_type)
+  // Plain string version for URL/header serialization (no JSON quotes)
+  |> se.line(
+    "pub fn "
+    <> fn_name
+    <> "_to_string(value: "
+    <> gleam_type
+    <> ") -> String {",
+  )
+  |> se.indent(1, "case value {")
+  |> emit_variants
+  |> se.indent(1, "}")
+  |> se.line("}")
+  |> se.blank_line()
+}
+
+/// oneOf encoder: pattern match on tagged union variants
+fn generate_oneof_encoder(
+  sb: se.StringBuilder,
+  type_name: String,
+  fn_name: String,
+  schemas: List(SchemaRef),
+  discriminator: Option(openapi.Discriminator),
+  ctx: Context,
+) -> se.StringBuilder {
+  let gleam_type = "types." <> type_name
+  let sb =
+    sb
+    |> open_json_encoder(fn_name, "value", gleam_type)
+    |> se.indent(1, "case value {")
+  list.fold(schemas, sb, fn(sb, schema_ref) {
+    case schema_ref {
+      Reference(name:, ref:) -> {
+        let #(binding, inner) = case discriminator {
+          Some(discriminator) ->
+            discriminated_inner(discriminator, name, ref, ctx)
+          None -> #("inner", "inner")
+        }
+        se.indent(
+          sb,
+          2,
+          gleam_type
+            <> naming.schema_to_type_name(name)
+            <> "("
+            <> binding
+            <> ") -> "
+            <> schema_dispatch.json_encoder_expr(schema_ref, inner),
+        )
+      }
+      Inline(_) -> sb
+    }
+  })
+  |> se.indent(1, "}")
+  |> close_json_encoder(fn_name, gleam_type)
+}
+
+/// anyOf encoder: encode the first non-None field from the record
+fn generate_anyof_encoder(
+  sb: se.StringBuilder,
+  type_name: String,
+  fn_name: String,
+  schemas: List(SchemaRef),
+) -> se.StringBuilder {
+  let gleam_type = "types." <> type_name
+  let sb = open_json_encoder(sb, fn_name, "value", gleam_type)
+  let sb =
+    list.fold(schemas, sb, fn(sb, schema_ref) {
+      case schema_ref {
+        Reference(name:, ..) ->
+          sb
+          |> se.indent(1, "case value." <> naming.to_snake_case(name) <> " {")
+          |> se.indent(
+            2,
+            "option.Some(v) -> "
+              <> schema_dispatch.json_encoder_expr(schema_ref, "v"),
+          )
+          |> se.indent(2, "option.None ->")
+        Inline(_) -> sb
+      }
+    })
+    |> se.indent(list.length(schemas) + 1, "json.null()")
+  // Close all the case expressions
+  list.fold(schemas, sb, fn(sb, _) { se.indent(sb, 1, "}") })
+  |> close_json_encoder(fn_name, gleam_type)
+}
+
+/// Generate an encoder whose body is the single expression `json_expr`.
+/// Used for primitive types and arrays.
+fn generate_simple_encoder(
+  sb: se.StringBuilder,
+  fn_name: String,
+  gleam_type: String,
+  json_expr: String,
+) -> se.StringBuilder {
+  sb
+  |> open_json_encoder(fn_name, "value", gleam_type)
+  |> se.indent(1, json_expr)
+  |> close_json_encoder(fn_name, gleam_type)
 }
 
 /// Convert a SchemaRef to a json.Json encoder expression.
@@ -995,17 +751,11 @@ fn schema_ref_to_json_encoder(
   ctx: Context,
 ) -> String {
   case ref {
-    Inline(StringSchema(enum_values:, ..)) if enum_values != [] -> {
-      let fn_name =
-        "encode_"
-        <> naming.to_snake_case(ir_build.inline_enum_type_name_for(
-          parent_name,
-          prop_name,
-          ctx,
-        ))
-        <> "_json"
-      fn_name <> "(" <> value_expr <> ")"
-    }
+    Inline(StringSchema(enum_values: [_, ..], ..)) ->
+      schema_ref_to_json_encoder_fn(ref, parent_name, prop_name, ctx)
+      <> "("
+      <> value_expr
+      <> ")"
     Inline(ArraySchema(items:, ..)) -> {
       // Array items skip the inline-enum encoder dispatch — the IR
       // collapses item types to bare primitives, so the encoder must

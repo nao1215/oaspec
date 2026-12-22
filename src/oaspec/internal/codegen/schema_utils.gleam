@@ -1,15 +1,18 @@
 /// Shared schema analysis utilities used by types.gleam, ir_build.gleam
 /// and the other codegen modules.
-import gleam/dict
+import gleam/dict.{type Dict}
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/set
+import gleam/string
 import oaspec/internal/codegen/context.{type Context}
 import oaspec/internal/openapi/resolver
+import oaspec/internal/util/http
 import oaspec/openapi.{
+  type HttpStatusCode, type MediaType, type Operation, type Resolved,
   type SchemaObject, type SchemaRef, AllOfSchema, ArraySchema, BooleanSchema,
-  Forbidden, Inline, IntegerSchema, NumberSchema, ObjectSchema, OneOfSchema,
-  Reference, StringSchema, Typed, Untyped,
+  Forbidden, Inline, IntegerSchema, NumberSchema, ObjectSchema, OneOfSchema, Ref,
+  Reference, StringSchema, Typed, Untyped, Value,
 }
 
 /// Whether `leaf` holds for the schema or for a schema it is built from:
@@ -235,39 +238,23 @@ pub fn schema_ref_is_write_only(ref: SchemaRef, ctx: Context) -> Bool {
 
 /// Filter readOnly properties from an ObjectSchema for request body context.
 /// Returns a new schema with readOnly properties removed.
-pub fn filter_read_only_properties(
+fn filter_read_only_properties(
   schema_obj: SchemaObject,
   ctx: Context,
 ) -> SchemaObject {
+  reject_properties(schema_obj, schema_ref_is_read_only(_, ctx))
+}
+
+fn reject_properties(
+  schema_obj: SchemaObject,
+  reject: fn(SchemaRef) -> Bool,
+) -> SchemaObject {
   case schema_obj {
-    ObjectSchema(
-      metadata:,
-      properties:,
-      required:,
-      additional_properties:,
-      min_properties:,
-      max_properties:,
-    ) -> {
-      let filtered_props =
-        dict.filter(properties, fn(_name, prop_ref) {
-          !schema_ref_is_read_only(prop_ref, ctx)
-        })
-      let filtered_required =
-        list.filter(required, fn(name) {
-          case dict.get(filtered_props, name) {
-            Ok(_) -> True
-            // nolint: thrown_away_error -- dict miss means the required field was filtered out; no error value to preserve
-            Error(_) -> False
-          }
-        })
-      ObjectSchema(
-        metadata:,
-        properties: filtered_props,
-        required: filtered_required,
-        additional_properties:,
-        min_properties:,
-        max_properties:,
-      )
+    ObjectSchema(properties:, required:, ..) -> {
+      let properties =
+        dict.filter(properties, fn(_name, property) { !reject(property) })
+      let required = list.filter(required, dict.has_key(properties, _))
+      ObjectSchema(..schema_obj, properties:, required:)
     }
     _ -> schema_obj
   }
@@ -275,42 +262,76 @@ pub fn filter_read_only_properties(
 
 /// Filter writeOnly properties from an ObjectSchema for response body context.
 /// Returns a new schema with writeOnly properties removed.
-pub fn filter_write_only_properties(
+fn filter_write_only_properties(
   schema_obj: SchemaObject,
   ctx: Context,
 ) -> SchemaObject {
-  case schema_obj {
-    ObjectSchema(
-      metadata:,
-      properties:,
-      required:,
-      additional_properties:,
-      min_properties:,
-      max_properties:,
-    ) -> {
-      let filtered_props =
-        dict.filter(properties, fn(_name, prop_ref) {
-          !schema_ref_is_write_only(prop_ref, ctx)
-        })
-      let filtered_required =
-        list.filter(required, fn(name) {
-          case dict.get(filtered_props, name) {
-            Ok(_) -> True
-            // nolint: thrown_away_error -- dict miss means the required field was filtered out; no error value to preserve
-            Error(_) -> False
-          }
-        })
-      ObjectSchema(
-        metadata:,
-        properties: filtered_props,
-        required: filtered_required,
-        additional_properties:,
-        min_properties:,
-        max_properties:,
-      )
-    }
-    _ -> schema_obj
+  reject_properties(schema_obj, schema_ref_is_write_only(_, ctx))
+}
+
+/// The schema of the first media type when it is inline, as the generators
+/// name an anonymous type after it.
+fn first_inline_schema(
+  content: Dict(String, MediaType),
+) -> Option(SchemaObject) {
+  case sorted_entries(content) {
+    [#(_, openapi.MediaType(schema: Some(Inline(schema_obj)), ..)), ..] ->
+      Some(schema_obj)
+    _ -> None
   }
+}
+
+/// The inline response schemas an anonymous type is generated for, in
+/// status order, without the writeOnly properties a response cannot carry.
+pub fn inline_response_schemas(
+  operation: Operation(Resolved),
+  ctx: Context,
+) -> List(#(HttpStatusCode, SchemaObject)) {
+  dict.to_list(operation.responses)
+  |> http.sort_response_entries
+  |> list.filter_map(fn(entry) {
+    case entry.1 {
+      Value(response) ->
+        first_inline_schema(response.content)
+        |> option.map(fn(schema_obj) {
+          #(entry.0, filter_write_only_properties(schema_obj, ctx))
+        })
+        |> option.to_result(Nil)
+      Ref(_) -> Error(Nil)
+    }
+  })
+}
+
+/// The inline request body schema an anonymous type is generated for,
+/// without the readOnly properties a request must not carry.
+pub fn inline_request_body_schema(
+  operation: Operation(Resolved),
+  ctx: Context,
+) -> Option(SchemaObject) {
+  case operation.request_body {
+    Some(Value(body)) ->
+      first_inline_schema(body.content)
+      |> option.map(filter_read_only_properties(_, ctx))
+    Some(Ref(_)) | None -> None
+  }
+}
+
+/// Whether every branch of a oneOf / anyOf is a `$ref`.
+pub fn all_references(schemas: List(SchemaRef)) -> Bool {
+  list.all(schemas, fn(schema_ref) {
+    case schema_ref {
+      Reference(..) -> True
+      Inline(_) -> False
+    }
+  })
+}
+
+/// Sort dict entries by key for deterministic output ordering.
+/// Gleam Dict does not guarantee iteration order, so all codegen paths
+/// that produce output from dict entries must sort first.
+pub fn sorted_entries(entries: Dict(String, a)) -> List(#(String, a)) {
+  dict.to_list(entries)
+  |> list.sort(fn(left, right) { string.compare(left.0, right.0) })
 }
 
 /// True when `schema_ref` is, or is a `$ref` to, a string, integer, number

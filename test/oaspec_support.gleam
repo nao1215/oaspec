@@ -9851,7 +9851,7 @@ pub fn schema_dispatch_to_string_expr_case() {
 /// IR renderer produces correct type alias.
 pub fn ir_render_type_alias_case() {
   let module =
-    ir.module(header: "test", imports: [], declarations: [
+    ir.module(imports: [], declarations: [
       ir.declaration(
         doc: None,
         type_def: ir.TypeAlias(name: "UserId", target: "String"),
@@ -9865,7 +9865,7 @@ pub fn ir_render_type_alias_case() {
 /// IR renderer produces correct union type.
 pub fn ir_render_union_type_case() {
   let module =
-    ir.module(header: "test", imports: [], declarations: [
+    ir.module(imports: [], declarations: [
       ir.declaration(
         doc: None,
         type_def: ir.UnionType(name: "Shape", variants: [
@@ -9886,7 +9886,7 @@ pub fn ir_render_union_type_case() {
 /// IR renderer produces correct record type.
 pub fn ir_render_record_type_case() {
   let module =
-    ir.module(header: "test", imports: [], declarations: [
+    ir.module(imports: [], declarations: [
       ir.declaration(
         doc: None,
         type_def: ir.RecordType(name: "User", fields: [

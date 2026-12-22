@@ -358,7 +358,7 @@ fn collect_guard_functions_for_schema_object(
       }
       list.append(
         count_guard,
-        ir_build.sorted_entries(properties)
+        schema_utils.sorted_entries(properties)
           |> list.flat_map(fn(entry) {
             let #(prop_name, prop_ref) = entry
             collect_field_guard_functions(name, prop_name, prop_ref, ctx)
@@ -369,7 +369,7 @@ fn collect_guard_functions_for_schema_object(
     AllOfSchema(schemas:, ..) ->
       list.append(
         [],
-        ir_build.sorted_entries(
+        schema_utils.sorted_entries(
           allof_merge.merge_allof_schemas(schemas, ctx).properties,
         )
           |> list.flat_map(fn(entry) {
@@ -1580,7 +1580,7 @@ fn collect_guard_calls_visiting(
       ..,
     )) -> {
       let prop_calls =
-        ir_build.sorted_entries(properties)
+        schema_utils.sorted_entries(properties)
         |> list.flat_map(fn(entry) {
           let #(prop_name, prop_ref) = entry
           // A `required: true` AND `nullable: true` field still
@@ -1630,7 +1630,7 @@ fn collect_guard_calls_visiting(
     }
     Ok(AllOfSchema(schemas:, ..)) -> {
       let merged = allof_merge.merge_allof_schemas(schemas, ctx)
-      ir_build.sorted_entries(merged.properties)
+      schema_utils.sorted_entries(merged.properties)
       |> list.flat_map(fn(entry) {
         let #(prop_name, prop_ref) = entry
         // Nullable counts toward "needs unwrapping" alongside `not in
@@ -1804,7 +1804,7 @@ fn collect_field_guard_calls(
   let alias_is_optional = case prop_ref {
     Reference(..) ->
       case resolved {
-        Ok(s) -> codec_helpers.schema_ref_has_bare_option_type(Inline(s))
+        Ok(s) -> codec_helpers.has_bare_option_type(Inline(s))
         // nolint: thrown_away_error -- conservative fallback: see comment above.
         Error(_) -> False
       }
