@@ -7,6 +7,7 @@ import gleam/set
 import gleam/string
 import oaspec/internal/openapi/diagnostic
 import oaspec/internal/openapi/resolver
+import oaspec/internal/openapi/schema
 import oaspec/openapi.{
   type Callback, type Components, type Diagnostic, type OpenApiSpec,
   type Operation, type Parameter, type PathItem, type RefOr, type RequestBody,
@@ -20,8 +21,9 @@ import oaspec/openapi.{
 pub fn resolve(
   spec: OpenApiSpec(Unresolved),
 ) -> Result(OpenApiSpec(Resolved), List(Diagnostic)) {
-  use resolved <- result.try(resolve_internal(spec))
-  Ok(coerce_stage(resolved))
+  resolve_internal(spec)
+  |> result.map(coerce_stage)
+  |> result.map_error(fn(diagnostic) { [diagnostic] })
 }
 
 /// Relabel the stage phantom type. `stage` has no runtime representation,
@@ -29,23 +31,23 @@ pub fn resolve(
 fn coerce_stage(spec: OpenApiSpec(a)) -> OpenApiSpec(b) {
   openapi.OpenApiSpec(
     ..spec,
-    paths: restage_dict(spec.paths, restage_path_item),
+    paths: schema.map_ref_or_dict(spec.paths, restage_path_item),
     components: option.map(spec.components, restage_components),
-    webhooks: restage_dict(spec.webhooks, restage_path_item),
+    webhooks: schema.map_ref_or_dict(spec.webhooks, restage_path_item),
   )
 }
 
 fn restage_components(components: Components(a)) -> Components(b) {
   Components(
     ..components,
-    parameters: restage_dict(components.parameters, restage_parameter),
-    request_bodies: restage_dict(
+    parameters: schema.map_ref_or_dict(components.parameters, restage_parameter),
+    request_bodies: schema.map_ref_or_dict(
       components.request_bodies,
       restage_request_body,
     ),
-    responses: restage_dict(components.responses, restage_response),
-    path_items: restage_dict(components.path_items, restage_path_item),
-    callbacks: restage_dict(components.callbacks, restage_callback),
+    responses: schema.map_ref_or_dict(components.responses, restage_response),
+    path_items: schema.map_ref_or_dict(components.path_items, restage_path_item),
+    callbacks: schema.map_ref_or_dict(components.callbacks, restage_callback),
   )
 }
 
@@ -60,28 +62,31 @@ fn restage_path_item(item: PathItem(a)) -> PathItem(b) {
     head: option.map(item.head, restage_operation),
     options: option.map(item.options, restage_operation),
     trace: option.map(item.trace, restage_operation),
-    parameters: list.map(item.parameters, restage_ref_or(_, restage_parameter)),
+    parameters: list.map(item.parameters, schema.map_ref_or(
+      _,
+      restage_parameter,
+    )),
   )
 }
 
 fn restage_operation(operation: Operation(a)) -> Operation(b) {
   Operation(
     ..operation,
-    parameters: list.map(operation.parameters, restage_ref_or(
+    parameters: list.map(operation.parameters, schema.map_ref_or(
       _,
       restage_parameter,
     )),
-    request_body: option.map(operation.request_body, restage_ref_or(
+    request_body: option.map(operation.request_body, schema.map_ref_or(
       _,
       restage_request_body,
     )),
-    responses: restage_dict(operation.responses, restage_response),
-    callbacks: restage_dict(operation.callbacks, restage_callback),
+    responses: schema.map_ref_or_dict(operation.responses, restage_response),
+    callbacks: schema.map_ref_or_dict(operation.callbacks, restage_callback),
   )
 }
 
 fn restage_callback(callback: Callback(a)) -> Callback(b) {
-  Callback(entries: restage_dict(callback.entries, restage_path_item))
+  Callback(entries: schema.map_ref_or_dict(callback.entries, restage_path_item))
 }
 
 fn restage_parameter(param: Parameter(a)) -> Parameter(b) {
@@ -96,112 +101,50 @@ fn restage_response(response: Response(a)) -> Response(b) {
   openapi.Response(..response, description: response.description)
 }
 
-fn restage_dict(
-  entries: Dict(k, RefOr(a)),
-  restage: fn(a) -> b,
-) -> Dict(k, RefOr(b)) {
-  dict.map_values(entries, fn(_key, value) { restage_ref_or(value, restage) })
-}
-
-fn restage_ref_or(value: RefOr(a), restage: fn(a) -> b) -> RefOr(b) {
-  case value {
-    Ref(ref) -> Ref(ref)
-    Value(inner) -> Value(restage(inner))
-  }
-}
-
 /// Internal resolve that preserves the input stage parameter.
 fn resolve_internal(
   spec: OpenApiSpec(stage),
-) -> Result(OpenApiSpec(stage), List(Diagnostic)) {
-  let empty_components =
+) -> Result(OpenApiSpec(stage), Diagnostic) {
+  // Even without components, paths/webhooks may contain inline $ref
+  // that must be resolved (or reported as errors).
+  let components = option.lazy_unwrap(spec.components, schema.empty_components)
+  use parameters <- result.try(resolve_component_dict(
+    components.parameters,
+    "components.parameters",
+  ))
+  use request_bodies <- result.try(resolve_component_dict(
+    components.request_bodies,
+    "components.requestBodies",
+  ))
+  use responses <- result.try(resolve_component_dict(
+    components.responses,
+    "components.responses",
+  ))
+  use security_schemes <- result.try(resolve_component_dict(
+    components.security_schemes,
+    "components.securitySchemes",
+  ))
+  use path_items <- result.try(resolve_component_dict(
+    components.path_items,
+    "components.pathItems",
+  ))
+  let components =
     Components(
-      schemas: dict.new(),
-      parameters: dict.new(),
-      request_bodies: dict.new(),
-      responses: dict.new(),
-      security_schemes: dict.new(),
-      path_items: dict.new(),
-      headers: dict.new(),
-      examples: dict.new(),
-      links: dict.new(),
-      callbacks: dict.new(),
+      ..components,
+      parameters:,
+      request_bodies:,
+      responses:,
+      security_schemes:,
+      path_items:,
     )
-  case spec.components {
-    None -> {
-      // Even without components, paths/webhooks may contain inline $ref
-      // that must be resolved (or reported as errors).
-      use resolved_paths <- result.try(resolve_inline_paths(
-        spec.paths,
-        empty_components,
-      ))
-      use resolved_webhooks <- result.try(resolve_inline_paths(
-        spec.webhooks,
-        empty_components,
-      ))
-      Ok(
-        openapi.OpenApiSpec(
-          ..spec,
-          paths: resolved_paths,
-          webhooks: resolved_webhooks,
-        ),
-      )
-    }
-    Some(components) -> {
-      use parameters <- result.try(
-        resolve_component_dict(components.parameters, "components.parameters")
-        |> result.map_error(fn(e) { [e] }),
-      )
-      use request_bodies <- result.try(
-        resolve_component_dict(
-          components.request_bodies,
-          "components.requestBodies",
-        )
-        |> result.map_error(fn(e) { [e] }),
-      )
-      use responses <- result.try(
-        resolve_component_dict(components.responses, "components.responses")
-        |> result.map_error(fn(e) { [e] }),
-      )
-      use security_schemes <- result.try(
-        resolve_component_dict(
-          components.security_schemes,
-          "components.securitySchemes",
-        )
-        |> result.map_error(fn(e) { [e] }),
-      )
-      use path_items <- result.try(
-        resolve_component_dict(components.path_items, "components.pathItems")
-        |> result.map_error(fn(e) { [e] }),
-      )
-      let resolved_components =
-        Components(
-          ..components,
-          parameters: parameters,
-          request_bodies: request_bodies,
-          responses: responses,
-          security_schemes: security_schemes,
-          path_items: path_items,
-        )
-      // Resolve inline $ref in paths and webhooks
-      use resolved_paths <- result.try(resolve_inline_paths(
-        spec.paths,
-        resolved_components,
-      ))
-      use resolved_webhooks <- result.try(resolve_inline_paths(
-        spec.webhooks,
-        resolved_components,
-      ))
-      Ok(
-        openapi.OpenApiSpec(
-          ..spec,
-          components: Some(resolved_components),
-          paths: resolved_paths,
-          webhooks: resolved_webhooks,
-        ),
-      )
-    }
-  }
+  use paths <- result.try(resolve_inline_paths(spec.paths, components))
+  use webhooks <- result.map(resolve_inline_paths(spec.webhooks, components))
+  openapi.OpenApiSpec(
+    ..spec,
+    components: option.map(spec.components, fn(_) { components }),
+    paths:,
+    webhooks:,
+  )
 }
 
 /// Resolve all aliases in a component dict.
@@ -300,173 +243,135 @@ fn validate_ref_kind(
 fn resolve_inline_paths(
   paths: Dict(String, RefOr(PathItem(stage))),
   components: Components(stage),
-) -> Result(Dict(String, RefOr(PathItem(stage))), List(Diagnostic)) {
-  dict.to_list(paths)
-  |> list.try_fold(dict.new(), fn(acc, entry) {
-    let #(path, ref_or) = entry
-    case ref_or {
-      Ref(ref_str) ->
-        case resolve_path_item_ref(ref_str, path, components) {
-          Ok(resolved) -> Ok(dict.insert(acc, path, resolved))
-          Error(e) -> Error([e])
-        }
-      Value(pi) ->
-        case resolve_inline_path_item(pi, path, components) {
-          Ok(resolved_pi) -> Ok(dict.insert(acc, path, Value(resolved_pi)))
-          Error(errs) -> Error(errs)
-        }
-    }
-  })
+) -> Result(Dict(String, RefOr(PathItem(stage))), Diagnostic) {
+  use path, ref_or <- try_map_values(paths)
+  resolve_ref_or_path_item(ref_or, path, components)
 }
 
-/// Resolve a path-level $ref by looking it up in components.pathItems.
-fn resolve_path_item_ref(
-  ref_str: String,
+/// Resolve a path item, first looking it up in components.pathItems when it
+/// is a $ref.
+fn resolve_ref_or_path_item(
+  ref_or: RefOr(PathItem(stage)),
   path: String,
   components: Components(stage),
 ) -> Result(RefOr(PathItem(stage)), Diagnostic) {
-  use ref_name <- result.try(validate_ref_kind(
-    ref_str,
-    "#/components/pathItems/",
-    "paths." <> path,
-  ))
-  case dict.get(components.path_items, ref_name) {
-    Ok(Value(pi)) ->
-      case resolve_inline_path_item(pi, path, components) {
-        Ok(resolved_pi) -> Ok(Value(resolved_pi))
-        Error(errs) -> {
-          // Take the first diagnostic from the inner resolution
-          case errs {
-            [first, ..] -> Error(first)
-            [] ->
-              Error(diagnostic.resolve_error(
-                path: "paths." <> path,
-                detail: "Unresolved $ref: "
-                  <> ref_str
-                  <> " — target not found in components",
-                hint: Some(
-                  "Verify the referenced component exists and the $ref path is spelled correctly.",
-                ),
-                loc: NoSourceLoc,
-              ))
-          }
-        }
+  use path_item <- result.try(case ref_or {
+    Value(path_item) -> Ok(path_item)
+    Ref(ref) -> {
+      use name <- result.try(validate_ref_kind(
+        ref,
+        "#/components/pathItems/",
+        "paths." <> path,
+      ))
+      case dict.get(components.path_items, name) {
+        Ok(Value(path_item)) -> Ok(path_item)
+        Ok(Ref(_)) | Error(Nil) ->
+          Error(diagnostic.resolve_error(
+            path: "paths." <> path,
+            detail: "Unresolved $ref: "
+              <> ref
+              <> " — target not found in components",
+            hint: Some(
+              "Verify the referenced component exists and the $ref path is spelled correctly.",
+            ),
+            loc: NoSourceLoc,
+          ))
       }
-    Ok(Ref(_)) ->
-      Error(diagnostic.resolve_error(
-        path: "paths." <> path,
-        detail: "Unresolved $ref: "
-          <> ref_str
-          <> " — target not found in components",
-        hint: Some(
-          "Verify the referenced component exists and the $ref path is spelled correctly.",
-        ),
-        loc: NoSourceLoc,
-      ))
-    Error(_) ->
-      Error(diagnostic.resolve_error(
-        path: "paths." <> path,
-        detail: "Unresolved $ref: "
-          <> ref_str
-          <> " — target not found in components",
-        hint: Some(
-          "Verify the referenced component exists and the $ref path is spelled correctly.",
-        ),
-        loc: NoSourceLoc,
-      ))
-  }
+    }
+  })
+  resolve_inline_path_item(path_item, path, components)
+  |> result.map(Value)
 }
 
 /// Resolve inline refs within a path item.
 fn resolve_inline_path_item(
-  pi: PathItem(stage),
+  path_item: PathItem(stage),
   path: String,
   components: Components(stage),
-) -> Result(PathItem(stage), List(Diagnostic)) {
-  use get <- result.try(
-    option_try(pi.get, resolve_inline_operation(_, path, components)),
-  )
-  use post <- result.try(
-    option_try(pi.post, resolve_inline_operation(_, path, components)),
-  )
-  use put <- result.try(
-    option_try(pi.put, resolve_inline_operation(_, path, components)),
-  )
-  use delete <- result.try(
-    option_try(pi.delete, resolve_inline_operation(_, path, components)),
-  )
-  use patch <- result.try(
-    option_try(pi.patch, resolve_inline_operation(_, path, components)),
-  )
-  use head <- result.try(
-    option_try(pi.head, resolve_inline_operation(_, path, components)),
-  )
-  use options <- result.try(
-    option_try(pi.options, resolve_inline_operation(_, path, components)),
-  )
-  use trace <- result.try(
-    option_try(pi.trace, resolve_inline_operation(_, path, components)),
-  )
-  use parameters <- result.try(
-    list.try_map(pi.parameters, fn(p) {
-      resolve_param_ref(p, path, components)
-      |> result.map_error(fn(e) { [e] })
-    }),
-  )
-  Ok(
-    PathItem(
-      ..pi,
-      get: get,
-      post: post,
-      put: put,
-      delete: delete,
-      patch: patch,
-      head: head,
-      options: options,
-      trace: trace,
-      parameters: parameters,
-    ),
+) -> Result(PathItem(stage), Diagnostic) {
+  let resolve_method = try_map_option(_, resolve_inline_operation(
+    _,
+    path,
+    components,
+  ))
+  use get <- result.try(resolve_method(path_item.get))
+  use post <- result.try(resolve_method(path_item.post))
+  use put <- result.try(resolve_method(path_item.put))
+  use delete <- result.try(resolve_method(path_item.delete))
+  use patch <- result.try(resolve_method(path_item.patch))
+  use head <- result.try(resolve_method(path_item.head))
+  use options <- result.try(resolve_method(path_item.options))
+  use trace <- result.try(resolve_method(path_item.trace))
+  use parameters <- result.map(resolve_parameters(
+    path_item.parameters,
+    path,
+    components,
+  ))
+  PathItem(
+    ..path_item,
+    get:,
+    post:,
+    put:,
+    delete:,
+    patch:,
+    head:,
+    options:,
+    trace:,
+    parameters:,
   )
 }
 
 /// Resolve inline refs within an operation.
 fn resolve_inline_operation(
-  op: Operation(stage),
+  operation: Operation(stage),
   path: String,
   components: Components(stage),
-) -> Result(Operation(stage), List(Diagnostic)) {
-  use parameters <- result.try(
-    list.try_map(op.parameters, fn(p) {
-      resolve_param_ref(p, path, components)
-      |> result.map_error(fn(e) { [e] })
-    }),
-  )
+) -> Result(Operation(stage), Diagnostic) {
+  use parameters <- result.try(resolve_parameters(
+    operation.parameters,
+    path,
+    components,
+  ))
   use request_body <- result.try(
-    option_try(op.request_body, fn(rb) {
-      resolve_request_body_ref(rb, path, components)
-      |> result.map_error(fn(e) { [e] })
-    }),
+    try_map_option(operation.request_body, resolve_component_ref(
+      _,
+      path,
+      components.request_bodies,
+      "requestBodies",
+      "request body",
+    )),
   )
   use responses <- result.try(
-    try_map_values(op.responses, fn(_code, ref_or) {
-      resolve_response_ref(ref_or, path, components)
-      |> result.map_error(fn(e) { [e] })
+    try_map_values(operation.responses, fn(_code, ref_or) {
+      resolve_component_ref(
+        ref_or,
+        path,
+        components.responses,
+        "responses",
+        "response",
+      )
     }),
   )
-  use callbacks <- result.try(
-    try_map_values(op.callbacks, fn(_name, ref_or_cb) {
-      resolve_callback_ref(ref_or_cb, path, components)
+  use callbacks <- result.map(
+    try_map_values(operation.callbacks, fn(_name, ref_or) {
+      resolve_callback_ref(ref_or, path, components)
     }),
   )
-  Ok(
-    Operation(
-      ..op,
-      parameters: parameters,
-      request_body: request_body,
-      responses: responses,
-      callbacks: callbacks,
-    ),
-  )
+  Operation(..operation, parameters:, request_body:, responses:, callbacks:)
+}
+
+fn resolve_parameters(
+  parameters: List(RefOr(Parameter(stage))),
+  path: String,
+  components: Components(stage),
+) -> Result(List(RefOr(Parameter(stage))), Diagnostic) {
+  list.try_map(parameters, resolve_component_ref(
+    _,
+    path,
+    components.parameters,
+    "parameters",
+    "parameter",
+  ))
 }
 
 /// Resolve a `RefOr(Callback)`: top-level `$ref` entries are walked
@@ -478,17 +383,19 @@ fn resolve_callback_ref(
   ref_or: RefOr(Callback(stage)),
   path: String,
   components: Components(stage),
-) -> Result(RefOr(Callback(stage)), List(Diagnostic)) {
+) -> Result(RefOr(Callback(stage)), Diagnostic) {
   case ref_or {
-    Ref(ref_str) ->
-      follow_callback_ref_chain(ref_str, path, components, [])
-      |> result.map(fn(_) { Ref(ref_str) })
-      |> result.map_error(fn(e) { [e] })
-    Value(cb) ->
-      case resolve_inline_callback(cb, path, components) {
-        Ok(resolved) -> Ok(Value(resolved))
-        Error(errs) -> Error(errs)
-      }
+    Ref(ref) ->
+      follow_callback_ref_chain(ref, path, components, [])
+      |> result.replace(ref_or)
+    Value(callback) -> {
+      use entries <- result.map(
+        try_map_values(callback.entries, fn(_url, ref_or) {
+          resolve_ref_or_path_item(ref_or, path, components)
+        }),
+      )
+      Value(Callback(entries:))
+    }
   }
 }
 
@@ -531,83 +438,37 @@ fn follow_callback_ref_chain(
   }
 }
 
-/// Resolve inline refs within a callback.
-fn resolve_inline_callback(
-  cb: Callback(stage),
+/// Replace a `$ref` with the entry of `components.<section>` it names.
+fn resolve_component_ref(
+  ref_or: RefOr(a),
   path: String,
-  components: Components(stage),
-) -> Result(Callback(stage), List(Diagnostic)) {
-  use entries <- result.try(
-    try_map_values(cb.entries, fn(_url, ref_or) {
-      case ref_or {
-        Ref(ref_str) ->
-          resolve_path_item_ref(ref_str, path, components)
-          |> result.map_error(fn(e) { [e] })
-        Value(pi) ->
-          case resolve_inline_path_item(pi, path, components) {
-            Ok(resolved_pi) -> Ok(Value(resolved_pi))
-            Error(errs) -> Error(errs)
-          }
-      }
-    }),
-  )
-  Ok(Callback(entries: entries))
-}
-
-/// Resolve a parameter Ref by looking it up in components.parameters.
-fn resolve_param_ref(
-  ref_or: RefOr(Parameter(stage)),
-  path: String,
-  components: Components(stage),
-) -> Result(RefOr(Parameter(stage)), Diagnostic) {
+  entries: Dict(String, RefOr(a)),
+  section: String,
+  kind: String,
+) -> Result(RefOr(a), Diagnostic) {
   case ref_or {
     Value(_) -> Ok(ref_or)
-    Ref(ref_str) -> {
-      use ref_name <- result.try(validate_ref_kind(
-        ref_str,
-        "#/components/parameters/",
+    Ref(ref) -> {
+      use name <- result.try(validate_ref_kind(
+        ref,
+        "#/components/" <> section <> "/",
         "paths." <> path,
       ))
-      case dict.get(components.parameters, ref_name) {
-        Ok(Value(p)) -> Ok(Value(p))
-        _ ->
+      case dict.get(entries, name) {
+        Ok(Value(_) as value) -> Ok(value)
+        Ok(Ref(_)) | Error(Nil) ->
           Error(diagnostic.resolve_error(
             path: "paths." <> path,
             detail: "Unresolved $ref: "
-              <> ref_str
-              <> " — target not found in components.parameters",
-            hint: Some("Verify the parameter exists in components.parameters."),
-            loc: NoSourceLoc,
-          ))
-      }
-    }
-  }
-}
-
-/// Resolve a request body Ref by looking it up in components.request_bodies.
-fn resolve_request_body_ref(
-  ref_or: RefOr(RequestBody(stage)),
-  path: String,
-  components: Components(stage),
-) -> Result(RefOr(RequestBody(stage)), Diagnostic) {
-  case ref_or {
-    Value(_) -> Ok(ref_or)
-    Ref(ref_str) -> {
-      use ref_name <- result.try(validate_ref_kind(
-        ref_str,
-        "#/components/requestBodies/",
-        "paths." <> path,
-      ))
-      case dict.get(components.request_bodies, ref_name) {
-        Ok(Value(rb)) -> Ok(Value(rb))
-        _ ->
-          Error(diagnostic.resolve_error(
-            path: "paths." <> path,
-            detail: "Unresolved $ref: "
-              <> ref_str
-              <> " — target not found in components.requestBodies",
+              <> ref
+              <> " — target not found in components."
+              <> section,
             hint: Some(
-              "Verify the request body exists in components.requestBodies.",
+              "Verify the "
+              <> kind
+              <> " exists in components."
+              <> section
+              <> ".",
             ),
             loc: NoSourceLoc,
           ))
@@ -616,56 +477,27 @@ fn resolve_request_body_ref(
   }
 }
 
-/// Resolve a response Ref by looking it up in components.responses.
-fn resolve_response_ref(
-  ref_or: RefOr(Response(stage)),
-  path: String,
-  components: Components(stage),
-) -> Result(RefOr(Response(stage)), Diagnostic) {
-  case ref_or {
-    Value(_) -> Ok(ref_or)
-    Ref(ref_str) -> {
-      use ref_name <- result.try(validate_ref_kind(
-        ref_str,
-        "#/components/responses/",
-        "paths." <> path,
-      ))
-      case dict.get(components.responses, ref_name) {
-        Ok(Value(r)) -> Ok(Value(r))
-        _ ->
-          Error(diagnostic.resolve_error(
-            path: "paths." <> path,
-            detail: "Unresolved $ref: "
-              <> ref_str
-              <> " — target not found in components.responses",
-            hint: Some("Verify the response exists in components.responses."),
-            loc: NoSourceLoc,
-          ))
-      }
-    }
-  }
-}
-
 /// Map over an Option value with a fallible function.
-fn option_try(
-  opt: Option(a),
-  f: fn(a) -> Result(a, List(Diagnostic)),
-) -> Result(Option(a), List(Diagnostic)) {
-  case opt {
-    Some(v) -> result.map(f(v), Some)
+fn try_map_option(
+  optional: Option(a),
+  transform: fn(a) -> Result(b, error),
+) -> Result(Option(b), error) {
+  case optional {
+    Some(value) -> result.map(transform(value), Some)
     None -> Ok(None)
   }
 }
 
-/// Map over dict values with a fallible function, collecting first error.
+/// Map over dict values with a fallible function, stopping at the first
+/// error.
 fn try_map_values(
-  d: Dict(k, a),
-  f: fn(k, a) -> Result(a, List(Diagnostic)),
-) -> Result(Dict(k, a), List(Diagnostic)) {
-  dict.to_list(d)
-  |> list.try_fold(dict.new(), fn(acc, entry) {
+  entries: Dict(key, a),
+  transform: fn(key, a) -> Result(b, error),
+) -> Result(Dict(key, b), error) {
+  dict.to_list(entries)
+  |> list.try_fold(dict.new(), fn(mapped, entry) {
     let #(key, value) = entry
-    use new_value <- result.try(f(key, value))
-    Ok(dict.insert(acc, key, new_value))
+    use new_value <- result.map(transform(key, value))
+    dict.insert(mapped, key, new_value)
   })
 }

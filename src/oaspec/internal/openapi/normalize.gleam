@@ -1,4 +1,4 @@
-import gleam/dict
+import gleam/dict.{type Dict}
 import gleam/list
 import gleam/option.{None, Some}
 import oaspec/internal/openapi/schema
@@ -9,8 +9,8 @@ import oaspec/openapi.{
   AllOfSchema, AnyOfSchema, ArraySchema, BooleanSchema, Callback, Components,
   Forbidden, Header, Inline, IntegerSchema, MediaType, NumberSchema,
   ObjectSchema, OneOfSchema, OpenApiSpec, Operation, Parameter, ParameterContent,
-  ParameterSchema, PathItem, Ref, Reference, RequestBody, Response,
-  SchemaMetadata, StringSchema, Typed, Value,
+  ParameterSchema, PathItem, Reference, RequestBody, Response, SchemaMetadata,
+  StringSchema, Typed,
 }
 
 /// Normalize an OpenApiSpec after parsing.
@@ -18,67 +18,34 @@ import oaspec/openapi.{
 /// - raw_type with multiple types becomes oneOf
 /// - const_value becomes a single-value enum
 pub fn normalize(spec: OpenApiSpec(stage)) -> OpenApiSpec(stage) {
-  let components = case spec.components {
-    Some(c) -> Some(normalize_components(c))
-    None -> None
-  }
-  let paths =
-    dict.map_values(spec.paths, fn(_path, ref_or) {
-      normalize_ref_or_path_item(ref_or)
-    })
-  let webhooks =
-    dict.map_values(spec.webhooks, fn(_path, ref_or) {
-      normalize_ref_or_path_item(ref_or)
-    })
-  OpenApiSpec(..spec, components: components, paths: paths, webhooks: webhooks)
+  OpenApiSpec(
+    ..spec,
+    components: option.map(spec.components, normalize_components),
+    paths: schema.map_ref_or_dict(spec.paths, normalize_path_item),
+    webhooks: schema.map_ref_or_dict(spec.webhooks, normalize_path_item),
+  )
 }
 
-fn normalize_ref_or_path_item(
-  ref_or: RefOr(PathItem(stage)),
-) -> RefOr(PathItem(stage)) {
-  case ref_or {
-    Ref(r) -> Ref(r)
-    Value(item) -> Value(normalize_path_item(item))
-  }
-}
-
-fn normalize_components(c: Components(stage)) -> Components(stage) {
-  let schemas =
-    dict.map_values(c.schemas, fn(_k, v) { normalize_schema_ref(v) })
-  let parameters =
-    dict.map_values(c.parameters, fn(_k, entry) {
-      case entry {
-        Value(p) -> Value(normalize_parameter(p))
-        Ref(r) -> Ref(r)
-      }
-    })
-  let request_bodies =
-    dict.map_values(c.request_bodies, fn(_k, entry) {
-      case entry {
-        Value(rb) -> Value(normalize_request_body(rb))
-        Ref(r) -> Ref(r)
-      }
-    })
-  let responses =
-    dict.map_values(c.responses, fn(_k, entry) {
-      case entry {
-        Value(r) -> Value(normalize_response(r))
-        Ref(ref) -> Ref(ref)
-      }
-    })
-  let path_items =
-    dict.map_values(c.path_items, fn(_k, entry) {
-      normalize_ref_or_path_item(entry)
-    })
-  let headers = dict.map_values(c.headers, fn(_k, h) { normalize_header(h) })
+fn normalize_components(components: Components(stage)) -> Components(stage) {
   Components(
-    ..c,
-    schemas: schemas,
-    parameters: parameters,
-    request_bodies: request_bodies,
-    responses: responses,
-    path_items: path_items,
-    headers: headers,
+    ..components,
+    schemas: dict.map_values(components.schemas, fn(_name, schema_ref) {
+      normalize_schema_ref(schema_ref)
+    }),
+    parameters: schema.map_ref_or_dict(
+      components.parameters,
+      normalize_parameter,
+    ),
+    request_bodies: schema.map_ref_or_dict(
+      components.request_bodies,
+      normalize_request_body,
+    ),
+    responses: schema.map_ref_or_dict(components.responses, normalize_response),
+    path_items: schema.map_ref_or_dict(
+      components.path_items,
+      normalize_path_item,
+    ),
+    headers: normalize_headers(components.headers),
   )
 }
 
@@ -93,84 +60,70 @@ fn normalize_path_item(item: PathItem(stage)) -> PathItem(stage) {
     head: option.map(item.head, normalize_operation),
     options: option.map(item.options, normalize_operation),
     trace: option.map(item.trace, normalize_operation),
-    parameters: list.map(item.parameters, normalize_ref_or_parameter),
+    parameters: normalize_parameters(item.parameters),
   )
 }
 
-fn normalize_ref_or_parameter(
-  ref_or: RefOr(Parameter(stage)),
-) -> RefOr(Parameter(stage)) {
-  case ref_or {
-    Ref(r) -> Ref(r)
-    Value(p) -> Value(normalize_parameter(p))
-  }
-}
-
-fn normalize_operation(op: Operation(stage)) -> Operation(stage) {
+fn normalize_operation(operation: Operation(stage)) -> Operation(stage) {
   Operation(
-    ..op,
-    parameters: list.map(op.parameters, normalize_ref_or_parameter),
-    request_body: option.map(op.request_body, fn(ref_or) {
-      case ref_or {
-        Ref(r) -> Ref(r)
-        Value(rb) -> Value(normalize_request_body(rb))
-      }
-    }),
-    responses: dict.map_values(op.responses, fn(_k, ref_or) {
-      case ref_or {
-        Ref(r) -> Ref(r)
-        Value(r) -> Value(normalize_response(r))
-      }
-    }),
-    callbacks: dict.map_values(op.callbacks, fn(_k, ref_or) {
-      case ref_or {
-        Ref(r) -> Ref(r)
-        Value(cb) -> Value(normalize_callback(cb))
-      }
-    }),
+    ..operation,
+    parameters: normalize_parameters(operation.parameters),
+    request_body: option.map(operation.request_body, schema.map_ref_or(
+      _,
+      normalize_request_body,
+    )),
+    responses: schema.map_ref_or_dict(operation.responses, normalize_response),
+    callbacks: schema.map_ref_or_dict(operation.callbacks, normalize_callback),
   )
 }
 
-fn normalize_callback(cb: Callback(stage)) -> Callback(stage) {
-  Callback(
-    entries: dict.map_values(cb.entries, fn(_k, ref_or) {
-      normalize_ref_or_path_item(ref_or)
-    }),
-  )
+fn normalize_callback(callback: Callback(stage)) -> Callback(stage) {
+  Callback(entries: schema.map_ref_or_dict(
+    callback.entries,
+    normalize_path_item,
+  ))
 }
 
-fn normalize_parameter(p: Parameter(stage)) -> Parameter(stage) {
-  let payload = case p.payload {
-    ParameterSchema(s) -> ParameterSchema(normalize_schema_ref(s))
-    ParameterContent(c) ->
-      ParameterContent(
-        dict.map_values(c, fn(_k, mt) { normalize_media_type(mt) }),
-      )
+fn normalize_parameters(
+  parameters: List(RefOr(Parameter(stage))),
+) -> List(RefOr(Parameter(stage))) {
+  list.map(parameters, schema.map_ref_or(_, normalize_parameter))
+}
+
+fn normalize_parameter(parameter: Parameter(stage)) -> Parameter(stage) {
+  let payload = case parameter.payload {
+    ParameterSchema(schema_ref) ->
+      ParameterSchema(normalize_schema_ref(schema_ref))
+    ParameterContent(content) -> ParameterContent(normalize_content(content))
   }
-  Parameter(..p, payload: payload)
+  Parameter(..parameter, payload:)
 }
 
-fn normalize_request_body(rb: RequestBody(stage)) -> RequestBody(stage) {
-  RequestBody(
-    ..rb,
-    content: dict.map_values(rb.content, fn(_k, mt) { normalize_media_type(mt) }),
-  )
+fn normalize_request_body(body: RequestBody(stage)) -> RequestBody(stage) {
+  RequestBody(..body, content: normalize_content(body.content))
 }
 
-fn normalize_response(r: Response(stage)) -> Response(stage) {
+fn normalize_response(response: Response(stage)) -> Response(stage) {
   Response(
-    ..r,
-    content: dict.map_values(r.content, fn(_k, mt) { normalize_media_type(mt) }),
-    headers: dict.map_values(r.headers, fn(_k, h) { normalize_header(h) }),
+    ..response,
+    content: normalize_content(response.content),
+    headers: normalize_headers(response.headers),
   )
 }
 
-fn normalize_header(h: Header) -> Header {
-  Header(..h, schema: option.map(h.schema, normalize_schema_ref))
+fn normalize_content(
+  content: Dict(String, MediaType),
+) -> Dict(String, MediaType) {
+  use _name, media_type <- dict.map_values(content)
+  MediaType(
+    ..media_type,
+    schema: option.map(media_type.schema, normalize_schema_ref),
+  )
 }
 
-fn normalize_media_type(mt: MediaType) -> MediaType {
-  MediaType(..mt, schema: option.map(mt.schema, normalize_schema_ref))
+fn normalize_headers(headers: Dict(String, Header)) -> Dict(String, Header) {
+  use _name, header <- dict.map_values(headers)
+  Header(..header, schema: option.map(header.schema, normalize_schema_ref))
 }
 
 fn normalize_schema_ref(ref: SchemaRef) -> SchemaRef {
@@ -208,38 +161,31 @@ fn normalize_schema(schema_obj: SchemaObject) -> SchemaObject {
   // enum, etc.) the `make_typed_schema` rewrite would silently drop
   // them when it builds bare variants, so flag it instead.
   let schema_obj = case schema.get_metadata(schema_obj).raw_type {
-    Some(types) ->
-      case list.length(types) > 1 {
-        True -> {
-          let meta = schema.get_metadata(schema_obj)
-          case has_type_specific_constraints(schema_obj) {
-            True ->
-              mark_unsupported(
-                schema_obj,
-                "type: [T1, T2] with type-specific constraints",
-              )
-            False -> {
-              let type_schemas =
-                list.map(types, fn(t) {
-                  Inline(make_typed_schema(
-                    t,
-                    SchemaMetadata(
-                      ..schema.default_metadata(),
-                      nullable: meta.nullable,
-                    ),
-                  ))
-                })
-              OneOfSchema(
-                metadata: SchemaMetadata(..meta, raw_type: None),
-                schemas: type_schemas,
-                discriminator: None,
-              )
-            }
-          }
-        }
-        False -> schema_obj
+    Some([_, _, ..] as types) -> {
+      let meta = schema.get_metadata(schema_obj)
+      case has_type_specific_constraints(schema_obj) {
+        True ->
+          mark_unsupported(
+            schema_obj,
+            "type: [T1, T2] with type-specific constraints",
+          )
+        False ->
+          OneOfSchema(
+            metadata: SchemaMetadata(..meta, raw_type: None),
+            schemas: list.map(types, fn(type_name) {
+              Inline(make_typed_schema(
+                type_name,
+                SchemaMetadata(
+                  ..schema.default_metadata(),
+                  nullable: meta.nullable,
+                ),
+              ))
+            }),
+            discriminator: None,
+          )
       }
-    None -> schema_obj
+    }
+    Some([_]) | Some([]) | None -> schema_obj
   }
 
   // 3. Recurse into sub-schemas
@@ -265,43 +211,18 @@ fn mark_unsupported(schema_obj: SchemaObject, keyword: String) -> SchemaObject {
 /// preserved by the rewrite.
 fn has_type_specific_constraints(schema_obj: SchemaObject) -> Bool {
   case schema_obj {
-    StringSchema(format:, enum_values:, min_length:, max_length:, pattern:, ..) ->
-      option.is_some(format)
-      || enum_values != []
-      || option.is_some(min_length)
-      || option.is_some(max_length)
-      || option.is_some(pattern)
-    IntegerSchema(
-      format:,
-      minimum:,
-      maximum:,
-      exclusive_minimum:,
-      exclusive_maximum:,
-      multiple_of:,
-      ..,
-    ) ->
-      option.is_some(format)
-      || option.is_some(minimum)
-      || option.is_some(maximum)
-      || option.is_some(exclusive_minimum)
-      || option.is_some(exclusive_maximum)
-      || option.is_some(multiple_of)
-    NumberSchema(
-      format:,
-      minimum:,
-      maximum:,
-      exclusive_minimum:,
-      exclusive_maximum:,
-      multiple_of:,
-      ..,
-    ) ->
-      option.is_some(format)
-      || option.is_some(minimum)
-      || option.is_some(maximum)
-      || option.is_some(exclusive_minimum)
-      || option.is_some(exclusive_maximum)
-      || option.is_some(multiple_of)
-    _ -> False
+    StringSchema(metadata:, ..) ->
+      schema_obj != make_typed_schema("string", metadata)
+    IntegerSchema(metadata:, ..) ->
+      schema_obj != make_typed_schema("integer", metadata)
+    NumberSchema(metadata:, ..) ->
+      schema_obj != make_typed_schema("number", metadata)
+    BooleanSchema(..)
+    | ArraySchema(..)
+    | ObjectSchema(..)
+    | AllOfSchema(..)
+    | OneOfSchema(..)
+    | AnyOfSchema(..) -> False
   }
 }
 
@@ -352,53 +273,40 @@ fn make_typed_schema(
   }
 }
 
-fn normalize_schema_children(s: SchemaObject) -> SchemaObject {
-  case s {
-    ObjectSchema(
-      metadata:,
-      properties:,
-      required:,
-      additional_properties:,
-      min_properties:,
-      max_properties:,
-    ) -> {
-      let properties =
-        dict.map_values(properties, fn(_k, v) { normalize_schema_ref(v) })
-      let additional_properties = case additional_properties {
-        Typed(sr) -> Typed(normalize_schema_ref(sr))
-        other -> other
-      }
+fn normalize_schema_children(schema_obj: SchemaObject) -> SchemaObject {
+  case schema_obj {
+    ObjectSchema(properties:, additional_properties:, ..) ->
       ObjectSchema(
-        metadata:,
-        properties:,
-        required:,
-        additional_properties:,
-        min_properties:,
-        max_properties:,
+        ..schema_obj,
+        properties: dict.map_values(properties, fn(_name, property) {
+          normalize_schema_ref(property)
+        }),
+        additional_properties: case additional_properties {
+          Typed(schema_ref) -> Typed(normalize_schema_ref(schema_ref))
+          Forbidden | openapi.Untyped | openapi.Unspecified ->
+            additional_properties
+        },
       )
-    }
-    ArraySchema(metadata:, items:, min_items:, max_items:, unique_items:) ->
-      ArraySchema(
-        metadata:,
-        items: normalize_schema_ref(items),
-        min_items:,
-        max_items:,
-        unique_items:,
+    ArraySchema(items:, ..) ->
+      ArraySchema(..schema_obj, items: normalize_schema_ref(items))
+    AllOfSchema(schemas:, ..) ->
+      AllOfSchema(
+        ..schema_obj,
+        schemas: list.map(schemas, normalize_schema_ref),
       )
-    AllOfSchema(metadata:, schemas:) ->
-      AllOfSchema(metadata:, schemas: list.map(schemas, normalize_schema_ref))
-    OneOfSchema(metadata:, schemas:, discriminator:) ->
+    OneOfSchema(schemas:, ..) ->
       OneOfSchema(
-        metadata:,
+        ..schema_obj,
         schemas: list.map(schemas, normalize_schema_ref),
-        discriminator:,
       )
-    AnyOfSchema(metadata:, schemas:, discriminator:) ->
+    AnyOfSchema(schemas:, ..) ->
       AnyOfSchema(
-        metadata:,
+        ..schema_obj,
         schemas: list.map(schemas, normalize_schema_ref),
-        discriminator:,
       )
-    _ -> s
+    StringSchema(..)
+    | IntegerSchema(..)
+    | NumberSchema(..)
+    | BooleanSchema(..) -> schema_obj
   }
 }

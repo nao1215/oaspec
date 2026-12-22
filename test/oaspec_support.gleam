@@ -3418,10 +3418,10 @@ components:
   let hoisted = hoist.hoist(spec)
   let assert Some(components) = hoisted.components
   let assert Ok(openapi.Inline(pet)) = dict.get(components.schemas, "Pet")
-  schema.get_provenance(pet) |> should.equal(openapi.UserAuthored)
+  schema.get_metadata(pet).provenance |> should.equal(openapi.UserAuthored)
   let assert Ok(openapi.Inline(pet_address)) =
     dict.get(components.schemas, "PetAddress")
-  schema.get_provenance(pet_address)
+  schema.get_metadata(pet_address).provenance
   |> should.equal(openapi.HoistedProperty(parent: "Pet", property: "address"))
 }
 
@@ -3449,11 +3449,11 @@ components:
   let assert Some(components) = hoisted.components
   let assert Ok(openapi.Inline(variant0)) =
     dict.get(components.schemas, "PetTypeVariant0")
-  schema.get_provenance(variant0)
+  schema.get_metadata(variant0).provenance
   |> should.equal(openapi.HoistedOneOfVariant(parent: "PetType", index: 0))
   let assert Ok(openapi.Inline(variant1)) =
     dict.get(components.schemas, "PetTypeVariant1")
-  schema.get_provenance(variant1)
+  schema.get_metadata(variant1).provenance
   |> should.equal(openapi.HoistedOneOfVariant(parent: "PetType", index: 1))
 }
 
@@ -3486,7 +3486,7 @@ components:
   let assert Some(components) = hoisted.components
   let provenance_of = fn(name) {
     let assert Ok(openapi.Inline(obj)) = dict.get(components.schemas, name)
-    schema.get_provenance(obj)
+    schema.get_metadata(obj).provenance
   }
   provenance_of("Pet") |> should.equal(openapi.UserAuthored)
   provenance_of("PetList") |> should.equal(openapi.UserAuthored)
