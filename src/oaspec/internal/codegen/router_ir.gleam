@@ -1,12 +1,13 @@
 import gleam/dict
 import gleam/list
 import gleam/option.{Some}
-import gleam/string
+import gleam/result
 import oaspec/internal/codegen/context.{type Context}
 import oaspec/internal/codegen/guards
 import oaspec/internal/codegen/import_analysis
 import oaspec/internal/codegen/ir_build
 import oaspec/internal/codegen/operation_ir
+import oaspec/internal/codegen/schema_utils
 import oaspec/internal/codegen/server_request_decode as decode_helpers
 import oaspec/internal/openapi/spec
 import oaspec/internal/util/content_type
@@ -30,10 +31,8 @@ pub type RouterRequirements {
     needs_string: Bool,
     needs_cookie_lookup: Bool,
     needs_list_import: Bool,
-    needs_uri_import: Bool,
     needs_option: Bool,
     needs_json: Bool,
-    needs_json_for_guards: Bool,
     needs_decode: Bool,
     needs_encode: Bool,
     uses_query: Bool,
@@ -47,548 +46,263 @@ pub type RouterRequirements {
 
 /// Compute semantic requirements for the generated router module.
 pub fn analyze(ctx: Context) -> RouterRequirements {
-  let operations = context.operations(ctx)
+  let operations =
+    list.map(context.operations(ctx), fn(entry) { entry.operation })
+  let params =
+    list.flat_map(operations, fn(operation) {
+      list.filter_map(operation.parameters, resolved_value)
+    })
+  let any_param = fn(check) { list.any(params, check) }
+  let has_param_in = fn(location) {
+    list.any(params, fn(param) { param.in_ == location })
+  }
+  let bodies =
+    list.filter_map(operations, fn(operation) {
+      option.to_result(operation.request_body, Nil)
+      |> result.try(resolved_value)
+    })
+  let responses =
+    list.flat_map(operations, fn(operation) {
+      dict.values(operation.responses) |> list.filter_map(resolved_value)
+    })
+  let header_specs =
+    list.flat_map(responses, fn(response) {
+      sorted_header_specs(response.headers)
+    })
 
-  let has_deep_object =
-    list.any(operations, fn(op) {
-      let context.AnalyzedOperation(_, operation, _, _) = op
-      list.any(operation.parameters, fn(ref_p) {
-        case ref_p {
-          Value(p) -> operation_ir.is_deep_object_param(p, ctx)
-          _ -> False
-        }
-      })
+  let deep_objects =
+    list.filter(params, operation_ir.is_deep_object_param(_, ctx))
+  let deep_object_values =
+    list.map(deep_objects, fn(param) {
+      #(param, decode_helpers.deep_object_additional_properties(param, ctx))
     })
+  let deep_object_fields =
+    list.flat_map(params, decode_helpers.deep_object_param_fields(_, ctx))
+  let form_fields =
+    list.flat_map(bodies, decode_helpers.form_fields_with_nested(_, ctx))
+  let multipart_fields =
+    list.flat_map(bodies, decode_helpers.multipart_fields(_, ctx))
+
   let has_deep_object_with_ap =
-    list.any(operations, fn(op) {
-      let context.AnalyzedOperation(_, operation, _, _) = op
-      list.any(operation.parameters, fn(ref_p) {
-        case ref_p {
-          Value(p) ->
-            operation_ir.is_deep_object_param(p, ctx)
-            && decode_helpers.deep_object_has_additional_properties(p, ctx)
-          _ -> False
-        }
-      })
-    })
-  let needs_deep_object_present =
-    list.any(operations, fn(op) {
-      let context.AnalyzedOperation(_, operation, _, _) = op
-      list.any(operation.parameters, fn(ref_p) {
-        case ref_p {
-          Value(p) ->
-            operation_ir.is_deep_object_param(p, ctx)
-            && !p.required
-            && !decode_helpers.deep_object_has_untyped_additional_properties(
-              p,
-              ctx,
-            )
-          _ -> False
-        }
-      })
-    })
-  let has_deep_object_untyped_ap =
-    list.any(operations, fn(op) {
-      let context.AnalyzedOperation(_, operation, _, _) = op
-      list.any(operation.parameters, fn(ref_p) {
-        case ref_p {
-          Value(p) ->
-            operation_ir.is_deep_object_param(p, ctx)
-            && decode_helpers.deep_object_has_untyped_additional_properties(
-              p,
-              ctx,
-            )
-          _ -> False
-        }
-      })
+    list.any(deep_object_values, fn(entry) {
+      case entry.1 {
+        openapi.Typed(_) | openapi.Untyped -> True
+        openapi.Forbidden | openapi.Unspecified -> False
+      }
     })
   let has_form_urlencoded_body =
-    list.any(operations, fn(op) {
-      let context.AnalyzedOperation(_, operation, _, _) = op
-      decode_helpers.operation_uses_form_urlencoded_body(operation)
-    })
+    list.any(bodies, decode_helpers.request_body_uses_form_urlencoded)
   let has_multipart_body =
-    list.any(operations, fn(op) {
-      let context.AnalyzedOperation(_, operation, _, _) = op
-      decode_helpers.operation_uses_multipart_body(operation)
-    })
+    list.any(bodies, decode_helpers.request_body_uses_multipart)
   // When any operation declares
   // `application/octet-stream` on its request body, the route
   // function takes `body: BitArray` instead of `body: String` so
   // arbitrary binary payloads round-trip without being forced
   // through `bit_array.to_string`. Specs without any binary
-  // request body keep the existing `body: String` signature.
+  // request body keep the `body: String` signature.
   let has_binary_request_body =
-    list.any(operations, fn(op) {
-      let context.AnalyzedOperation(_, operation, _, _) = op
-      decode_helpers.operation_uses_octet_stream_body(operation)
-    })
-  // The route arms shadow `body` with the String conversion
-  // only for non-binary arms that actually have a request body.
-  // The `bit_array` / `result` imports are needed iff at least
-  // one such arm exists alongside a binary one.
-  let needs_bit_array_import =
-    has_binary_request_body
-    && list.any(operations, fn(op) {
-      let context.AnalyzedOperation(_, operation, _, _) = op
-      option.is_some(operation.request_body)
-      && !decode_helpers.operation_uses_octet_stream_body(operation)
-    })
-  let has_nested_form_urlencoded_body =
-    list.any(operations, fn(op) {
-      let context.AnalyzedOperation(_, operation, _, _) = op
-      case operation.request_body {
-        Some(Value(rb)) ->
-          decode_helpers.form_urlencoded_body_has_nested_object(rb, ctx)
-        _ -> False
-      }
-    })
+    list.any(operations, decode_helpers.operation_uses_octet_stream_body)
+  let needs_cookie_lookup = has_param_in(openapi.InCookie)
 
-  let needs_int =
-    list.any(operations, fn(op) {
-      let context.AnalyzedOperation(_, operation, _, _) = op
-      list.any(operation.parameters, fn(ref_p) {
-        case ref_p {
-          Value(p) ->
-            decode_helpers.query_schema_needs_int(spec.parameter_schema(p), ctx)
-            || decode_helpers.deep_object_param_needs_int(p, ctx)
-            || p.in_ == openapi.InPath
-            && decode_helpers.body_field_kind_needs_int(
-              decode_helpers.schema_ref_body_field_kind(
-                spec.parameter_schema(p),
-                ctx,
-              ),
-            )
-          _ -> False
-        }
-      })
-      || case operation.request_body {
-        Some(Value(rb)) ->
-          decode_helpers.form_urlencoded_body_needs_int(rb, ctx)
-        _ -> False
-      }
-      || case operation.request_body {
-        Some(Value(rb)) -> decode_helpers.multipart_body_needs_int(rb, ctx)
-        _ -> False
-      }
+  // `int.parse` / `float.parse` of a parameter or a body field, or the
+  // `to_string` of a response header.
+  let needs_number = fn(schema_needs_it, kind_needs_it, header_type) {
+    let needs_parse = fn(schema_ref) {
+      kind_needs_it(decode_helpers.schema_ref_body_field_kind(schema_ref, ctx))
+    }
+    any_param(fn(param) {
+      let schema_ref = spec.parameter_schema(param)
+      schema_needs_it(schema_ref, ctx)
+      || param.in_ == openapi.InPath
+      && needs_parse(schema_ref)
     })
-    || operations_have_response_header_of_type(operations, "Int")
-
-  let needs_float =
-    list.any(operations, fn(op) {
-      let context.AnalyzedOperation(_, operation, _, _) = op
-      list.any(operation.parameters, fn(ref_p) {
-        case ref_p {
-          Value(p) ->
-            decode_helpers.query_schema_needs_float(
-              spec.parameter_schema(p),
-              ctx,
-            )
-            || decode_helpers.deep_object_param_needs_float(p, ctx)
-            || p.in_ == openapi.InPath
-            && decode_helpers.body_field_kind_needs_float(
-              decode_helpers.schema_ref_body_field_kind(
-                spec.parameter_schema(p),
-                ctx,
-              ),
-            )
-          _ -> False
-        }
-      })
-      || case operation.request_body {
-        Some(Value(rb)) ->
-          decode_helpers.form_urlencoded_body_needs_float(rb, ctx)
-        _ -> False
-      }
-      || case operation.request_body {
-        Some(Value(rb)) -> decode_helpers.multipart_body_needs_float(rb, ctx)
-        _ -> False
-      }
+    || list.any(deep_object_fields, fn(field) {
+      schema_needs_it(Some(field.schema_ref), ctx)
     })
-    || operations_have_response_header_of_type(operations, "Float")
-
-  let needs_string =
-    has_form_urlencoded_body
-    || has_multipart_body
-    || has_deep_object_with_ap
-    || list.any(operations, fn(op) {
-      let context.AnalyzedOperation(_, operation, _, _) = op
-      list.any(operation.parameters, fn(ref_p) {
-        case ref_p {
-          Value(p) ->
-            case p.in_ {
-              openapi.InCookie -> True
-              openapi.InQuery | openapi.InHeader ->
-                decode_helpers.query_schema_needs_string(spec.parameter_schema(
-                  p,
-                ))
-                || decode_helpers.deep_object_param_needs_string(p, ctx)
-              openapi.InPath -> decode_helpers.path_param_needs_string(p, ctx)
-            }
-          _ -> False
-        }
-      })
-      || case operation.request_body {
-        Some(Value(rb)) ->
-          decode_helpers.form_urlencoded_body_needs_string(rb, ctx)
-        _ -> False
-      }
+    || list.any(list.append(form_fields, multipart_fields), fn(field) {
+      needs_parse(Some(field.schema_ref))
     })
-
-  let needs_cookie_lookup =
-    list.any(operations, fn(op) {
-      let context.AnalyzedOperation(_, operation, _, _) = op
-      list.any(operation.parameters, fn(ref_p) {
-        case ref_p {
-          Value(p) -> p.in_ == openapi.InCookie
-          _ -> False
-        }
-      })
-    })
-
-  let needs_list_import =
-    needs_cookie_lookup
-    || has_deep_object
-    || has_form_urlencoded_body
-    || has_multipart_body
-    || operations_have_response_headers(operations)
-    || list.any(operations, fn(op) {
-      let context.AnalyzedOperation(_, operation, _, _) = op
-      list.any(operation.parameters, fn(ref_p) {
-        case ref_p {
-          Value(p) ->
-            case p.in_, spec.parameter_schema(p) {
-              openapi.InQuery, Some(Inline(openapi.ArraySchema(..))) -> True
-              openapi.InHeader, Some(Inline(openapi.ArraySchema(..))) -> True
-              openapi.InPath, _ -> decode_helpers.path_param_is_list(p, ctx)
-              _, _ -> False
-            }
-          _ -> False
-        }
-      })
-    })
-  let needs_uri_import = needs_cookie_lookup || has_form_urlencoded_body
-
-  let needs_option =
-    import_analysis.operations_have_optional_params(operations)
-    || import_analysis.operations_have_optional_body(operations)
-    || list.any(operations, fn(op) {
-      let context.AnalyzedOperation(_, operation, _, _) = op
-      let has_optional_deep_object_fields =
-        list.any(operation.parameters, fn(ref_p) {
-          case ref_p {
-            Value(p) ->
-              decode_helpers.deep_object_param_has_optional_fields(p, ctx)
-            _ -> False
-          }
-        })
-      let has_optional_form_urlencoded_fields = case operation.request_body {
-        Some(Value(rb)) ->
-          decode_helpers.form_urlencoded_body_has_optional_fields(rb, ctx)
-        _ -> False
-      }
-      let has_optional_multipart_fields = case operation.request_body {
-        Some(Value(rb)) ->
-          decode_helpers.multipart_body_has_optional_fields(rb, ctx)
-        _ -> False
-      }
-      has_optional_deep_object_fields
-      || has_optional_form_urlencoded_fields
-      || has_optional_multipart_fields
-    })
-    || operations_have_optional_response_header(operations)
+    || list.any(header_specs, fn(header) { header.field_type == header_type })
+  }
+  let field_needs_string = fn(field: decode_helpers.ObjectField) {
+    decode_helpers.query_schema_needs_string(Some(field.schema_ref))
+  }
 
   let json_response_schemas =
-    list.flat_map(operations, fn(op) {
-      let context.AnalyzedOperation(_, operation, _, _) = op
-      list.filter_map(dict.to_list(operation.responses), fn(entry) {
-        let #(_, ref_or) = entry
-        case ref_or {
-          Value(response) ->
-            case dict.to_list(response.content) {
-              [#(media_type_name, media_type)] ->
-                case content_type.is_json_compatible(media_type_name) {
-                  True -> option.to_result(media_type.schema, Nil)
-                  False -> Error(Nil)
-                }
-              _ -> Error(Nil)
-            }
-          _ -> Error(Nil)
-        }
-      })
-    })
-  let needs_json = !list.is_empty(json_response_schemas)
-  // The router calls `encode.*` only for a `$ref` response schema or an
-  // array of `$ref` items; primitive schemas use `json.*` directly.
-  let needs_encode =
-    list.any(json_response_schemas, fn(schema_ref) {
-      case schema_ref {
-        Reference(..) -> True
-        Inline(openapi.ArraySchema(items: Reference(..), ..)) -> True
-        _ -> False
+    list.filter_map(responses, fn(response) {
+      case dict.to_list(response.content) {
+        [#(name, openapi.MediaType(schema: Some(schema_ref), ..))] ->
+          case content_type.is_json_compatible(name) {
+            True -> Ok(schema_ref)
+            False -> Error(Nil)
+          }
+        _ -> Error(Nil)
       }
     })
-
-  let needs_decode =
-    list.any(operations, fn(op) {
-      let context.AnalyzedOperation(_, operation, _, _) = op
-      case operation.request_body {
-        Some(Value(rb)) ->
-          list.any(dict.to_list(rb.content), fn(entry) {
-            let #(content_type_name, _) = entry
-            content_type.is_json_compatible(content_type_name)
-          })
-        _ -> False
-      }
-    })
-
-  let uses_query =
-    list.any(operations, fn(op) {
-      let context.AnalyzedOperation(_, operation, _, _) = op
-      list.any(operation.parameters, fn(ref_p) {
-        case ref_p {
-          Value(p) -> p.in_ == openapi.InQuery
-          _ -> False
-        }
-      })
-    })
-
-  let uses_headers =
-    has_multipart_body
-    || list.any(operations, fn(op) {
-      let context.AnalyzedOperation(_, operation, _, _) = op
-      list.any(operation.parameters, fn(ref_p) {
-        case ref_p {
-          Value(p) -> p.in_ == openapi.InHeader || p.in_ == openapi.InCookie
-          _ -> False
-        }
-      })
-    })
-
-  let uses_body =
-    list.any(operations, fn(op) {
-      let context.AnalyzedOperation(_, operation, _, _) = op
-      option.is_some(operation.request_body)
-    })
-
-  let has_params_ops =
-    list.any(operations, fn(op) {
-      let context.AnalyzedOperation(_, operation, _, _) = op
-      !list.is_empty(operation.parameters)
-      || option.is_some(operation.request_body)
-    })
-
-  let has_enum_ref_params =
-    decode_helpers.operations_have_enum_ref_params(operations, ctx)
-
-  let needs_guards =
-    context.config(ctx).validate
-    && list.any(operations, fn(op) {
-      let context.AnalyzedOperation(_, operation, _, _) = op
-      operation_needs_guard_validation(operation, ctx)
-    })
-  let needs_json_for_guards = needs_guards
 
   RouterRequirements(
-    has_deep_object: has_deep_object,
-    has_deep_object_with_ap: has_deep_object_with_ap,
-    needs_deep_object_present: needs_deep_object_present,
-    has_deep_object_untyped_ap: has_deep_object_untyped_ap,
-    has_form_urlencoded_body: has_form_urlencoded_body,
-    has_multipart_body: has_multipart_body,
-    has_binary_request_body: has_binary_request_body,
-    needs_bit_array_import: needs_bit_array_import,
-    has_nested_form_urlencoded_body: has_nested_form_urlencoded_body,
-    needs_int: needs_int,
-    needs_float: needs_float,
-    needs_string: needs_string,
-    needs_cookie_lookup: needs_cookie_lookup,
-    needs_list_import: needs_list_import,
-    needs_uri_import: needs_uri_import,
-    needs_option: needs_option,
-    needs_json: needs_json,
-    needs_json_for_guards: needs_json_for_guards,
-    needs_decode: needs_decode,
-    needs_encode: needs_encode,
-    uses_query: uses_query,
-    uses_headers: uses_headers,
-    uses_body: uses_body,
-    has_params_ops: has_params_ops,
-    has_enum_ref_params: has_enum_ref_params,
-    needs_guards: needs_guards,
+    has_deep_object: deep_objects != [],
+    has_deep_object_with_ap:,
+    needs_deep_object_present: list.any(deep_object_values, fn(entry) {
+      let #(param, additional_properties) = entry
+      !param.required && additional_properties != openapi.Untyped
+    }),
+    has_deep_object_untyped_ap: list.any(deep_object_values, fn(entry) {
+      entry.1 == openapi.Untyped
+    }),
+    has_form_urlencoded_body:,
+    has_multipart_body:,
+    has_binary_request_body:,
+    // The route arms shadow `body` with the String conversion
+    // only for non-binary arms that actually have a request body.
+    // The `bit_array` / `result` imports are needed iff at least
+    // one such arm exists alongside a binary one.
+    needs_bit_array_import: has_binary_request_body
+      && list.any(operations, fn(operation) {
+      option.is_some(operation.request_body)
+      && !decode_helpers.operation_uses_octet_stream_body(operation)
+    }),
+    has_nested_form_urlencoded_body: list.any(
+      bodies,
+      decode_helpers.form_body_has_nested_object(_, ctx),
+    ),
+    needs_int: needs_number(
+      decode_helpers.query_schema_needs_int,
+      decode_helpers.body_field_kind_needs_int,
+      "Int",
+    ),
+    needs_float: needs_number(
+      decode_helpers.query_schema_needs_float,
+      decode_helpers.body_field_kind_needs_float,
+      "Float",
+    ),
+    needs_string: has_form_urlencoded_body
+      || has_multipart_body
+      || has_deep_object_with_ap
+      || list.any(deep_object_fields, field_needs_string)
+      || any_param(fn(param) {
+      case param.in_ {
+        openapi.InCookie -> True
+        openapi.InQuery | openapi.InHeader ->
+          decode_helpers.query_schema_needs_string(spec.parameter_schema(param))
+        openapi.InPath -> decode_helpers.path_param_needs_string(param, ctx)
+      }
+    }),
+    needs_cookie_lookup:,
+    needs_list_import: needs_cookie_lookup
+      || deep_objects != []
+      || has_form_urlencoded_body
+      || has_multipart_body
+      || header_specs != []
+      || any_param(fn(param) {
+      case param.in_, spec.parameter_schema(param) {
+        openapi.InQuery, Some(Inline(openapi.ArraySchema(..)))
+        | openapi.InHeader, Some(Inline(openapi.ArraySchema(..)))
+        -> True
+        openapi.InPath, _ -> decode_helpers.path_param_is_list(param, ctx)
+        openapi.InQuery, _ | openapi.InHeader, _ | openapi.InCookie, _ -> False
+      }
+    }),
+    needs_option: any_param(fn(param) { !param.required })
+      || list.any(bodies, fn(body) { !body.required })
+      || list.any(
+      list.flatten([deep_object_fields, form_fields, multipart_fields]),
+      fn(field) { !field.required },
+    )
+      || list.any(header_specs, fn(header) { !header.required }),
+    needs_json: json_response_schemas != [],
+    needs_decode: list.any(bodies, fn(body) {
+      list.any(dict.keys(body.content), content_type.is_json_compatible)
+    }),
+    // The router calls `encode.*` only for a `$ref` response schema or an
+    // array of `$ref` items; primitive schemas use `json.*` directly.
+    needs_encode: list.any(json_response_schemas, fn(schema_ref) {
+      case schema_ref {
+        Reference(..) | Inline(openapi.ArraySchema(items: Reference(..), ..)) ->
+          True
+        Inline(_) -> False
+      }
+    }),
+    uses_query: has_param_in(openapi.InQuery),
+    uses_headers: has_multipart_body
+      || has_param_in(openapi.InHeader)
+      || needs_cookie_lookup,
+    uses_body: list.any(operations, fn(operation) {
+      option.is_some(operation.request_body)
+    }),
+    has_params_ops: list.any(operations, fn(operation) {
+      operation.parameters != [] || option.is_some(operation.request_body)
+    }),
+    has_enum_ref_params: any_param(decode_helpers.parameter_uses_enum_type(
+      _,
+      ctx,
+    )),
+    needs_guards: context.config(ctx).validate
+      && list.any(bodies, body_needs_guard_validation(_, ctx)),
   )
+}
+
+fn resolved_value(ref_or: openapi.RefOr(a)) -> Result(a, Nil) {
+  case ref_or {
+    Value(value) -> Ok(value)
+    openapi.Ref(_) -> Error(Nil)
+  }
 }
 
 /// Render the final import list from structured requirements.
 pub fn imports(requirements: RouterRequirements, ctx: Context) -> List(String) {
-  let std_imports = ["gleam/dict.{type Dict}"]
-  let std_imports = case requirements.needs_list_import {
-    True -> list.append(std_imports, ["gleam/list"])
-    False -> std_imports
-  }
-  let std_imports = case requirements.needs_uri_import {
-    True -> list.append(std_imports, ["gleam/uri"])
-    False -> std_imports
-  }
-  let std_imports = case requirements.needs_int {
-    True -> list.append(std_imports, ["gleam/int"])
-    False -> std_imports
-  }
-  let std_imports = case requirements.needs_float {
-    True -> list.append(std_imports, ["gleam/float"])
-    False -> std_imports
-  }
-  let std_imports = case requirements.needs_option {
-    True -> list.append(std_imports, ["gleam/option.{None, Some}"])
-    False -> std_imports
-  }
-  let std_imports = case
-    requirements.needs_json || requirements.needs_json_for_guards
-  {
-    True -> list.append(std_imports, ["gleam/json"])
-    False -> std_imports
-  }
-  let std_imports = case requirements.needs_string {
-    True -> list.append(std_imports, ["gleam/string"])
-    False -> std_imports
-  }
-  let std_imports = case requirements.has_deep_object_untyped_ap {
-    True -> list.append(std_imports, ["gleam/dynamic"])
-    False -> std_imports
-  }
-  // When the route signature is `body: BitArray`
-  // and at least one non-binary arm exists, every non-binary
-  // arm shadows `body` with
-  // `bit_array.to_string(body) |> result.unwrap("")`, so both
-  // `gleam/bit_array` and `gleam/result` need to be imported.
-  // Pure-binary specs skip the imports to avoid unused warnings.
-  let std_imports = case requirements.needs_bit_array_import {
-    True -> list.append(std_imports, ["gleam/bit_array", "gleam/result"])
-    False -> std_imports
-  }
-
-  let pkg_imports = [
-    context.config(ctx).package <> "/handlers",
-    context.config(ctx).package <> "/handlers_generated",
-  ]
-  let pkg_imports = case
-    requirements.has_deep_object
-    || requirements.has_form_urlencoded_body
-    || requirements.has_multipart_body
-    || requirements.has_enum_ref_params
-  {
-    True -> list.append(pkg_imports, [context.config(ctx).package <> "/types"])
-    False -> pkg_imports
-  }
-  let pkg_imports = case requirements.needs_decode {
-    True ->
-      list.append(pkg_imports, [
-        context.config(ctx).package <> "/decode",
-      ])
-    False -> pkg_imports
-  }
-  let pkg_imports = case requirements.needs_encode {
-    True ->
-      list.append(pkg_imports, [
-        context.config(ctx).package <> "/encode",
-      ])
-    False -> pkg_imports
-  }
-  let pkg_imports = case requirements.has_params_ops {
-    True ->
-      list.append(pkg_imports, [
-        context.config(ctx).package <> "/request_types",
-        context.config(ctx).package <> "/response_types",
-      ])
-    False ->
-      list.append(pkg_imports, [
-        context.config(ctx).package <> "/response_types",
-      ])
-  }
-  let pkg_imports = case requirements.needs_guards {
-    True ->
-      list.append(pkg_imports, [
-        context.config(ctx).package <> "/guards",
-      ])
-    False -> pkg_imports
-  }
-
-  list.append(std_imports, pkg_imports)
+  let package = context.config(ctx).package
+  import_analysis.needed_modules([
+    #(True, "gleam/dict.{type Dict}"),
+    #(requirements.needs_list_import, "gleam/list"),
+    #(
+      requirements.needs_cookie_lookup || requirements.has_form_urlencoded_body,
+      "gleam/uri",
+    ),
+    #(requirements.needs_int, "gleam/int"),
+    #(requirements.needs_float, "gleam/float"),
+    #(requirements.needs_option, "gleam/option.{None, Some}"),
+    #(requirements.needs_json || requirements.needs_guards, "gleam/json"),
+    #(requirements.needs_string, "gleam/string"),
+    #(requirements.has_deep_object_untyped_ap, "gleam/dynamic"),
+    // When the route signature is `body: BitArray`
+    // and at least one non-binary arm exists, every non-binary
+    // arm shadows `body` with
+    // `bit_array.to_string(body) |> result.unwrap("")`.
+    // Pure-binary specs skip the imports to avoid unused warnings.
+    #(requirements.needs_bit_array_import, "gleam/bit_array"),
+    #(requirements.needs_bit_array_import, "gleam/result"),
+    #(True, package <> "/handlers"),
+    #(True, package <> "/handlers_generated"),
+    #(
+      requirements.has_deep_object
+        || requirements.has_form_urlencoded_body
+        || requirements.has_multipart_body
+        || requirements.has_enum_ref_params,
+      package <> "/types",
+    ),
+    #(requirements.needs_decode, package <> "/decode"),
+    #(requirements.needs_encode, package <> "/encode"),
+    #(requirements.has_params_ops, package <> "/request_types"),
+    #(True, package <> "/response_types"),
+    #(requirements.needs_guards, package <> "/guards"),
+  ])
 }
 
-fn operation_needs_guard_validation(
-  operation: openapi.Operation(Resolved),
+fn body_needs_guard_validation(
+  body: openapi.RequestBody(Resolved),
   ctx: Context,
 ) -> Bool {
-  let needs_body_guard = case operation.request_body {
-    Some(Value(rb)) -> {
-      let content_entries = dict.to_list(rb.content)
-      case content_entries {
-        [#(_, mt)] ->
-          case mt.schema {
-            Some(Inline(openapi.ObjectSchema(..)))
-            | Some(Inline(openapi.AllOfSchema(..))) -> True
-            Some(Reference(name:, ..)) -> guards.schema_has_validator(name, ctx)
-            _ -> False
-          }
-        _ -> False
+  case dict.values(body.content) {
+    [openapi.MediaType(schema: Some(schema_ref), ..)] ->
+      case schema_ref {
+        Inline(openapi.ObjectSchema(..)) | Inline(openapi.AllOfSchema(..)) ->
+          True
+        Reference(name:, ..) -> guards.schema_has_validator(name, ctx)
+        Inline(_) -> False
       }
-    }
     _ -> False
   }
-  context.config(ctx).validate && needs_body_guard
-}
-
-fn operations_have_response_headers(
-  operations: List(context.AnalyzedOperation),
-) -> Bool {
-  list.any(operations, fn(op) {
-    let context.AnalyzedOperation(_, operation, _, _) = op
-    list.any(dict.to_list(operation.responses), fn(entry) {
-      let #(_, ref_or) = entry
-      case ref_or {
-        Value(response) -> !dict.is_empty(response.headers)
-        _ -> False
-      }
-    })
-  })
-}
-
-fn operations_have_response_header_of_type(
-  operations: List(context.AnalyzedOperation),
-  type_name: String,
-) -> Bool {
-  list.any(operations, fn(op) {
-    let context.AnalyzedOperation(_, operation, _, _) = op
-    list.any(dict.to_list(operation.responses), fn(entry) {
-      let #(_, ref_or) = entry
-      case ref_or {
-        Value(response) ->
-          list.any(sorted_header_specs(response.headers), fn(spec) {
-            spec.field_type == type_name
-          })
-        _ -> False
-      }
-    })
-  })
-}
-
-fn operations_have_optional_response_header(
-  operations: List(context.AnalyzedOperation),
-) -> Bool {
-  list.any(operations, fn(op) {
-    let context.AnalyzedOperation(_, operation, _, _) = op
-    list.any(dict.to_list(operation.responses), fn(entry) {
-      let #(_, ref_or) = entry
-      case ref_or {
-        Value(response) ->
-          list.any(sorted_header_specs(response.headers), fn(spec) {
-            !spec.required
-          })
-        _ -> False
-      }
-    })
-  })
 }
 
 /// One response header as the router emits it: the wire name, the record
@@ -606,18 +320,11 @@ pub type HeaderSpec {
 pub fn sorted_header_specs(
   headers: dict.Dict(String, openapi.Header),
 ) -> List(HeaderSpec) {
-  headers
-  |> dict.to_list
-  |> list.sort(fn(a, b) { string.compare(a.0, b.0) })
-  |> list.map(fn(entry) {
-    let #(header_name, header) = entry
-    let field_name = naming.to_snake_case(header_name)
-    let field_type = ir_build.header_schema_to_type(header.schema)
-    HeaderSpec(
-      header_name: header_name,
-      field_name: field_name,
-      field_type: field_type,
-      required: header.required,
-    )
-  })
+  use #(header_name, header) <- list.map(schema_utils.sorted_entries(headers))
+  HeaderSpec(
+    header_name:,
+    field_name: naming.to_snake_case(header_name),
+    field_type: ir_build.header_schema_to_type(header.schema),
+    required: header.required,
+  )
 }

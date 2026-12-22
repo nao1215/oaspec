@@ -330,95 +330,60 @@ pub fn server_request_decode_param_parse_expr_float_test() {
   |> should.equal("float.parse(price_val)")
 }
 
-// Issue #263: required query / header / cookie value expressions must
-// never embed `let assert`. The router opens an enclosing `case` for
-// the lookup and the int/float parse, so these helpers only return the
-// already-bound variable name (or a plain non-failing transform).
+// Issue #263: reading a required query / header / cookie value must never
+// embed `let assert`. The router opens an enclosing `case` for the lookup
+// and for a value that has to parse, so the value itself is the variable
+// that case binds (or a plain non-failing transform).
 
-pub fn server_request_decode_query_required_expr_int_returns_bound_var_test() {
-  let ctx = test_helpers.make_minimal_ctx()
-  let param = test_helpers.simple_param("page", True, test_helpers.int_schema())
-  let expr = server_request_decode.query_required_expr("page_raw", param, ctx)
-  expr |> should.equal("page_raw_parsed")
-  string.contains(expr, "let assert") |> should.be_false()
+fn required_param(
+  raw: String,
+  location: openapi.ParameterIn,
+  schema_obj: openapi.SchemaObject,
+) -> server_request_decode.RequiredParam {
+  let param =
+    openapi.Parameter(
+      ..test_helpers.simple_param("p", True, schema_obj),
+      in_: location,
+    )
+  server_request_decode.required_param(
+    raw,
+    param,
+    test_helpers.make_minimal_ctx(),
+  )
 }
 
-pub fn server_request_decode_query_required_expr_float_returns_bound_var_test() {
-  let ctx = test_helpers.make_minimal_ctx()
-  let param =
-    test_helpers.simple_param("ratio", True, test_helpers.float_schema())
-  let expr = server_request_decode.query_required_expr("ratio_raw", param, ctx)
-  expr |> should.equal("ratio_raw_parsed")
-  string.contains(expr, "let assert") |> should.be_false()
+pub fn server_request_decode_required_int_is_checked_test() {
+  use location <- list.each([
+    openapi.InQuery, openapi.InHeader, openapi.InCookie,
+  ])
+  required_param("page_raw", location, test_helpers.int_schema())
+  |> should.equal(server_request_decode.Checked(
+    expr: "int.parse(page_raw)",
+    binding: "page_raw_parsed",
+  ))
 }
 
-pub fn server_request_decode_query_required_expr_string_returns_bound_var_test() {
-  let ctx = test_helpers.make_minimal_ctx()
-  let param =
-    test_helpers.simple_param("name", True, test_helpers.string_schema())
-  let expr = server_request_decode.query_required_expr("name_raw", param, ctx)
-  expr |> should.equal("name_raw")
-  string.contains(expr, "let assert") |> should.be_false()
+pub fn server_request_decode_required_float_is_checked_test() {
+  required_param("ratio_raw", openapi.InQuery, test_helpers.float_schema())
+  |> should.equal(server_request_decode.Checked(
+    expr: "float.parse(ratio_raw)",
+    binding: "ratio_raw_parsed",
+  ))
 }
 
-pub fn server_request_decode_query_required_expr_bool_has_no_let_assert_test() {
-  let ctx = test_helpers.make_minimal_ctx()
-  let param =
-    test_helpers.simple_param("active", True, test_helpers.bool_schema())
-  let expr = server_request_decode.query_required_expr("active_raw", param, ctx)
+pub fn server_request_decode_required_string_is_the_raw_value_test() {
+  use location <- list.each([
+    openapi.InQuery, openapi.InHeader, openapi.InCookie,
+  ])
+  required_param("name_raw", location, test_helpers.string_schema())
+  |> should.equal(server_request_decode.Plain("name_raw"))
+}
+
+pub fn server_request_decode_required_bool_has_no_let_assert_test() {
+  let assert server_request_decode.Plain(expr) =
+    required_param("active_raw", openapi.InQuery, test_helpers.bool_schema())
   string.contains(expr, "let assert") |> should.be_false()
   string.contains(expr, "active_raw") |> should.be_true()
-}
-
-pub fn server_request_decode_header_required_expr_int_returns_bound_var_test() {
-  let param =
-    test_helpers.simple_param("X-Limit", True, test_helpers.int_schema())
-  let expr =
-    server_request_decode.header_required_expr(
-      "x_limit_raw",
-      param,
-      test_helpers.make_minimal_ctx(),
-    )
-  expr |> should.equal("x_limit_raw_parsed")
-  string.contains(expr, "let assert") |> should.be_false()
-}
-
-pub fn server_request_decode_header_required_expr_string_has_no_let_assert_test() {
-  let param =
-    test_helpers.simple_param("X-Trace", True, test_helpers.string_schema())
-  let expr =
-    server_request_decode.header_required_expr(
-      "x_trace_raw",
-      param,
-      test_helpers.make_minimal_ctx(),
-    )
-  expr |> should.equal("x_trace_raw")
-}
-
-pub fn server_request_decode_cookie_required_expr_string_returns_bound_var_test() {
-  let param =
-    test_helpers.simple_param("session", True, test_helpers.string_schema())
-  let expr =
-    server_request_decode.cookie_required_expr(
-      "session_raw",
-      param,
-      test_helpers.make_minimal_ctx(),
-    )
-  expr |> should.equal("session_raw")
-  string.contains(expr, "let assert") |> should.be_false()
-}
-
-pub fn server_request_decode_cookie_required_expr_int_returns_bound_var_test() {
-  let param =
-    test_helpers.simple_param("page_size", True, test_helpers.int_schema())
-  let expr =
-    server_request_decode.cookie_required_expr(
-      "page_size_raw",
-      param,
-      test_helpers.make_minimal_ctx(),
-    )
-  expr |> should.equal("page_size_raw_parsed")
-  string.contains(expr, "let assert") |> should.be_false()
 }
 
 pub fn server_request_decode_request_body_uses_form_urlencoded_test() {

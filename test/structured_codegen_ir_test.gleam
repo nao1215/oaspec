@@ -129,7 +129,6 @@ pub fn router_ir_tracks_guard_import_requirements_test() {
   let imports = router_ir.imports(requirements, ctx)
 
   requirements.needs_guards |> should.be_true()
-  requirements.needs_json_for_guards |> should.be_true()
   imports |> list.contains("gleam/json") |> should.be_true()
   imports |> list.contains("api/guards") |> should.be_true()
 }
