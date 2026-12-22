@@ -18,6 +18,7 @@ import oaspec/internal/openapi/diagnostic
 import oaspec/internal/openapi/location_index.{type LocationIndex}
 import oaspec/internal/openapi/parser
 import oaspec/internal/progress
+import oaspec/internal/util/string_extra
 import oaspec/openapi.{type OpenApiSpec, type Unresolved}
 import simplifile
 
@@ -398,7 +399,7 @@ fn for_each_target(
       let reporter = progress.stdout_with_elapsed()
       use parsed <- require(
         parser.parse_file_with_progress_and_locations(path, reporter),
-        fn(e) { "Error: " <> parser.parse_error_to_string(e) },
+        fn(e) { "Error: " <> diagnostic.to_short_string(e) },
       )
       let #(spec, locations) = parsed
       let input = ParsedInput(path:, spec:, locations:, reporter:)
@@ -491,9 +492,9 @@ fn validate_no_target_overlap(
   let paths =
     cfgs
     |> list.flat_map(fn(cfg) { active_output_paths(cfg) })
-  case first_duplicate(paths, []) {
-    None -> Ok(Nil)
-    Some(path) ->
+  case string_extra.first_duplicate(paths) {
+    Error(Nil) -> Ok(Nil)
+    Ok(path) ->
       Error(config.InvalidValue(
         field: "targets",
         detail: "two targets resolve to the same output directory '"
@@ -525,21 +526,6 @@ fn active_output_paths(cfg: config.Config) -> List(String) {
         False -> [server_path, client_path]
       }
     }
-  }
-}
-
-/// The first path that appears twice, if any.
-fn first_duplicate(
-  remaining: List(String),
-  seen: List(String),
-) -> Option(String) {
-  case remaining {
-    [] -> None
-    [path, ..rest] ->
-      case list.contains(seen, path) {
-        True -> Some(path)
-        False -> first_duplicate(rest, [path, ..seen])
-      }
   }
 }
 

@@ -1,18 +1,26 @@
-//// Regression tests for `parser.parse_string_resolved` (#616).
+//// Regression tests for `oaspec.resolve` (#616).
 ////
 //// The structural `parse_string` accepts any spec whose YAML/JSON
 //// layout matches the OpenAPI shape, even when a `$ref` points at a
-//// non-existent component or forms a cycle. The new
-//// `parse_string_resolved` entry point parses, normalises, resolves,
+//// non-existent component or forms a cycle.
+//// `oaspec.resolve` normalises, resolves,
 //// and validates every `SchemaRef.Reference` reachable from the spec.
 ////
 //// The three acceptance tests below come from the issue's DoD:
-////   - missing `$ref` is rejected by `parse_string_resolved`
-////   - circular schema `$ref` is rejected by `parse_string_resolved`
+////   - missing `$ref` is rejected by `oaspec.resolve`
+////   - circular schema `$ref` is rejected by `oaspec.resolve`
 ////   - the legacy `parse_string` keeps its lenient behaviour
 
+import gleam/result
 import gleeunit/should
-import oaspec/internal/openapi/parser as oaspec_parser
+import oaspec
+import oaspec/openapi.{type Diagnostic, type OpenApiSpec, type Resolved}
+
+fn parse_resolved(
+  content: String,
+) -> Result(OpenApiSpec(Resolved), Diagnostic) {
+  oaspec.parse_string(content) |> result.try(oaspec.resolve)
+}
 
 pub fn parse_resolved_rejects_missing_ref_test() {
   let spec =
@@ -32,7 +40,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Missing'
 "
-  case oaspec_parser.parse_string_resolved(spec) {
+  case parse_resolved(spec) {
     // nolint: thrown_away_error -- this test asserts on the failure-mode shape, not the diagnostic payload
     Error(_) -> should.be_true(True)
     Ok(_) -> should.fail()
@@ -54,7 +62,7 @@ components:
         next:
           $ref: '#/components/schemas/A'
 "
-  case oaspec_parser.parse_string_resolved(spec) {
+  case parse_resolved(spec) {
     // nolint: thrown_away_error -- this test asserts on the failure-mode shape, not the diagnostic payload
     Error(_) -> should.be_true(True)
     Ok(_) -> should.fail()
@@ -73,7 +81,7 @@ components:
     A:
       $ref: '#/components/schemas/Missing'
 "
-  case oaspec_parser.parse_string(spec) {
+  case oaspec.parse_string(spec) {
     Ok(_) -> should.be_true(True)
     // nolint: thrown_away_error -- the structural parser must accept this spec; the test fails the suite if a diagnostic is surfaced
     Error(_) -> should.fail()
@@ -105,7 +113,7 @@ components:
         id:
           type: string
 "
-  case oaspec_parser.parse_string_resolved(spec) {
+  case parse_resolved(spec) {
     Ok(_) -> should.be_true(True)
     // nolint: thrown_away_error -- a well-formed spec must round-trip cleanly; the test fails the suite on any diagnostic
     Error(_) -> should.fail()

@@ -1,6 +1,7 @@
 import gleam/list
 import gleam/string
 import gleeunit/should
+import oaspec
 import oaspec/config
 import oaspec/internal/codegen/client as client_gen
 import oaspec/internal/codegen/client_ir
@@ -10,7 +11,6 @@ import oaspec/internal/codegen/router_ir
 import oaspec/internal/codegen/server as server_gen
 import oaspec/internal/openapi/dedup
 import oaspec/internal/openapi/hoist
-import oaspec/internal/openapi/parser
 import oaspec/internal/openapi/resolve
 import simplifile
 
@@ -93,7 +93,7 @@ components:
 "
 
 fn make_ctx_from_yaml(yaml: String, validate: Bool) -> context.Context {
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
   let resolved = dedup.dedup(resolved)

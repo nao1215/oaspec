@@ -6,10 +6,10 @@ import gleam/int
 import gleam/list
 import gleam/string
 import gleeunit/should
+import oaspec
 import oaspec/config
 import oaspec/internal/codegen/context
 import oaspec/internal/generate
-import oaspec/internal/openapi/parser
 
 fn generated(yaml: String, path: String) -> String {
   generated_for(yaml, config.Both, path)
@@ -20,7 +20,7 @@ fn generated_for(
   mode: config.GenerateMode,
   path: String,
 ) -> String {
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -451,7 +451,7 @@ fn nested_form_spec(depth: Int) -> String {
 }
 
 fn server_generation(yaml: String) -> Result(Nil, Nil) {
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let cfg =
     config.Config(
       input: "test.yaml",

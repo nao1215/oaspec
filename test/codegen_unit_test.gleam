@@ -4,6 +4,7 @@ import gleam/option.{None, Some}
 import gleam/string
 import gleeunit
 import gleeunit/should
+import oaspec
 import oaspec/internal/codegen/allof_merge
 import oaspec/internal/codegen/client as client_gen
 import oaspec/internal/codegen/client_request
@@ -16,7 +17,6 @@ import oaspec/internal/codegen/server as server_gen
 import oaspec/internal/codegen/server_request_decode
 import oaspec/internal/codegen/types as types_gen
 import oaspec/internal/openapi/hoist
-import oaspec/internal/openapi/parser
 import oaspec/internal/openapi/schema
 import oaspec/internal/util/content_type
 import oaspec/internal/util/naming
@@ -917,7 +917,7 @@ pub fn decoders_empty_spec_encode_file_has_header_test() {
 
 pub fn decoders_single_object_schema_test() {
   let assert Ok(test_spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -946,7 +946,7 @@ components:
 
 pub fn decoders_single_object_encoder_test() {
   let assert Ok(test_spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -978,7 +978,7 @@ components:
 
 pub fn router_imports_decode_when_request_body_without_json_response_test() {
   let assert Ok(test_spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1018,7 +1018,7 @@ pub fn router_deep_object_includes_additional_properties_field_test() {
   // additional-properties collection path we have to opt in explicitly with
   // `additionalProperties: true`.
   let assert Ok(test_spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1134,7 +1134,7 @@ components:
         status:
           type: integer
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = test_helpers.make_ctx_from_spec(spec)
   // Should generate client code without validation errors
@@ -1173,7 +1173,7 @@ components:
         status:
           type: integer
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = test_helpers.make_ctx_from_spec(spec)
   let files = client_gen.generate(ctx)
@@ -1210,7 +1210,7 @@ paths:
             text/plain:
               schema: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = test_helpers.make_ctx_from_spec(spec)
   let files = client_gen.generate(ctx)
@@ -1237,7 +1237,7 @@ paths:
 /// `None` — emitting `"<key>": null` is schema-invalid per OpenAPI 3.0/3.1.
 pub fn encoders_optional_non_nullable_field_is_omitted_on_none_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1305,7 +1305,7 @@ components:
 /// bare encoder for a field whose Gleam type was already `Option(T)`.
 pub fn encoders_required_ref_to_nullable_uses_json_nullable_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1352,7 +1352,7 @@ components:
 /// referenced schema is nullable).
 pub fn encoders_optional_ref_to_nullable_uses_json_nullable_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1397,7 +1397,7 @@ components:
 /// generated Gleam type for a nullable field).
 pub fn decoders_ref_to_nullable_uses_decode_optional_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1435,7 +1435,7 @@ components:
 /// match returning Option(<EnumType>) — not a raw String.
 pub fn server_optional_enum_query_param_emits_inline_match_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1505,7 +1505,7 @@ components:
 /// `_ -> 400`) so unknown values fall through to a Bad Request.
 pub fn server_required_enum_query_param_emits_result_scaffold_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1581,7 +1581,7 @@ components:
 /// the modern shape and does not contain the legacy semicolon form.
 pub fn server_typed_additional_properties_encoder_has_no_semicolons_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1637,7 +1637,7 @@ components:
 /// place of the Typed branch's `json.<scalar>`).
 pub fn server_untyped_additional_properties_encoder_has_no_semicolons_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1689,7 +1689,7 @@ components:
 /// the field as `Option(...)`; this asserts the types module agrees.
 pub fn types_optional_nullable_ref_field_is_wrapped_in_option_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1745,7 +1745,7 @@ components:
 /// (`enum_match_*_expr`) is used for `in: header` parameters.
 pub fn server_enum_ref_header_param_imports_types_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1791,7 +1791,7 @@ components:
 /// `import <pkg>/types` line in router.gleam.
 pub fn server_enum_ref_cookie_param_imports_types_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1840,7 +1840,7 @@ components:
 /// shape rather than plain `Bad Request` / `Not Found` text.
 pub fn server_error_paths_emit_problem_json_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1907,7 +1907,7 @@ paths:
 /// the chain so the inner decoder is never invoked at runtime.
 pub fn decoders_unknown_discriminator_short_circuits_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1978,7 +1978,7 @@ components:
 /// the handler's payload in `BytesBody(data)`.
 pub fn server_octet_stream_response_emits_bytes_body_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -2046,7 +2046,7 @@ paths:
 /// guards against accidentally collapsing every body into BytesBody.
 pub fn server_json_response_uses_text_body_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -2106,7 +2106,7 @@ paths:
 /// the import-analysis pass).
 pub fn server_response_headers_reach_router_dispatch_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -2195,7 +2195,7 @@ paths:
 /// from the headers struct alone (no implicit content-type tuple).
 pub fn server_empty_response_with_headers_dispatches_via_headers_arg_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -2252,7 +2252,7 @@ paths:
 /// forcing handlers to invent a placeholder String.
 pub fn server_empty_response_emits_empty_body_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -2301,7 +2301,7 @@ paths:
 /// wire value matches and discards it.
 pub fn types_constant_property_is_elided_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -2340,7 +2340,7 @@ components:
 
 pub fn encoders_constant_property_emits_literal_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -2381,7 +2381,7 @@ components:
 
 pub fn decoders_constant_property_validates_and_discards_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -2436,7 +2436,7 @@ components:
 /// stays as `Option(<Kind>)` and the `*Kind` enum is still emitted.
 pub fn types_optional_single_value_enum_is_kept_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
