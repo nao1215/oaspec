@@ -73,3 +73,13 @@ pub fn operations_have_optional_body(
     }
   })
 }
+
+/// The modules whose condition holds, in order.
+pub fn needed_modules(modules: List(#(Bool, String))) -> List(String) {
+  list.filter_map(modules, fn(module) {
+    case module {
+      #(True, name) -> Ok(name)
+      #(False, _) -> Error(Nil)
+    }
+  })
+}

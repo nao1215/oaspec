@@ -11,7 +11,6 @@ import oaspec/internal/codegen/client_request
 import oaspec/internal/codegen/client_response
 import oaspec/internal/codegen/decoders
 import oaspec/internal/codegen/encoders
-import oaspec/internal/codegen/ir_build
 import oaspec/internal/codegen/operation_ir
 import oaspec/internal/codegen/schema_utils
 import oaspec/internal/codegen/server as server_gen
@@ -730,7 +729,7 @@ pub fn client_request_multipart_field_is_binary_false_test() {
 }
 
 // ===================================================================
-// ir_build tests
+// schema_utils tests
 // ===================================================================
 
 pub fn schema_utils_sorted_entries_empty_test() {
@@ -748,34 +747,6 @@ pub fn schema_utils_sorted_entries_single_test() {
   let entries = dict.from_list([#("only", 42)])
   schema_utils.sorted_entries(entries)
   |> should.equal([#("only", 42)])
-}
-
-pub fn ir_build_is_internal_schema_true_test() {
-  let meta = openapi.SchemaMetadata(..schema.default_metadata(), internal: True)
-  let string_schema =
-    openapi.StringSchema(
-      metadata: meta,
-      format: None,
-      enum_values: [],
-      min_length: None,
-      max_length: None,
-      pattern: None,
-    )
-  ir_build.is_internal_schema(openapi.Inline(string_schema))
-  |> should.be_true()
-}
-
-pub fn ir_build_is_internal_schema_false_test() {
-  ir_build.is_internal_schema(openapi.Inline(test_helpers.string_schema()))
-  |> should.be_false()
-}
-
-pub fn ir_build_is_internal_schema_reference_test() {
-  ir_build.is_internal_schema(openapi.Reference(
-    ref: "#/components/schemas/User",
-    name: "User",
-  ))
-  |> should.be_false()
 }
 
 // ===================================================================

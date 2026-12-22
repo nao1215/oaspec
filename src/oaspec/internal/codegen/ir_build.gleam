@@ -19,7 +19,6 @@ import oaspec/internal/codegen/ir.{
 import oaspec/internal/codegen/schema_dispatch
 import oaspec/internal/codegen/schema_utils
 import oaspec/internal/openapi/dedup
-import oaspec/internal/openapi/schema
 import oaspec/internal/util/content_type
 import oaspec/internal/util/http
 import oaspec/internal/util/naming
@@ -505,17 +504,11 @@ fn compute_imports(
         _ -> schema_utils.schema_has_optional_fields(schema_ref, ctx)
       }
     })
-  [
+  import_analysis.needed_modules([
     #(needs_dict, "gleam/dict.{type Dict}"),
     #(needs_dynamic, "gleam/dynamic.{type Dynamic}"),
     #(needs_option, "gleam/option.{type Option}"),
-  ]
-  |> list.filter_map(fn(import_) {
-    case import_ {
-      #(True, module) -> Ok(module)
-      #(False, _) -> Error(Nil)
-    }
-  })
+  ])
 }
 
 // ---------------------------------------------------------------------------
@@ -856,13 +849,5 @@ fn schema_ref_to_type(ref: SchemaRef) -> String {
   case ref {
     Inline(s) -> schema_dispatch.schema_type(s)
     Reference(name:, ..) -> naming.schema_to_type_name(name)
-  }
-}
-
-/// Check if a schema ref is marked as internal (allOf helper type).
-pub fn is_internal_schema(schema_ref: openapi.SchemaRef) -> Bool {
-  case schema_ref {
-    Inline(obj) -> schema.get_metadata(obj).internal
-    _ -> False
   }
 }
