@@ -11,13 +11,14 @@
 import gleam/bool
 import gleam/dict.{type Dict}
 import gleam/list
-import gleam/option.{type Option, None, Some}
+import gleam/option.{None, Some}
 import gleam/string
 import oaspec/config.{type Include}
 import oaspec/internal/config_check
+import oaspec/internal/openapi/operations
 import oaspec/openapi.{
-  type OpenApiSpec, type Operation, type PathItem, type RefOr, type Resolved,
-  OpenApiSpec, PathItem, Ref, Value,
+  type OpenApiSpec, type Operation, type PathItem, type Resolved, OpenApiSpec,
+  PathItem, Ref, Value,
 }
 
 /// Apply the include filter to a Resolved spec. When the filter is
@@ -30,33 +31,35 @@ pub fn apply(
   include: Include,
 ) -> OpenApiSpec(Resolved) {
   use <- bool.guard(config_check.include_is_empty(include), spec)
-  let new_paths = filter_paths(spec.paths, include)
-  OpenApiSpec(..spec, paths: new_paths)
-}
-
-fn filter_paths(
-  paths: Dict(String, RefOr(PathItem(Resolved))),
-  include: Include,
-) -> Dict(String, RefOr(PathItem(Resolved))) {
-  paths
-  |> dict.to_list
-  |> list.filter_map(fn(entry) {
-    let #(path, ref_or_item) = entry
+  let paths = {
+    use path, ref_or_item <- dict_filter_map(spec.paths)
     case ref_or_item {
       Value(item) -> {
-        let filtered_item = filter_path_item(path, item, include)
-        case path_item_has_operations(filtered_item) {
-          True -> Ok(#(path, Value(filtered_item)))
-          False -> Error(Nil)
+        let item = filter_path_item(path, item, include)
+        case operations.path_item_operations(item) {
+          [] -> Error(Nil)
+          [_, ..] -> Ok(Value(item))
         }
       }
       // Resolve eliminates `Ref(_)` before this filter runs; if one
       // somehow survives we leave it alone rather than silently
       // dropping it, which would mask a deeper bug.
-      Ref(_) -> Ok(entry)
+      Ref(_) -> Ok(ref_or_item)
+    }
+  }
+  OpenApiSpec(..spec, paths:)
+}
+
+fn dict_filter_map(
+  entries: Dict(key, a),
+  transform: fn(key, a) -> Result(b, Nil),
+) -> Dict(key, b) {
+  dict.fold(entries, dict.new(), fn(kept, key, value) {
+    case transform(key, value) {
+      Ok(value) -> dict.insert(kept, key, value)
+      Error(Nil) -> kept
     }
   })
-  |> dict.from_list
 }
 
 fn filter_path_item(
@@ -64,62 +67,35 @@ fn filter_path_item(
   item: PathItem(Resolved),
   include: Include,
 ) -> PathItem(Resolved) {
-  let keep = fn(op) { keep_operation(path, op, include) }
+  let filter_operation = option.then(_, fn(operation) {
+    case keep_operation(path, operation, include) {
+      True -> Some(operation)
+      False -> None
+    }
+  })
   PathItem(
     ..item,
-    get: filter_op(item.get, keep),
-    post: filter_op(item.post, keep),
-    put: filter_op(item.put, keep),
-    delete: filter_op(item.delete, keep),
-    patch: filter_op(item.patch, keep),
-    head: filter_op(item.head, keep),
-    options: filter_op(item.options, keep),
-    trace: filter_op(item.trace, keep),
+    get: filter_operation(item.get),
+    post: filter_operation(item.post),
+    put: filter_operation(item.put),
+    delete: filter_operation(item.delete),
+    patch: filter_operation(item.patch),
+    head: filter_operation(item.head),
+    options: filter_operation(item.options),
+    trace: filter_operation(item.trace),
   )
-}
-
-fn filter_op(
-  op: Option(Operation(Resolved)),
-  keep: fn(Operation(Resolved)) -> Bool,
-) -> Option(Operation(Resolved)) {
-  case op {
-    None -> None
-    Some(o) ->
-      case keep(o) {
-        True -> Some(o)
-        False -> None
-      }
-  }
-}
-
-fn path_item_has_operations(item: PathItem(Resolved)) -> Bool {
-  option.is_some(item.get)
-  || option.is_some(item.post)
-  || option.is_some(item.put)
-  || option.is_some(item.delete)
-  || option.is_some(item.patch)
-  || option.is_some(item.head)
-  || option.is_some(item.options)
-  || option.is_some(item.trace)
 }
 
 fn keep_operation(
   path: String,
-  op: Operation(Resolved),
+  operation: Operation(Resolved),
   include: Include,
 ) -> Bool {
   // OR semantics across the two axes: an operation passes if its
   // tags intersect `include.tags` OR its path matches one of
-  // `include.paths`. With a single axis active, the other is "no
-  // restriction"; with both empty the caller short-circuits via
-  // `apply/2`'s `include_is_empty` check.
-  case include.tags, include.paths {
-    [], [] -> True
-    [], _ -> path_matches(path, include.paths)
-    _, [] -> tags_match(op.tags, include.tags)
-    _, _ ->
-      tags_match(op.tags, include.tags) || path_matches(path, include.paths)
-  }
+  // `include.paths`. An empty axis matches nothing; with both empty
+  // `apply` returns the spec as it is.
+  tags_match(operation.tags, include.tags) || path_matches(path, include.paths)
 }
 
 fn tags_match(op_tags: List(String), include_tags: List(String)) -> Bool {
@@ -130,16 +106,13 @@ fn tags_match(op_tags: List(String), include_tags: List(String)) -> Bool {
 /// ending in `/**` matches any path that has the prefix-up-to-`/**`
 /// followed by a `/` segment. Otherwise the pattern is compared by
 /// exact equality.
-pub fn path_matches(path: String, patterns: List(String)) -> Bool {
+fn path_matches(path: String, patterns: List(String)) -> Bool {
   list.any(patterns, fn(pattern) {
     case string.ends_with(pattern, "/**") {
-      True -> {
-        // Drop the trailing 3 characters (`/**`) to recover the
-        // prefix; require the path to extend the prefix with `/<rest>`
-        // so `/repos/**` matches `/repos/foo` but not `/repository`.
-        let prefix = string.drop_end(pattern, 3)
-        string.starts_with(path, prefix <> "/")
-      }
+      // Drop the trailing `**` and require the path to extend the
+      // remaining `<prefix>/`, so `/repos/**` matches `/repos/foo` but
+      // not `/repository`.
+      True -> string.starts_with(path, string.drop_end(pattern, 2))
       False -> path == pattern
     }
   })

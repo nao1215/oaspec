@@ -1,11 +1,11 @@
 //// Helpers over the `oaspec/openapi` document types.
 
 import gleam/http.{type Method}
-import gleam/option.{type Option}
+import gleam/option.{type Option, None, Some}
 import gleam/string
 import oaspec/openapi.{
-  type Parameter, type RefOr, type SchemaRef, ParameterContent, ParameterSchema,
-  Ref, Value,
+  type Operation, type Parameter, type RefOr, type SchemaRef, ParameterContent,
+  ParameterSchema, Ref, Value,
 }
 
 /// Unwrap a RefOr assuming it has been resolved. Panics on Ref.
@@ -25,8 +25,8 @@ pub fn unwrap_ref(ref_or: RefOr(a)) -> a {
 /// Extract the schema from a parameter's payload, if it uses schema encoding.
 pub fn parameter_schema(param: Parameter(stage)) -> Option(SchemaRef) {
   case param.payload {
-    ParameterSchema(s) -> option.Some(s)
-    ParameterContent(_) -> option.None
+    ParameterSchema(s) -> Some(s)
+    ParameterContent(_) -> None
   }
 }
 
@@ -38,4 +38,22 @@ pub fn method_to_string(method: Method) -> String {
 /// The method name in lower case, such as `get`, as used for path item keys.
 pub fn method_to_lower(method: Method) -> String {
   string.lowercase(http.method_to_string(method))
+}
+
+/// The operation's `operationId`, or a name built from the lower-case
+/// method and the path when it has none.
+pub fn operation_id(
+  operation: Operation(stage),
+  method: String,
+  path: String,
+) -> String {
+  case operation.operation_id {
+    Some(id) -> id
+    None ->
+      method
+      <> "_"
+      <> string.replace(path, "/", "_")
+      |> string.replace("{", "")
+      |> string.replace("}", "")
+  }
 }

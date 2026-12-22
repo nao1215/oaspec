@@ -2,8 +2,8 @@ import gleam/dict.{type Dict}
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
-import gleam/string
 import oaspec/internal/openapi/schema
+import oaspec/internal/openapi/spec
 import oaspec/internal/util/http
 import oaspec/internal/util/naming
 import oaspec/openapi.{
@@ -425,15 +425,7 @@ fn hoist_maybe_operation(
   case maybe_op {
     None -> #(None, state)
     Some(operation) -> {
-      let op_id = case operation.operation_id {
-        Some(id) -> id
-        None ->
-          method
-          <> "_"
-          <> string.replace(path, "/", "_")
-          |> string.replace("{", "")
-          |> string.replace("}", "")
-      }
+      let op_id = spec.operation_id(operation, method, path)
       let #(hoisted_op, state) = hoist_operation(operation, op_id, state)
       #(Some(hoisted_op), state)
     }

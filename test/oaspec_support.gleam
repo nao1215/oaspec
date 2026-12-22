@@ -23,7 +23,6 @@ import oaspec/internal/codegen/validate
 import oaspec/internal/config_check
 import oaspec/internal/generate
 import oaspec/internal/openapi/capability_check
-import oaspec/internal/openapi/dedup
 import oaspec/internal/openapi/diagnostic
 import oaspec/internal/openapi/filter
 import oaspec/internal/openapi/hoist
@@ -811,14 +810,27 @@ pub fn reachability_prune_pipeline_omits_dead_types_in_generated_output_case() {
 }
 
 pub fn filter_path_matches_exact_and_glob_case() {
-  filter.path_matches("/repos/foo", ["/repos/**"]) |> should.be_true
-  filter.path_matches("/repos/foo/bar", ["/repos/**"]) |> should.be_true
+  path_is_kept("/repos/foo", "/repos/**") |> should.be_true
+  path_is_kept("/repos/foo/bar", "/repos/**") |> should.be_true
   // `/repos/**` requires an extending segment; `/repos` itself does
   // NOT match the glob form (callers list it explicitly when needed).
-  filter.path_matches("/repos", ["/repos/**"]) |> should.be_false
-  filter.path_matches("/repository/foo", ["/repos/**"]) |> should.be_false
-  filter.path_matches("/repos", ["/repos"]) |> should.be_true
-  filter.path_matches("/repos/foo", ["/repos"]) |> should.be_false
+  path_is_kept("/repos", "/repos/**") |> should.be_false
+  path_is_kept("/repository/foo", "/repos/**") |> should.be_false
+  path_is_kept("/repos", "/repos") |> should.be_true
+  path_is_kept("/repos/foo", "/repos") |> should.be_false
+}
+
+fn path_is_kept(path: String, pattern: String) -> Bool {
+  let assert Ok(unresolved) =
+    oaspec.parse_string(
+      "openapi: 3.0.0\ninfo: { title: x, version: '1' }\npaths:\n  "
+      <> path
+      <> ":\n    get: { responses: { '204': { description: ok } } }\n",
+    )
+  let assert Ok(resolved) = resolve.resolve(unresolved)
+  let filtered =
+    filter.apply(resolved, config.Include(tags: [], paths: [pattern]))
+  dict.has_key(filtered.paths, path)
 }
 
 fn make_default_cfg() -> config.Config {
@@ -2496,11 +2508,10 @@ components:
         pet_id: { type: string }
 "
   let assert Ok(spec) = oaspec.parse_string(yaml)
-  // Dedup pass resolves property name collisions
-  let spec = dedup.dedup(hoist.hoist(spec))
+  // The generators rename the colliding fields
+  let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
-  // No collision errors since dedup resolved them
   errors |> should.equal([])
 }
 
@@ -2627,7 +2638,6 @@ fn make_ctx(spec_path: String) -> context.Context {
   let assert Ok(spec) = parser.parse_file(spec_path)
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let cfg =
     config.Config(
       input: spec_path,
@@ -4812,8 +4822,8 @@ paths:
         '200': { description: ok }
 "
   let assert Ok(spec) = oaspec.parse_string(yaml)
-  let ctx = make_ctx_from_spec(spec)
-  let files = generate.generate_all_files(ctx)
+  let assert Ok(generate.GenerationSummary(files:, ..)) =
+    generate.generate(spec, make_default_cfg())
   // No generated file should be named middleware.gleam after #116.
   list.any(files, fn(f) { f.path == "middleware.gleam" })
   |> should.be_false()
@@ -5553,7 +5563,6 @@ components:
 "
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
 
   // Check decoders use original wire names
@@ -5604,7 +5613,6 @@ components:
 "
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
 
   // Check decoders preserve original enum string values
@@ -7608,9 +7616,8 @@ paths:
         '200': { description: ok }
 "
   let assert Ok(spec) = oaspec.parse_string(yaml)
-  let spec = hoist.hoist(spec)
-  let ctx = make_ctx_from_spec(spec)
-  let files = generate.generate_all_files(ctx)
+  let assert Ok(generate.GenerationSummary(files:, ..)) =
+    generate.generate(spec, make_default_cfg())
   // All generated files must have proper target assignments
   let shared_count =
     list.count(files, fn(f) { f.target == context.SharedTarget })
@@ -7681,7 +7688,6 @@ paths:
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -7725,7 +7731,6 @@ paths:
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -7771,7 +7776,6 @@ paths:
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -7815,7 +7819,6 @@ paths:
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -7861,7 +7864,6 @@ paths:
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -7995,7 +7997,6 @@ components:
 "
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = list.append(decoders.generate(ctx), encoders.generate(ctx))
   let assert Ok(encode_file) =
@@ -8044,7 +8045,6 @@ paths:
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -8101,7 +8101,6 @@ paths:
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -8150,7 +8149,6 @@ paths:
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -8199,7 +8197,6 @@ paths:
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -8247,7 +8244,6 @@ paths:
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -8280,7 +8276,6 @@ pub fn deep_object_nested_object_passes_client_validation_case() {
     parser.parse_file("test/fixtures/deep_object_nested.yaml")
   let assert Ok(resolved) = resolve.resolve(unresolved)
   let spec = hoist.hoist(resolved)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -8906,7 +8901,6 @@ pub fn multipart_object_array_fields_pass_validation_case() {
     parser.parse_file("test/fixtures/multipart_object_array.yaml")
   let assert Ok(resolved) = resolve.resolve(unresolved)
   let spec = hoist.hoist(resolved)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -8978,7 +8972,6 @@ pub fn wildcard_content_type_passes_validation_case() {
     parser.parse_file("test/fixtures/wildcard_content_type.yaml")
   let assert Ok(resolved) = resolve.resolve(unresolved)
   let spec = hoist.hoist(resolved)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -9066,7 +9059,6 @@ paths:
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -9114,7 +9106,6 @@ paths:
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -9218,7 +9209,6 @@ components:
 "
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = list.append(decoders.generate(ctx), encoders.generate(ctx))
   // Find the decode file
@@ -9274,7 +9264,6 @@ paths:
 "
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   // Must detect oneOf in deepObject param
@@ -9311,7 +9300,6 @@ paths:
 "
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   list.is_empty(errors)
@@ -9379,7 +9367,6 @@ components:
 "
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   // Must report at least one error for unresolved reference
@@ -9416,7 +9403,6 @@ components:
 "
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   list.is_empty(errors)
@@ -9467,7 +9453,6 @@ components:
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -9582,7 +9567,6 @@ components:
 "
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = types.generate(ctx)
   let assert [types_file, ..] = files
@@ -9635,7 +9619,6 @@ components:
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -9695,7 +9678,6 @@ paths:
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -9745,7 +9727,6 @@ paths:
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -9945,7 +9926,6 @@ paths:
 "
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   list.is_empty(errors)
@@ -10019,7 +9999,6 @@ components:
 "
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = types.generate(ctx)
   let assert [types_file, ..] = files
@@ -10070,7 +10049,6 @@ components:
 "
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = types.generate(ctx)
   let assert [types_file, ..] = files
@@ -10519,7 +10497,6 @@ webhooks:
   // But capability issues should include warnings
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let ctx = context.new(resolved, cfg)
   let issues = capability_check.check_preserved(ctx, location_index.empty())
   let warnings = diagnostic.warnings_only(issues)
@@ -15699,7 +15676,6 @@ pub fn error_missing_path_param_case() {
     Ok(spec) -> {
       let assert Ok(resolved) = resolve.resolve(spec)
       let resolved = hoist.hoist(resolved)
-      let resolved = dedup.dedup(resolved)
       let cfg =
         config.Config(
           input: "test.yaml",
@@ -16289,7 +16265,6 @@ fn make_validate_ctx_from_yaml(yaml: String) -> context.Context {
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -16405,7 +16380,6 @@ pub fn guard_integration_server_no_validation_when_disabled_case() {
   let assert Ok(spec) = oaspec.parse_string(guard_integration_spec)
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -16467,7 +16441,6 @@ pub fn guard_integration_client_no_validation_when_disabled_case() {
   let assert Ok(spec) = oaspec.parse_string(guard_integration_spec)
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -16719,7 +16692,6 @@ paths:
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -16775,7 +16747,6 @@ paths:
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -16868,7 +16839,6 @@ paths:
   let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -17185,7 +17155,6 @@ pub fn validate_stripe_dotted_schema_no_longer_collides_case() {
   let assert Ok(spec) = oaspec.parse_string(stripe_dotted_schema_collision_spec)
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -17265,7 +17234,6 @@ pub fn validate_inline_enum_component_collision_auto_disambiguates_case() {
     oaspec.parse_string(inline_enum_component_collision_spec)
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -17336,7 +17304,6 @@ pub fn validate_decode_list_collision_auto_disambiguates_case() {
   let assert Ok(spec) = oaspec.parse_string(decode_list_collision_spec)
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let cfg =
     config.Config(
       input: "test.yaml",
