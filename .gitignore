@@ -19,6 +19,7 @@ integration_test/secure_test/
 integration_test/primitive_test/
 integration_test/form_test/
 integration_test/multipart_test/
+integration_test/allof_union_test/
 /oaspec
 test_output_client/
 doc/reference/libopenapi/
