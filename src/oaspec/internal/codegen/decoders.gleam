@@ -22,9 +22,6 @@ import oaspec/openapi.{
 }
 
 /// Generate the `decode.gleam` module for the resolved spec.
-///
-/// Encoder generation lives in `src/oaspec/internal/codegen/encoders.gleam`; see
-/// `generate.gleam::generate_shared` for how the two halves are combined.
 pub fn generate(ctx: Context) -> List(GeneratedFile) {
   [
     GeneratedFile(
