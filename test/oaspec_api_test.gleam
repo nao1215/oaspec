@@ -191,8 +191,10 @@ fn messages(version: String, rest: String) -> List(String) {
     )
   let diagnostics = case oaspec.validate(spec, config_for("gen", config.Both)) {
     Ok(warnings) -> warnings
-    Error(oaspec.InvalidSpec(errors)) -> errors
-    Error(oaspec.InvalidConfig(_)) -> panic as "the test config is wrong"
+    Error(error) -> {
+      let assert oaspec.InvalidSpec(errors) = error
+      errors
+    }
   }
   list.map(diagnostics, fn(diagnostic) { diagnostic.message })
 }
