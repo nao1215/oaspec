@@ -1,7 +1,9 @@
 //// The library entry points in the root `oaspec` module.
 
+import gleam/dict
 import gleam/list
-import gleam/option.{None}
+import gleam/option.{None, Some}
+import gleam/result
 import gleam/string
 import oaspec
 import oaspec/config
@@ -178,4 +180,121 @@ pub fn generate_rejects_misplaced_src_directory_test() {
     field: "output.server",
     ..,
   ))) = oaspec.generate(spec, cfg)
+}
+
+/// The warnings and errors `oaspec.validate` reports for a document with
+/// `rest` after its version, for a server and a client.
+fn messages(version: String, rest: String) -> List(String) {
+  let assert Ok(spec) =
+    oaspec.parse_string(
+      "openapi: " <> version <> "\ninfo: {title: Pets, version: '1'}\n" <> rest,
+    )
+  let diagnostics = case oaspec.validate(spec, config_for("gen", config.Both)) {
+    Ok(warnings) -> warnings
+    Error(oaspec.InvalidSpec(errors)) -> errors
+    Error(oaspec.InvalidConfig(_)) -> panic as "the test config is wrong"
+  }
+  list.map(diagnostics, fn(diagnostic) { diagnostic.message })
+}
+
+fn mentions(messages: List(String), text: String) -> Bool {
+  list.any(messages, string.contains(_, text))
+}
+
+pub fn unused_components_are_warned_about_only_when_present_test() {
+  let sections = [
+    #("Component headers", "headers: {X-A: {schema: {type: string}}}"),
+    #("Component examples", "examples: {One: {value: 1}}"),
+    #("Component links", "links: {Next: {operationId: listPets}}"),
+  ]
+  use #(warning, section) <- list.each(sections)
+  let found = messages("3.0.3", "paths: {}\ncomponents: {" <> section <> "}\n")
+  assert mentions(found, warning)
+  assert list.filter(sections, fn(other) { mentions(found, other.0) })
+    == [#(warning, section)]
+}
+
+pub fn single_response_media_type_is_not_warned_about_test() {
+  let paths = fn(content) {
+    "paths: {/pets: {get: {operationId: listPets, responses: {'200': {description: ok, content: {"
+    <> content
+    <> "}}}}}}\n"
+  }
+  let json = "application/json: {schema: {type: string}}"
+  assert messages("3.0.3", paths(json)) == []
+  assert mentions(
+    messages("3.0.3", paths(json <> ", text/plain: {schema: {type: string}}")),
+    "Multiple response content types",
+  )
+}
+
+pub fn unsupported_keyword_error_explains_that_keyword_test() {
+  let found =
+    messages(
+      "3.1.0",
+      "paths: {}\ncomponents: {schemas: {Pet: {type: object, not: {type: string}}}}\n",
+    )
+  assert mentions(found, "See: Negation not supported")
+}
+
+pub fn type_list_is_rejected_only_with_a_constraint_test() {
+  let schema = fn(fields) {
+    messages(
+      "3.1.0",
+      "paths: {}\ncomponents: {schemas: {Value: {" <> fields <> "}}}\n",
+    )
+  }
+  let rejection = "type-specific constraints"
+  use types <- list.each([
+    "[string, integer]", "[integer, string]", "[number, string]",
+    "[boolean, string]", "[object, string]",
+  ])
+  assert !mentions(schema("type: " <> types), rejection)
+  assert mentions(schema("type: [integer, string], minimum: 1"), rejection)
+}
+
+pub fn deprecated_is_false_unless_given_test() {
+  let flags = fn(fields) {
+    let assert Ok(spec) =
+      oaspec.parse_string(
+        "openapi: 3.0.3\ninfo: {title: Pets, version: '1'}\npaths: {/pets: {get: {"
+        <> fields
+        <> "operationId: listPets, parameters: [{"
+        <> fields
+        <> "name: page, in: query, schema: {type: integer}}], responses: {'200': {description: ok}}}}}\n",
+      )
+    let assert Ok(openapi.Value(path)) = dict.get(spec.paths, "/pets")
+    let assert Some(operation) = path.get
+    let assert [openapi.Value(parameter)] = operation.parameters
+    #(operation.deprecated, parameter.deprecated)
+  }
+  assert flags("") == #(False, False)
+  assert flags("deprecated: true, ") == #(True, True)
+}
+
+pub fn only_the_client_directory_may_end_in_client_test() {
+  let generate = fn(server, client) {
+    let assert Ok(spec) = oaspec.parse_string(yaml_spec)
+    let config =
+      config.Config(
+        ..config_for("gen", config.Both),
+        output_server: "gen/" <> server,
+        output_client: "gen/" <> client,
+      )
+    oaspec.generate(spec, config) |> result.is_ok
+  }
+  assert generate("api", "api_client")
+  assert !generate("api_client", "api")
+}
+
+pub fn form_field_with_a_dangling_ref_is_reported_for_client_and_server_test() {
+  // Not as a shape that only the server cannot handle.
+  let found =
+    messages(
+      "3.0.3",
+      "paths: {/pets: {post: {operationId: addPet, requestBody: {required: true, content: {application/x-www-form-urlencoded: {schema: {type: object, properties: {name: {$ref: '#/components/schemas/Gone'}}}}}}, responses: {'200': {description: ok}}}}}\n",
+    )
+  assert mentions(found, "Unresolved schema reference")
+  assert mentions(found, "does not yet know how to serialise")
+  assert !mentions(found, "server request bodies only support")
 }

@@ -632,3 +632,161 @@ pub fn client_sends_a_deep_object_array_of_objects_as_json_test() {
   )
   |> should.be_true()
 }
+
+pub fn object_encoder_has_no_comma_after_the_last_field_test() {
+  generated(
+    spec(
+      no_paths,
+      "components:
+  schemas:
+    Pair:
+      type: object
+      required: [a, b]
+      properties:
+        a: { type: string }
+        b: { type: integer }
+",
+    ),
+    "encode.gleam",
+  )
+  |> string.contains(
+    "    #(\"a\", json.string(value.a)),\n    #(\"b\", json.int(value.b))\n  ])",
+  )
+  |> should.be_true()
+}
+
+const optional_constrained_fields =
+  "components:
+  schemas:
+    Name: { type: string, minLength: 1 }
+    Old: { type: string, minLength: 3, nullable: true }
+    User:
+      type: object
+      properties:
+        name: { $ref: '#/components/schemas/Name' }
+        nick: { type: string, nullable: true, minLength: 2 }
+        old: { $ref: '#/components/schemas/Old' }
+"
+
+pub fn guard_unwraps_an_optional_field_once_test() {
+  // Only a `$ref` to a nullable schema gives a field of type
+  // `Option(Option(_))`, which needs the constructor twice.
+  let code =
+    generated(spec(no_paths, optional_constrained_fields), "guards.gleam")
+  [
+    "option.Some(v) -> case validate_user_name_length(v) {",
+    "option.Some(v) -> case validate_user_nick_length(v) {",
+    "option.Some(option.Some(v)) -> case validate_user_old_length(v) {",
+  ]
+  |> list.filter(fn(line) { !string.contains(code, "    " <> line) })
+  |> should.equal([])
+}
+
+pub fn guard_checks_the_property_count_of_the_dict_itself_test() {
+  // `additional_properties` is a plain Dict, never an Option.
+  generated(
+    spec(
+      no_paths,
+      "components:
+  schemas:
+    Tags:
+      type: object
+      additionalProperties: { type: string }
+      minProperties: 1
+",
+    ),
+    "guards.gleam",
+  )
+  |> string.contains(
+    "case validate_tags_root_properties(value.additional_properties) {",
+  )
+  |> should.be_true()
+}
+
+pub fn client_validates_a_body_whose_schema_is_an_alias_test() {
+  let assert Ok(spec) =
+    oaspec.parse_string(spec(
+      "  /users:
+    post:
+      operationId: addUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Alias' }
+      responses:
+        '204':
+          description: ok
+",
+      "components:
+  schemas:
+    Alias: { $ref: '#/components/schemas/User' }
+    User:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, minLength: 2 }
+",
+    ))
+  let cfg =
+    config.Config(
+      input: "test.yaml",
+      output_server: "./unused/api",
+      output_client: "./unused/api",
+      package: "api",
+      mode: config.Client,
+      validate: True,
+      include: config.Include(tags: [], paths: []),
+      handler_layout: config.SingleFile,
+    )
+  let assert Ok(summary) = generate.generate(spec, cfg)
+  let assert Ok(client) =
+    list.find(summary.files, fn(file) { file.path == "client.gleam" })
+  string.contains(client.content, "guards.validate_alias(body)")
+  |> should.be_true()
+}
+
+pub fn router_names_the_request_values_an_operation_reads_test() {
+  // An argument no operation reads starts with an underscore.
+  let signature = fn(location) {
+    let code = generated(spec("  /items:
+    get:
+      operationId: listItems
+      parameters:
+        - { name: v, in: " <> location <> ", schema: { type: string } }
+      responses:
+        '204':
+          description: ok
+", ""), "router.gleam")
+    [" query: Dict(", " headers: Dict(", " body: String"]
+    |> list.filter(string.contains(code, _))
+  }
+  signature("query") |> should.equal([" query: Dict("])
+  signature("header") |> should.equal([" headers: Dict("])
+  signature("cookie") |> should.equal([" headers: Dict("])
+}
+
+pub fn router_trims_the_items_of_a_joined_boolean_array_test() {
+  generated(
+    spec(
+      "  /items:
+    get:
+      operationId: listItems
+      parameters:
+        - name: flags
+          in: query
+          explode: false
+          schema: { type: array, items: { type: boolean } }
+      responses:
+        '204':
+          description: ok
+",
+      "",
+    ),
+    "router.gleam",
+  )
+  |> string.contains(
+    "list.map(fn(item) { let v = string.trim(item) case string.lowercase(v) { \"true\" -> True _ -> False } })",
+  )
+  |> should.be_true()
+}

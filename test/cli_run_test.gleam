@@ -50,6 +50,17 @@ pub fn generate_fail_on_warnings_stops_on_spec_warnings_test() {
   |> should.equal(#(1, True))
 }
 
+pub fn generate_prints_a_warnings_heading_only_with_warnings_test() {
+  let heading = fn(name, spec) {
+    let dir = project(name, spec, both_in_one_dir)
+    let #(status, output) =
+      run_oaspec(dir, ["generate", "--config=oaspec.yaml"])
+    #(status, string.contains(output, "Warnings:"))
+  }
+  heading("with_warnings", spec_with_warnings) |> should.equal(#(0, True))
+  heading("without_warnings", petstore) |> should.equal(#(0, False))
+}
+
 pub fn generate_check_reports_a_missing_handlers_file_test() {
   let dir = project("check", petstore, both_in_one_dir)
   let #(status, _) = run_oaspec(dir, ["generate", "--config=oaspec.yaml"])

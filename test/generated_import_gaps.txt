@@ -1,0 +1,240 @@
+allof_additional_props.yaml: encode.gleam missing module option
+compile_multiple_content.yaml: client.gleam unused module list, client.gleam unused module string, client.gleam unused module types, client.gleam unused module uri
+delimited_param_styles.yaml: client.gleam missing module string
+form_urlencoded_composite_field.yaml: client.gleam missing name Some, client.gleam unused module list
+form_urlencoded_encoding_json.yaml: client.gleam missing name Some, client.gleam unused module list
+form_urlencoded_object_array_of_object.yaml: client.gleam missing module int, client.gleam missing name Some
+form_urlencoded_object_primitive_array.yaml: client.gleam missing name Some
+multi_content_binary_response.yaml: client.gleam unused module list, client.gleam unused module string
+normalize_type_null.yaml: decode.gleam missing name Option, encode.gleam missing name Option, types.gleam missing name Option
+oss_oapi_codegen_allof_additional.yaml: encode.gleam missing module dict, encode.gleam missing module list, encode.gleam missing module option
+oss_oapi_codegen_multi_content.yaml: client.gleam unused module list, client.gleam unused module string, client.gleam unused module types
+oss_openapi_gen_recursion_bug_4650.yaml: decode.gleam missing module dyn_decode, encode.gleam missing module list, encode.gleam missing module option
+oss_openapi_gen_type_alias.yaml: router.gleam unused module guards, router.gleam unused module json
+oss_spec_validator_bench_petstore.yaml: guards.gleam missing module types
+readonly_writeonly_properties.yaml: encode.gleam missing module list, encode.gleam missing module option
+request_body_encoding.yaml: client.gleam missing name Some
+server_form_urlencoded_body.yaml: client.gleam missing name Some
+server_form_urlencoded_complex_fields.yaml: client.gleam missing module int, client.gleam missing name Some
+server_form_urlencoded_enum_field.yaml: client.gleam missing name Some, client.gleam unused module list
+server_form_urlencoded_mixed_content.yaml: client.gleam unused module list, client.gleam unused module string, client.gleam unused module types, client.gleam unused module uri
+server_form_urlencoded_nested_body.yaml: client.gleam missing name Some
+server_form_urlencoded_ref_fields.yaml: client.gleam missing name Some, client.gleam unused module int
+server_header_array_params.yaml: client.gleam missing module string
+server_multipart_body.yaml: client.gleam missing module float, client.gleam missing name Some
+server_multipart_enum_field.yaml: client.gleam missing name Some
+server_multipart_mixed_content.yaml: client.gleam unused module list, client.gleam unused module string, client.gleam unused module types
+server_multipart_ref_fields.yaml: client.gleam missing module float, client.gleam missing name Some
+server_query_array_params.yaml: client.gleam missing module string
+server_ref_scalar_query_params.yaml: router.gleam missing module string
+server_router_variable_collisions.yaml: client.gleam unused name Some
+required query Counts: client.gleam unused module types
+required query Count: router.gleam unused module int
+required query Ratio: router.gleam unused module float
+required query [Count]: router.gleam unused module list, router.gleam unused module string
+required query [Ratio]: router.gleam unused module list, router.gleam unused module string
+required query [Flag]: router.gleam unused module list, router.gleam unused module string
+required header Counts: client.gleam missing module string, client.gleam unused module types
+required header Count: router.gleam unused module int
+required header Ratio: router.gleam unused module float
+required header [string]: client.gleam missing module string
+required header [integer]: client.gleam missing module string
+required header [number]: client.gleam missing module string
+required header [boolean]: client.gleam missing module string
+required header [Color]: client.gleam missing module string
+required header [Count]: client.gleam missing module string, router.gleam unused module list, router.gleam unused module string
+required header [Ratio]: client.gleam missing module string, router.gleam unused module list, router.gleam unused module string
+required header [Flag]: client.gleam missing module string, router.gleam unused module list, router.gleam unused module string
+required cookie Counts: client.gleam unused module types
+required cookie Count: router.gleam unused module int
+required cookie Ratio: router.gleam unused module float
+optional query Counts: client.gleam unused module types
+optional query Flag: router.gleam missing module string
+optional query [Count]: router.gleam unused module list, router.gleam unused module string
+optional query [Ratio]: router.gleam unused module list, router.gleam unused module string
+optional query [Flag]: router.gleam unused module list, router.gleam unused module string
+optional header Counts: client.gleam missing module string, client.gleam unused module types
+optional header Count: router.gleam unused module int
+optional header Ratio: router.gleam unused module float
+optional header [string]: client.gleam missing module string
+optional header [integer]: client.gleam missing module string
+optional header [number]: client.gleam missing module string
+optional header [boolean]: client.gleam missing module string
+optional header [Color]: client.gleam missing module string
+optional header [Count]: client.gleam missing module string, router.gleam unused module list, router.gleam unused module string
+optional header [Ratio]: client.gleam missing module string, router.gleam unused module list, router.gleam unused module string
+optional header [Flag]: client.gleam missing module string, router.gleam unused module list, router.gleam unused module string
+optional cookie Counts: client.gleam unused module types
+optional cookie Count: router.gleam unused module int
+optional cookie Ratio: router.gleam unused module float
+joined query [string]: client.gleam missing module string
+joined query [integer]: client.gleam missing module string
+joined query [number]: client.gleam missing module string
+joined query [boolean]: client.gleam missing module string
+joined query [Color]: client.gleam missing module string
+joined query [Count]: client.gleam missing module string, router.gleam unused module list, router.gleam unused module string
+joined query [Ratio]: client.gleam missing module string, router.gleam unused module list, router.gleam unused module string
+joined query [Flag]: client.gleam missing module string, router.gleam unused module list, router.gleam unused module string
+path [string]: router.gleam unused module list
+required deepObject {f: string}: client.gleam unused name Some, router.gleam unused module list
+required deepObject {f: integer}: client.gleam unused name Some, router.gleam unused module list
+required deepObject {f: number}: client.gleam unused name Some, router.gleam unused module list
+required deepObject {f: boolean}: client.gleam unused name Some, router.gleam unused module list
+required deepObject {f: Color}: client.gleam unused name Some, router.gleam unused module list
+required deepObject {f: Count}: client.gleam unused name Some, router.gleam unused module list
+required deepObject {f: Ratio}: client.gleam unused name Some, router.gleam unused module list
+required deepObject {f: Flag}: client.gleam unused name Some, router.gleam missing module string, router.gleam unused module list
+required deepObject {f: [string]}: client.gleam unused name Some
+required deepObject {f: [integer]}: client.gleam unused name Some
+required deepObject {f: [number]}: client.gleam unused name Some
+required deepObject {f: [boolean]}: client.gleam unused name Some
+required deepObject {f: [Color]}: client.gleam unused name Some
+required deepObject {f: [Count]}: client.gleam unused name Some
+required deepObject {f: [Ratio]}: client.gleam unused name Some
+required deepObject {f: [Flag]}: client.gleam unused name Some
+required deepObject {f: string, ..: true}: client.gleam unused name Some
+required deepObject {f: string, ..: false}: client.gleam unused name Some, router.gleam unused module list
+required deepObject {f: string, ..: {type: integer}}: client.gleam unused name Some
+required deepObject {f: string, ..: {type: string}}: client.gleam unused name Some
+required deepObject {f?: string}: router.gleam unused module list
+required deepObject {f?: integer}: router.gleam unused module list
+required deepObject {f: string | Pet}: client.gleam unused name Some
+required deepObject Pet: client.gleam unused name Some, router.gleam unused module list
+required deepObject Limited: client.gleam unused name Some, router.gleam unused module list
+optional deepObject {f: Flag}: router.gleam missing module string
+body json [string] required: client.gleam missing module encode, client.gleam missing module types
+body json [string] optional: client.gleam missing module encode, client.gleam missing module types
+body json [integer] required: client.gleam missing module encode, client.gleam missing module types
+body json [integer] optional: client.gleam missing module encode, client.gleam missing module types
+body json [number] required: client.gleam missing module encode, client.gleam missing module types
+body json [number] optional: client.gleam missing module encode, client.gleam missing module types
+body json [boolean] required: client.gleam missing module encode, client.gleam missing module types
+body json [boolean] optional: client.gleam missing module encode, client.gleam missing module types
+body json [Color] required: client.gleam missing module encode, client.gleam missing module types
+body json [Color] optional: client.gleam missing module encode, client.gleam missing module types
+body json [Count] required: client.gleam missing module encode, client.gleam missing module types, decode.gleam missing module types, encode.gleam missing module types
+body json [Count] optional: client.gleam missing module encode, client.gleam missing module types, decode.gleam missing module types, encode.gleam missing module types
+body json [Ratio] required: client.gleam missing module encode, client.gleam missing module types, decode.gleam missing module types, encode.gleam missing module types
+body json [Ratio] optional: client.gleam missing module encode, client.gleam missing module types, decode.gleam missing module types, encode.gleam missing module types
+body json [Flag] required: client.gleam missing module encode, client.gleam missing module types, decode.gleam missing module types, encode.gleam missing module types
+body json [Flag] optional: client.gleam missing module encode, client.gleam missing module types, decode.gleam missing module types, encode.gleam missing module types
+body json Limited optional: router.gleam unused module guards, router.gleam unused module json
+body form {f: string} required: client.gleam unused module list
+body form {f: string} optional: client.gleam unused module list
+body form {f: integer} required: client.gleam unused module list
+body form {f: integer} optional: client.gleam unused module list
+body form {f: number} required: client.gleam unused module list
+body form {f: number} optional: client.gleam unused module list
+body form {f: boolean} required: client.gleam unused module list
+body form {f: boolean} optional: client.gleam unused module list
+body form {f: Color} required: client.gleam unused module list
+body form {f: Color} optional: client.gleam unused module list
+body form {f: Count} required: client.gleam unused module list
+body form {f: Count} optional: client.gleam unused module list
+body form {f: Ratio} required: client.gleam unused module list
+body form {f: Ratio} optional: client.gleam unused module list
+body form {f: Flag} required: client.gleam unused module list
+body form {f: Flag} optional: client.gleam unused module list
+body form {f: string, ..: true} required: client.gleam unused module list
+body form {f: string, ..: true} optional: client.gleam unused module list
+body form {f: string, ..: false} required: client.gleam unused module list
+body form {f: string, ..: false} optional: client.gleam unused module list
+body form {f: string, ..: {type: integer}} required: client.gleam unused module list
+body form {f: string, ..: {type: integer}} optional: client.gleam unused module list
+body form {f: string, ..: {type: string}} required: client.gleam unused module list
+body form {f: string, ..: {type: string}} optional: client.gleam unused module list
+body form {f?: string} required: client.gleam missing name Some, client.gleam unused module list
+body form {f?: string} optional: client.gleam unused module list
+body form {f?: integer} required: client.gleam missing name Some, client.gleam unused module list
+body form {f?: integer} optional: client.gleam unused module list
+body form {o: {f: integer}} required: client.gleam unused module list
+body form {o: {f: integer}} optional: client.gleam unused module list
+body form {o?: {f?: number}} required: client.gleam missing name Some, client.gleam unused module list
+body form {o?: {f?: number}} optional: client.gleam unused module list
+body form {f: string | Pet} required: client.gleam unused module list
+body form {f: string | Pet} optional: client.gleam unused module list
+body form Pet required: client.gleam unused module list
+body form Pet optional: client.gleam unused module list
+body form Limited required: client.gleam unused module list, router.gleam unused module guards, router.gleam unused module json
+body form Limited optional: client.gleam unused module list, router.gleam unused module guards, router.gleam unused module json
+body multipart {f: integer} required: client.gleam missing module int
+body multipart {f: integer} optional: client.gleam missing module int
+body multipart {f: number} required: client.gleam missing module float
+body multipart {f: number} optional: client.gleam missing module float
+body multipart {f: Count} required: client.gleam missing module int
+body multipart {f: Count} optional: client.gleam missing module int
+body multipart {f: Ratio} required: client.gleam missing module float
+body multipart {f: Ratio} optional: client.gleam missing module float
+body multipart {f: [integer]} required: client.gleam missing module int
+body multipart {f: [integer]} optional: client.gleam missing module int
+body multipart {f: [number]} required: client.gleam missing module float
+body multipart {f: [number]} optional: client.gleam missing module float
+body multipart {f: [Count]} required: client.gleam missing module int
+body multipart {f: [Count]} optional: client.gleam missing module int
+body multipart {f: [Ratio]} required: client.gleam missing module float
+body multipart {f: [Ratio]} optional: client.gleam missing module float
+body multipart {f?: string} required: client.gleam missing name Some
+body multipart {f?: integer} required: client.gleam missing module int, client.gleam missing name Some
+body multipart {f?: integer} optional: client.gleam missing module int
+body multipart Limited required: router.gleam unused module guards, router.gleam unused module json
+body multipart Limited optional: router.gleam unused module guards, router.gleam unused module json
+body text string required: client.gleam unused module json
+body text string optional: client.gleam unused module json
+body text binary required: client.gleam unused module json
+body text binary optional: client.gleam unused module json
+body form with a field sent as application/json required: client.gleam unused module list
+body form with a field sent as application/json optional: client.gleam unused module list
+body form with a field sent as text/plain required: client.gleam unused module list
+body form with a field sent as text/plain optional: client.gleam unused module list
+body json or text required: client.gleam unused module json, client.gleam unused module types, router.gleam unused module decode
+body json or text optional: client.gleam unused module json, client.gleam unused module types, router.gleam unused module decode
+response json [Count]: decode.gleam missing module types
+response json [Ratio]: decode.gleam missing module types
+response json [Flag]: decode.gleam missing module types
+response text [Count]: decode.gleam missing module types
+response text [Ratio]: decode.gleam missing module types
+response text [Flag]: decode.gleam missing module types
+response xml string: client.gleam unused module dyn_decode, client.gleam unused module json
+response xml integer: client.gleam unused module dyn_decode, client.gleam unused module json
+response xml number: client.gleam unused module dyn_decode, client.gleam unused module json
+response xml boolean: client.gleam unused module dyn_decode, client.gleam unused module json
+response xml [string]: client.gleam unused module dyn_decode, client.gleam unused module json
+response xml [integer]: client.gleam unused module dyn_decode, client.gleam unused module json
+response xml [number]: client.gleam unused module dyn_decode, client.gleam unused module json
+response xml [boolean]: client.gleam unused module dyn_decode, client.gleam unused module json
+response xml [Color]: client.gleam unused module dyn_decode, client.gleam unused module json
+response xml [Count]: client.gleam unused module dyn_decode, client.gleam unused module json, decode.gleam missing module types
+response xml [Ratio]: client.gleam unused module dyn_decode, client.gleam unused module json, decode.gleam missing module types
+response xml [Flag]: client.gleam unused module dyn_decode, client.gleam unused module json, decode.gleam missing module types
+response text/xml string: client.gleam unused module dyn_decode, client.gleam unused module json
+response text/xml integer: client.gleam unused module dyn_decode, client.gleam unused module json
+response text/xml number: client.gleam unused module dyn_decode, client.gleam unused module json
+response text/xml boolean: client.gleam unused module dyn_decode, client.gleam unused module json
+response text/xml [string]: client.gleam unused module dyn_decode, client.gleam unused module json
+response text/xml [integer]: client.gleam unused module dyn_decode, client.gleam unused module json
+response text/xml [number]: client.gleam unused module dyn_decode, client.gleam unused module json
+response text/xml [boolean]: client.gleam unused module dyn_decode, client.gleam unused module json
+response text/xml [Color]: client.gleam unused module dyn_decode, client.gleam unused module json
+response text/xml [Count]: client.gleam unused module dyn_decode, client.gleam unused module json, decode.gleam missing module types
+response text/xml [Ratio]: client.gleam unused module dyn_decode, client.gleam unused module json, decode.gleam missing module types
+response text/xml [Flag]: client.gleam unused module dyn_decode, client.gleam unused module json, decode.gleam missing module types
+response octet-stream [Count]: decode.gleam missing module types
+response octet-stream [Ratio]: decode.gleam missing module types
+response octet-stream [Flag]: decode.gleam missing module types
+response json or text: client.gleam unused module list, client.gleam unused module string
+component {nullable: true, type: string}: decode.gleam missing name Option, encode.gleam missing name Option, types.gleam missing name Option
+component {nullable: true, type: string, minLength: 1}: decode.gleam missing name Option, encode.gleam missing name Option, types.gleam missing name Option
+component anyOf Pet, Limited: decode.gleam missing module option, encode.gleam missing module option
+component anyOf Pet: decode.gleam missing module option, encode.gleam missing module option
+component allOf {f?: integer}: encode.gleam missing module list, encode.gleam missing module option
+component allOf {f: string}, oneOf Pet, Limited: decode.gleam missing module dyn_decode, decode.gleam unused module list, decode.gleam unused module result
+component [Count]: decode.gleam missing module types, encode.gleam missing module types
+component [Ratio]: decode.gleam missing module types, encode.gleam missing module types
+component [Flag]: decode.gleam missing module types, encode.gleam missing module types
+component required field {nullable: true, type: string}: decode.gleam unused module option
+component required field {nullable: true, type: string, minLength: 1}: decode.gleam unused module option
+component required field anyOf Pet, Limited: decode.gleam missing module option, encode.gleam missing module option
+component required field anyOf Pet: decode.gleam missing module option, encode.gleam missing module option
+component required field allOf {f?: integer}: encode.gleam missing module list, encode.gleam missing module option
+component required field allOf {f: string}, oneOf Pet, Limited: decode.gleam missing module dyn_decode, decode.gleam unused module list, decode.gleam unused module result
+component optional field allOf {f: string}, oneOf Pet, Limited: decode.gleam missing module dyn_decode, decode.gleam unused module list, decode.gleam unused module result
