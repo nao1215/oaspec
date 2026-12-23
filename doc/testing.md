@@ -20,6 +20,10 @@
 
 The test fails if fewer than 50 fixtures qualify, so a broken filter cannot make it pass without checking anything.
 
+## Imports of generated modules
+
+`test/generated_imports_test.gleam` compares what each generated module imports with what its code uses, for every fixture and for small documents with one parameter, body, response or component each. The generator decides on the imports apart from emitting the code, so the two can disagree. `test/generated_import_gaps.txt` lists the shapes where they do: a `missing` name or module does not compile, an `unused` one fails under `--warnings-as-errors`. A new gap fails the test. So does a fixed one, until its line is removed from the file.
+
 ## Golden files
 
 `test/golden_test.gleam` compares the code generated for the documents in `golden/` (petstore, a document using most supported features, per-operation handlers) with the committed files byte for byte. `just update-golden` rewrites them after an intended change.
@@ -49,67 +53,61 @@ The atago suites in `e2e/` run the escript: `init`, `generate`, `validate`, the 
 
 `gleam run -m metamon/mutation -- run` changes one operator, `!` or boolean literal in a module under `src/` at a time and runs `gleam test --target erlang` on each change; `gleam run -m metamon/mutation -- gate` then fails on a survivor that `doc/mutation/baseline.json` does not list, and `gleam run -m metamon/mutation -- baseline` records a full run as the baseline. `.github/workflows/mutation.yml` mutates the modules a pull request or push changes and runs the gate; the weekly run mutates every module in two parts. `just mutation` and `just mutation-record` run the same steps locally.
 
-The baseline comes from a full run on CI (2026-11-29, run 46259964225), with the rows of `codegen/client` and `codegen/guards` taken from a local run after more tests were added for them. The first baseline (run 46076687779) counted 105 mutants as killed that were alive: metamon runs the suite in several copies of the project at once, and the tests then shared scratch files under `/tmp`, so a copy failed when a neighbour deleted or rewrote its files. Tests keep scratch files under `build/test-scratch` for that reason. To record a new one, download the `mutation-results` artifact of a weekly run to `build/mutation/results.json` and run `just mutation-record`, which also rewrites the table below. `just mutation` runs every module locally; a loaded machine can time out tests that pass on CI, so record the baseline from a CI run.
+The baseline comes from a full run on CI (2026-11-29, run 46259964225), with the rows of `codegen/client` and `codegen/guards` taken from a local run after more tests were added for them. The rows of the 44 modules changed in the refactoring of 2026-12-23 come from the pull request job (run 51222422305). The first baseline (run 46076687779) counted 105 mutants as killed that were alive: metamon runs the suite in several copies of the project at once, and the tests then shared scratch files under `/tmp`, so a copy failed when a neighbour deleted or rewrote its files. Tests keep scratch files under `build/test-scratch` for that reason. To record a new one, download the `mutation-results` artifact of a weekly run to `build/mutation/results.json` and run `just mutation-record`, which also rewrites the table below. `just mutation` runs every module locally; a loaded machine can time out tests that pass on CI, so record the baseline from a CI run.
 
 ### Survivors that no test can kill
 
-These survivors of the 105 that the first baseline hid were reviewed one by one and stay in the baseline, because no input can tell the mutant from the original. The other survivors in the baseline have not been reviewed yet.
+These survivors were reviewed one by one and stay in the baseline, because no input can tell the mutant from the original. The other survivors in the baseline have not been reviewed yet.
 
-- Indentation of the generated code: `client_request.gleam` lines 724, 729, 735, 806, 962, 974, 1223 and 1285, and `encoders.gleam` 857 change the indent width passed to the string builder. Gleam ignores indentation, and `oaspec generate` runs `gleam format` on its output.
-- The `Ref` arm of a `RefOr` in a resolved spec: `router_ir.gleam` 87, 173, 239, 255, 277, 293, 568 and 605, and `client_ir.gleam` 371. `resolve` turns every `RefOr` into a `Value` before code generation.
-- A `$ref` that does not resolve: `client_ir.gleam` 767, `guards.gleam` 1829 and `schema_utils.gleam` 217. `resolve` rejects a spec with such a `$ref`.
-- Inline schemas that `hoist` has already moved to components: `decoders.gleam` 1034 and `encoders.gleam` 815 (inline `oneOf` branches), `schema_utils.gleam` 122 (an inline `oneOf` branch), `ir_build.gleam` 350 (an inline object response), `ir_build.gleam` 538 (an inline `oneOf`) and `router_ir.gleam` 547 (an inline `allOf` body).
-- `cli.gleam` 130: the `--check` flag has a default, so the fallback of `result.unwrap` is never used.
-- `filter.gleam` 117: `filter.apply` returns early when the include filter is empty, so `keep_operation` never sees two empty lists.
-- `client_ir.gleam` 704: a deepObject parameter always has an object schema, so the fallback arm is never reached.
-- `server_request_decode.gleam` 1160: a deepObject parameter always has a schema.
-- `server_request_decode.gleam` 1558 and 1626: the nesting limit and depth counter of form fields. `validate` rejects a form body nested more than five objects deep before this code runs, and within five levels the mutants produce the same code.
-- `schema_utils.gleam` 261: a required name whose property was filtered out as `readOnly` is only ever looked up among the remaining properties, so keeping it in the list changes nothing.
-- `schema.gleam` 21: `readOnly` on the branches that a `type: [T1, T2]` schema is split into is never read; only a property's own metadata is.
-- `parser.gleam` 477: a document that starts with `[` gives the same result from the YAML parser, since YAML 1.2 reads JSON.
+- Indentation of the generated code: `client_request.gleam` lines 185, 188, 626, 627, 629, 636, 637, 638, 675, 677, 684, 685, 700, 715 and 755, and `encoders.gleam` 722 change the indent width passed to the string builder. Gleam ignores indentation, and `oaspec generate` runs `gleam format` on its output.
+- The `Ref` arm of a `RefOr` in a resolved spec: `ir_build.gleam` 299. `resolve` turns every `RefOr` into a `Value` before code generation.
+- A `$ref` that does not resolve: `client_ir.gleam` 365 and `schema_utils.gleam` 365. `validate` rejects a spec with such a `$ref` before the code is generated.
+- Inline schemas that `hoist` has already moved to components: `schema_utils.gleam` 300 (an inline `oneOf` branch) and `router_ir.gleam` 293 (an inline object or `allOf` body).
+- `cli.gleam` 139, 140 and 141: the `--check`, `--fail-on-warnings` and `--validate` flags have a default, so the fallback of `result.unwrap` is never used.
+- `server_request_decode.gleam` 1118 and 1191: the nesting limit and depth counter of form fields. `validate` rejects a form body nested more than five objects deep before this code runs, and within five levels the mutants produce the same code.
+- `schema.gleam` 20: `readOnly` on the branches that a `type: [T1, T2]` schema is split into is never read; only a property's own metadata is.
 
 <!-- mutation:start -->
 | Module | Killed | Lived | Timed out | Score |
 |---|---:|---:|---:|---:|
 | `oaspec/config` | 3 | 1 | 0 | 75.0% |
-| `oaspec/internal/cli` | 26 | 8 | 0 | 76.5% |
-| `oaspec/internal/codegen/client` | 12 | 2 | 0 | 85.7% |
-| `oaspec/internal/codegen/client_ir` | 71 | 87 | 0 | 44.9% |
-| `oaspec/internal/codegen/client_request` | 30 | 33 | 0 | 47.6% |
-| `oaspec/internal/codegen/codec_helpers` | 2 | 2 | 0 | 50.0% |
+| `oaspec/internal/cli` | 25 | 7 | 0 | 78.1% |
+| `oaspec/internal/codegen/client` | 6 | 0 | 0 | 100.0% |
+| `oaspec/internal/codegen/client_ir` | 77 | 4 | 0 | 95.1% |
+| `oaspec/internal/codegen/client_request` | 10 | 15 | 0 | 40.0% |
+| `oaspec/internal/codegen/codec_helpers` | 4 | 0 | 0 | 100.0% |
 | `oaspec/internal/codegen/context` | 2 | 2 | 0 | 50.0% |
-| `oaspec/internal/codegen/decoders` | 9 | 2 | 0 | 81.8% |
-| `oaspec/internal/codegen/encoders` | 27 | 10 | 0 | 73.0% |
-| `oaspec/internal/codegen/guards` | 30 | 30 | 0 | 50.0% |
-| `oaspec/internal/codegen/import_analysis` | 12 | 1 | 0 | 92.3% |
-| `oaspec/internal/codegen/ir_build` | 8 | 16 | 0 | 33.3% |
+| `oaspec/internal/codegen/decoders` | 4 | 0 | 0 | 100.0% |
+| `oaspec/internal/codegen/encoders` | 15 | 1 | 0 | 93.8% |
+| `oaspec/internal/codegen/guards` | 25 | 2 | 0 | 92.6% |
+| `oaspec/internal/codegen/import_analysis` | 13 | 0 | 0 | 100.0% |
+| `oaspec/internal/codegen/ir_build` | 10 | 1 | 0 | 90.9% |
 | `oaspec/internal/codegen/operation_ir` | 5 | 1 | 0 | 83.3% |
-| `oaspec/internal/codegen/router_ir` | 60 | 37 | 0 | 61.9% |
+| `oaspec/internal/codegen/router_ir` | 58 | 1 | 0 | 98.3% |
 | `oaspec/internal/codegen/schema_dispatch` | 1 | 1 | 0 | 50.0% |
-| `oaspec/internal/codegen/schema_utils` | 18 | 16 | 0 | 52.9% |
-| `oaspec/internal/codegen/server` | 32 | 6 | 0 | 84.2% |
-| `oaspec/internal/codegen/server_request_decode` | 53 | 44 | 0 | 54.6% |
-| `oaspec/internal/codegen/validate` | 35 | 7 | 0 | 83.3% |
+| `oaspec/internal/codegen/schema_utils` | 23 | 8 | 0 | 74.2% |
+| `oaspec/internal/codegen/server` | 15 | 0 | 0 | 100.0% |
+| `oaspec/internal/codegen/server_request_decode` | 32 | 6 | 0 | 84.2% |
+| `oaspec/internal/codegen/validate` | 17 | 0 | 0 | 100.0% |
 | `oaspec/internal/codegen/writer` | 5 | 0 | 0 | 100.0% |
-| `oaspec/internal/config_check` | 9 | 3 | 0 | 75.0% |
-| `oaspec/internal/generate` | 1 | 0 | 0 | 100.0% |
-| `oaspec/internal/openapi/capability_check` | 0 | 3 | 0 | 0.0% |
+| `oaspec/internal/config_check` | 9 | 2 | 0 | 81.8% |
+| `oaspec/internal/openapi/capability_check` | 8 | 1 | 0 | 88.9% |
 | `oaspec/internal/openapi/dedup` | 3 | 3 | 0 | 50.0% |
 | `oaspec/internal/openapi/diagnostic` | 4 | 0 | 0 | 100.0% |
 | `oaspec/internal/openapi/diagnostic_format` | 1 | 0 | 0 | 100.0% |
 | `oaspec/internal/openapi/external_loader` | 1 | 0 | 0 | 100.0% |
-| `oaspec/internal/openapi/external_loader_planner` | 8 | 0 | 0 | 100.0% |
-| `oaspec/internal/openapi/filter` | 9 | 1 | 0 | 90.0% |
-| `oaspec/internal/openapi/hoist` | 6 | 2 | 0 | 75.0% |
-| `oaspec/internal/openapi/normalize` | 3 | 14 | 0 | 17.6% |
+| `oaspec/internal/openapi/external_loader_planner` | 7 | 0 | 0 | 100.0% |
+| `oaspec/internal/openapi/filter` | 2 | 0 | 0 | 100.0% |
+| `oaspec/internal/openapi/hoist` | 7 | 0 | 0 | 100.0% |
+| `oaspec/internal/openapi/normalize` | 4 | 0 | 0 | 100.0% |
 | `oaspec/internal/openapi/operations` | 1 | 0 | 0 | 100.0% |
-| `oaspec/internal/openapi/parser` | 59 | 19 | 1 | 75.9% |
-| `oaspec/internal/openapi/parser_schema` | 22 | 6 | 0 | 78.6% |
+| `oaspec/internal/openapi/parser` | 49 | 11 | 0 | 81.7% |
+| `oaspec/internal/openapi/parser_schema` | 20 | 3 | 0 | 87.0% |
 | `oaspec/internal/openapi/schema` | 2 | 4 | 0 | 33.3% |
 | `oaspec/internal/progress` | 9 | 4 | 0 | 69.2% |
 | `oaspec/internal/util/content_type` | 9 | 0 | 0 | 100.0% |
 | `oaspec/internal/util/http` | 13 | 0 | 0 | 100.0% |
 | `oaspec/internal/util/naming` | 6 | 1 | 0 | 85.7% |
 | `oaspec/transport` | 16 | 0 | 0 | 100.0% |
-| all | 623 | 366 | 1 | 63.0% |
+| all | 521 | 79 | 0 | 86.8% |
 <!-- mutation:end -->
