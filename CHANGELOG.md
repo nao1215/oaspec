@@ -10,6 +10,10 @@ within `Changed` / `Fixed` and stay as-is.
 
 ## [Unreleased]
 
+### Fixed
+
+- Generated code did not compile for an `allOf` with a `oneOf` or `anyOf` member, inline or through a `$ref`, which GitHub's API description now has. The record of the `allOf` has a field of the union's type (`one_of` or `any_of`, or the component's name for a `$ref`), read from and written to the same JSON object; `oaspec` reports an error when such an object has a union variant that is not an object.
+
 ## [0.75.1] - 2026-12-02
 
 ### Fixed

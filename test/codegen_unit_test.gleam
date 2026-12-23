@@ -819,12 +819,8 @@ type Merged {
 }
 
 fn merge(schemas, ctx) -> Merged {
-  let assert openapi.ObjectSchema(
-    properties:,
-    required:,
-    additional_properties:,
-    ..,
-  ) = allof_merge.merged_object(schema.default_metadata(), schemas, ctx)
+  let allof_merge.Merged(properties:, required:, additional_properties:, ..) =
+    allof_merge.merge(schema.default_metadata(), schemas, ctx)
   Merged(properties:, required:, additional_properties:)
 }
 

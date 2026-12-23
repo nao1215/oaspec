@@ -8,7 +8,7 @@ import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
-import oaspec/internal/codegen/allof_merge
+import oaspec/internal/codegen/allof_merge.{type Merged, Merged}
 import oaspec/internal/codegen/context.{type Context}
 import oaspec/internal/codegen/import_analysis
 import oaspec/internal/codegen/ir.{
@@ -520,7 +520,7 @@ fn inline_enums_for_schema(
     Inline(AllOfSchema(metadata:, schemas:)) ->
       inline_enums_for_schema(
         parent_name,
-        Inline(allof_merge.merged_object(metadata, schemas, ctx)),
+        Inline(allof_merge.object(allof_merge.merge(metadata, schemas, ctx))),
         ctx,
       )
     _ -> []
@@ -612,15 +612,16 @@ fn schema_type_decl(
 ) -> Declaration {
   case schema {
     ObjectSchema(metadata:, properties:, required:, additional_properties:, ..) ->
-      ir.declaration(
-        doc: metadata.description,
-        type_def: RecordType(
-          name: type_name,
-          fields: list.append(
-            property_fields(raw_name, properties, required, ctx),
-            additional_properties_field(additional_properties),
-          ),
+      record_decl(
+        type_name,
+        raw_name,
+        allof_merge.from_object(
+          metadata,
+          properties,
+          required,
+          additional_properties,
         ),
+        ctx,
       )
 
     StringSchema(metadata:, enum_values: [_, ..] as enum_values, ..) ->
@@ -645,10 +646,10 @@ fn schema_type_decl(
     }
 
     AllOfSchema(metadata:, schemas:) ->
-      schema_type_decl(
+      record_decl(
         type_name,
         raw_name,
-        allof_merge.merged_object(metadata, schemas, ctx),
+        allof_merge.merge(metadata, schemas, ctx),
         ctx,
       )
 
@@ -665,6 +666,41 @@ fn schema_type_decl(
         ),
       )
   }
+}
+
+/// The record of an object schema, with a field for each union of an allOf.
+fn record_decl(
+  type_name: String,
+  raw_name: String,
+  object: Merged,
+  ctx: Context,
+) -> Declaration {
+  let Merged(
+    metadata:,
+    properties:,
+    required:,
+    additional_properties:,
+    unions:,
+    ..,
+  ) = object
+  let union_fields =
+    list.map(unions, fn(union) {
+      Field(
+        name: union.field_name,
+        type_expr: naming.schema_to_type_name(union.name),
+      )
+    })
+  ir.declaration(
+    doc: metadata.description,
+    type_def: RecordType(
+      name: type_name,
+      fields: list.flatten([
+        property_fields(raw_name, properties, required, ctx),
+        union_fields,
+        additional_properties_field(additional_properties),
+      ]),
+    ),
+  )
 }
 
 /// One variant per oneOf branch, named after the type it wraps.

@@ -2,8 +2,10 @@ import gleam/dict
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/set
 import gleam/string
-import oaspec/internal/codegen/allof_merge
+import oaspec/internal/codegen/allof_merge.{type Merged, Merged}
+import oaspec/internal/codegen/allof_union
 import oaspec/internal/codegen/codec_helpers
 import oaspec/internal/codegen/context.{
   type Context, type GeneratedFile, GeneratedFile,
@@ -113,8 +115,19 @@ fn decoder_imports(
     True -> [context.config(ctx).package <> "/types"]
     False -> []
   }
+  // The decoder of an anyOf names the Option constructors. Only a document
+  // with a union inside an allOf counts it here; see
+  // `test/generated_import_gaps.txt` for the others.
+  let has_any_of =
+    any_component(fn(schema_ref) {
+      case schema_ref {
+        Inline(AnyOfSchema(..)) -> True
+        _ -> False
+      }
+    })
+    && any_component(allof_union.has_union_member(_, ctx))
   let option_import = case
-    any_component(schema_utils.schema_has_optional_fields(_, ctx))
+    has_any_of || any_component(schema_utils.schema_has_optional_fields(_, ctx))
   {
     True -> [codec_helpers.option_import(schemas)]
     False -> []
@@ -230,9 +243,12 @@ fn generate_decoder(
       |> maybe_doc_comment(metadata.description)
       |> generate_object_decoder(
         names,
-        properties,
-        required,
-        additional_properties,
+        allof_merge.from_object(
+          metadata,
+          properties,
+          required,
+          additional_properties,
+        ),
         ctx,
       )
 
@@ -241,10 +257,14 @@ fn generate_decoder(
       |> maybe_doc_comment(metadata.description)
       |> generate_enum_decoder(names, enum_values, ctx)
 
-    Inline(AllOfSchema(metadata:, schemas:)) -> {
-      let merged = allof_merge.merged_object(metadata, schemas, ctx)
-      generate_decoder(sb, name, Inline(merged), ctx)
-    }
+    Inline(AllOfSchema(metadata:, schemas:)) ->
+      sb
+      |> maybe_doc_comment(metadata.description)
+      |> generate_object_decoder(
+        names,
+        allof_merge.merge(metadata, schemas, ctx),
+        ctx,
+      )
 
     Inline(OneOfSchema(metadata:, schemas:, discriminator:)) ->
       // Only $ref variants are handled (inline primitives are blocked by
@@ -326,11 +346,11 @@ fn close_decoder(
 fn generate_object_decoder(
   sb: se.StringBuilder,
   names: Names,
-  properties: dict.Dict(String, SchemaRef),
-  required: List(String),
-  additional_properties: openapi.AdditionalProperties,
+  object: Merged,
   ctx: Context,
 ) -> se.StringBuilder {
+  let Merged(properties:, required:, additional_properties:, unions:, ..) =
+    object
   let properties = schema_utils.sorted_entries(properties)
   let wire_names = list.map(properties, fn(entry) { entry.0 })
   let fields = list.zip(properties, dedup.dedup_property_names(wire_names))
@@ -349,11 +369,30 @@ fn generate_object_decoder(
         ctx,
       )
     })
+  // A union of an allOf is read from the object this decoder reads.
+  let sb =
+    list.fold(unions, sb, fn(sb, union) {
+      se.indent(
+        sb,
+        1,
+        "use "
+          <> union.field_name
+          <> " <- decode.then("
+          <> component_decoder(union.name)
+          <> ")",
+      )
+    })
+  let union_keys =
+    list.map(unions, fn(union) { allof_union.keys(union.name, ctx).declared })
+    |> list.fold(set.new(), set.union)
+    |> set.drop(wire_names)
+    |> set.to_list
+    |> list.sort(string.compare)
   let sb =
     emit_additional_properties_decoder(
       sb,
       names,
-      wire_names,
+      list.append(wire_names, union_keys),
       additional_properties,
       ctx,
     )
@@ -369,6 +408,7 @@ fn generate_object_decoder(
         None -> Ok(field_name)
       }
     })
+    |> list.append(list.map(unions, fn(union) { union.field_name }))
   // The generated record surfaces additional_properties only when it is
   // Typed or Untyped.
   let record_fields = case additional_properties {

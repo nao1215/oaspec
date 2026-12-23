@@ -308,11 +308,14 @@ fn hoist_variants(
 }
 
 /// Mark a hoisted allOf part as internal so it does not appear in the
-/// public generated API (types, decoders, encoders).
+/// public generated API (types, decoders, encoders): its properties are
+/// merged into the allOf. A union is not merged, the generated record has a
+/// field of its type, so it stays public.
 fn mark_internal(schema_ref: SchemaRef, state: HoistState) -> HoistState {
   case schema_ref {
     Reference(name:, ..) ->
       case dict.get(state.new_schemas, name) {
+        Ok(Inline(OneOfSchema(..))) | Ok(Inline(AnyOfSchema(..))) -> state
         Ok(Inline(schema_obj)) ->
           put_new_schema(state, name, schema.set_internal(schema_obj))
         Ok(Reference(..)) | Error(Nil) -> state

@@ -62,7 +62,8 @@ const generated_module_aliases = [
   "string", "transport", "types", "uri",
 ]
 
-fn avoid_module_alias(name: String) -> String {
+/// `name`, with an underscore when it is one of those modules.
+pub fn avoid_module_alias(name: String) -> String {
   use <- bool.guard(!list.contains(generated_module_aliases, name), name)
   name <> "_"
 }

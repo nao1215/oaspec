@@ -351,7 +351,7 @@ fn collect_guard_functions(
           }),
       )
     Ok(AllOfSchema(metadata:, schemas:)) -> {
-      let merged = allof_merge.merged_object(metadata, schemas, ctx)
+      let merged = allof_merge.object(allof_merge.merge(metadata, schemas, ctx))
       collect_guard_functions(name, Inline(merged), ctx)
     }
     Ok(schema_obj) ->
@@ -1076,7 +1076,7 @@ fn collect_guard_calls(
           |> list.map(direct_call("value.additional_properties", True, _)),
       )
     Ok(AllOfSchema(metadata:, schemas:)) -> {
-      let merged = allof_merge.merged_object(metadata, schemas, ctx)
+      let merged = allof_merge.object(allof_merge.merge(metadata, schemas, ctx))
       collect_guard_calls(name, Inline(merged), ctx, visiting)
     }
     // A top-level `nullable: true` schema renders the composite's

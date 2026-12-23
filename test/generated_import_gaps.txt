@@ -9,7 +9,6 @@ multi_content_binary_response.yaml: client.gleam unused module list, client.glea
 normalize_type_null.yaml: decode.gleam missing name Option, encode.gleam missing name Option, types.gleam missing name Option
 oss_oapi_codegen_allof_additional.yaml: encode.gleam missing module dict, encode.gleam missing module list, encode.gleam missing module option
 oss_oapi_codegen_multi_content.yaml: client.gleam unused module list, client.gleam unused module string, client.gleam unused module types
-oss_openapi_gen_recursion_bug_4650.yaml: decode.gleam missing module dyn_decode, encode.gleam missing module list, encode.gleam missing module option
 oss_openapi_gen_type_alias.yaml: router.gleam unused module guards, router.gleam unused module json
 oss_spec_validator_bench_petstore.yaml: guards.gleam missing module types
 readonly_writeonly_properties.yaml: encode.gleam missing module list, encode.gleam missing module option
@@ -227,7 +226,6 @@ component {nullable: true, type: string, minLength: 1}: decode.gleam missing nam
 component anyOf Pet, Limited: decode.gleam missing module option, encode.gleam missing module option
 component anyOf Pet: decode.gleam missing module option, encode.gleam missing module option
 component allOf {f?: integer}: encode.gleam missing module list, encode.gleam missing module option
-component allOf {f: string}, oneOf Pet, Limited: decode.gleam missing module dyn_decode, decode.gleam unused module list, decode.gleam unused module result
 component [Count]: decode.gleam missing module types, encode.gleam missing module types
 component [Ratio]: decode.gleam missing module types, encode.gleam missing module types
 component [Flag]: decode.gleam missing module types, encode.gleam missing module types
@@ -236,5 +234,3 @@ component required field {nullable: true, type: string, minLength: 1}: decode.gl
 component required field anyOf Pet, Limited: decode.gleam missing module option, encode.gleam missing module option
 component required field anyOf Pet: decode.gleam missing module option, encode.gleam missing module option
 component required field allOf {f?: integer}: encode.gleam missing module list, encode.gleam missing module option
-component required field allOf {f: string}, oneOf Pet, Limited: decode.gleam missing module dyn_decode, decode.gleam unused module list, decode.gleam unused module result
-component optional field allOf {f: string}, oneOf Pet, Limited: decode.gleam missing module dyn_decode, decode.gleam unused module list, decode.gleam unused module result

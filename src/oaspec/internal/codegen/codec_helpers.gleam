@@ -121,7 +121,7 @@ pub fn object_properties(
     )
     Inline(AllOfSchema(metadata:, schemas:)) ->
       object_properties(
-        Inline(allof_merge.merged_object(metadata, schemas, ctx)),
+        Inline(allof_merge.object(allof_merge.merge(metadata, schemas, ctx))),
         ctx,
       )
     _ -> #([], [])

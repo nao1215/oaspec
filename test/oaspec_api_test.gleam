@@ -300,3 +300,59 @@ pub fn form_field_with_a_dangling_ref_is_reported_for_client_and_server_test() {
   assert mentions(found, "does not yet know how to serialise")
   assert !mentions(found, "server request bodies only support")
 }
+
+/// The messages for a document with these component schemas.
+fn schema_messages(schemas: List(String)) -> List(String) {
+  messages(
+    "3.0.3",
+    "paths: {}\ncomponents:\n  schemas:\n"
+      <> string.concat(list.map(schemas, fn(line) { "    " <> line <> "\n" })),
+  )
+}
+
+const pet = "Pet: {type: object, properties: {name: {type: string}}}"
+
+pub fn scalar_variant_in_an_object_allof_is_an_error_test() {
+  let union =
+    "Label: {oneOf: [{type: string}, {$ref: '#/components/schemas/Pet'}]}"
+  assert schema_messages([
+      pet,
+      union,
+      "Tagged: {allOf: [{type: object, properties: {tag: {type: string}}}, {$ref: '#/components/schemas/Label'}]}",
+    ])
+    == [
+      "'Label' is a oneOf or anyOf in an allOf that describes an object, but its variant 'LabelVariant0' is not an object. No value can satisfy both.",
+    ]
+  // An allOf with nothing else in it is the union itself.
+  assert schema_messages([
+      pet,
+      union,
+      "Wrapped: {description: A label, allOf: [{$ref: '#/components/schemas/Label'}]}",
+    ])
+    == []
+}
+
+pub fn restricting_union_in_an_allof_is_a_warning_test() {
+  assert schema_messages([
+      "Range: {allOf: [{type: object, properties: {from: {type: string}, to: {type: string}}}, {anyOf: [{required: [from]}, {required: [to]}]}]}",
+    ])
+    == [
+      "'RangePart1' is a oneOf or anyOf whose variants declare no properties. The generated code does not check it.",
+    ]
+}
+
+pub fn closed_variant_in_an_allof_is_a_warning_test() {
+  let range = fn(properties) {
+    schema_messages([
+      pet,
+      "Owned: {allOf: [{type: object, properties: {owner: {type: string}, age: {type: integer}}}, {oneOf: [{$ref: '#/components/schemas/Pet'}, {type: object, additionalProperties: false, properties: {"
+        <> properties
+        <> "}}]}]}",
+    ])
+  }
+  assert range("size: {type: integer}")
+    == [
+      "Variant 'OwnedPart1Variant1' has additionalProperties: false but does not declare 'age', 'owner' of the same allOf, so an object with them never matches it.",
+    ]
+  assert range("owner: {type: string}, age: {type: integer}") == []
+}

@@ -26,7 +26,7 @@ The test fails if fewer than 50 fixtures qualify, so a broken filter cannot make
 
 ## Golden files
 
-`test/golden_test.gleam` compares the code generated for the documents in `golden/` (petstore, a document using most supported features, per-operation handlers) with the committed files byte for byte. `just update-golden` rewrites them after an intended change.
+`test/golden_test.gleam` compares the code generated for the documents in `golden/` (petstore, a document using most supported features, unions inside an allOf, per-operation handlers) with the committed files byte for byte. `just update-golden` rewrites them after an intended change.
 It also fails when a generated line ends in whitespace, which `gleam format` leaves in comments.
 
 ## Public API

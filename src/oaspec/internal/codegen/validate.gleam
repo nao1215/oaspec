@@ -4,6 +4,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/regexp
 import gleam/string
 import oaspec/config
+import oaspec/internal/codegen/allof_union
 import oaspec/internal/codegen/context.{type Context}
 import oaspec/internal/codegen/schema_utils
 import oaspec/internal/openapi/diagnostic
@@ -34,6 +35,7 @@ pub fn validate(ctx: Context) -> List(Diagnostic) {
     list.flat_map(operations, validate_operation(_, ctx)),
     validate_unique_operation_ids(operations),
     validate_component_schemas(ctx),
+    validate_allof_unions(ctx),
     validate_unique_schema_names(ctx),
     validate_security_schemes(ctx, operations),
   ])
@@ -904,6 +906,56 @@ fn validate_component_schemas(ctx: Context) -> List(Diagnostic) {
   }
   use #(name, schema_ref) <- list.flat_map(schemas)
   validate_schema_ref_recursive("components.schemas." <> name, schema_ref, ctx)
+}
+
+/// Check the oneOf and anyOf members of every allOf. Their variants are read
+/// from the JSON object the allOf describes.
+fn validate_allof_unions(ctx: Context) -> List(Diagnostic) {
+  use #(name, schema_ref) <- list.flat_map(context.component_schemas(ctx))
+  let path = "components.schemas." <> name <> ".allOf"
+  case allof_union.merged(schema_ref, ctx) {
+    Error(Nil) -> []
+    Ok(merged) ->
+      list.map(allof_union.problems(merged, ctx), fn(problem) {
+        case problem {
+          allof_union.NotAnObject(union:, variant:) ->
+            validation_error(
+              path,
+              "'"
+                <> union
+                <> "' is a oneOf or anyOf in an allOf that describes an object, but its variant '"
+                <> variant
+                <> "' is not an object. No value can satisfy both.",
+              "Make every variant an object, or move the union to a property of its own.",
+            )
+          allof_union.NotChecked(union:) ->
+            diagnostic.validation_warning_both(
+              path:,
+              detail: "'"
+                <> union
+                <> "' is a oneOf or anyOf whose variants declare no properties. The generated code does not check it.",
+              hint: Some(
+                "Check the value in your own code if the restriction matters.",
+              ),
+            )
+          allof_union.ClosedVariant(variant:, properties:) ->
+            diagnostic.validation_warning_both(
+              path:,
+              detail: "Variant '"
+                <> variant
+                <> "' has additionalProperties: false but does not declare "
+                <> string.join(
+                list.map(properties, fn(name) { "'" <> name <> "'" }),
+                ", ",
+              )
+                <> " of the same allOf, so an object with them never matches it.",
+              hint: Some(
+                "Declare these properties in the variant, or remove additionalProperties: false.",
+              ),
+            )
+        }
+      })
+  }
 }
 
 /// Does this `$ref` value look like an absolute URL (http/https)? These

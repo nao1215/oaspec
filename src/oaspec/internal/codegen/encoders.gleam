@@ -6,14 +6,19 @@
 //// `codec_helpers.gleam`.
 
 import gleam/bool
-import gleam/dict.{type Dict}
+import gleam/dict
 import gleam/list
 import gleam/option.{type Option, None, Some}
-import oaspec/internal/codegen/allof_merge
+import gleam/result
+import gleam/set.{type Set}
+import gleam/string
+import oaspec/internal/codegen/allof_merge.{type Merged, Merged}
+import oaspec/internal/codegen/allof_union
 import oaspec/internal/codegen/codec_helpers
 import oaspec/internal/codegen/context.{
   type Context, type GeneratedFile, GeneratedFile,
 }
+import oaspec/internal/codegen/import_analysis
 import oaspec/internal/codegen/ir_build
 import oaspec/internal/codegen/runtime_snippets
 import oaspec/internal/codegen/schema_dispatch
@@ -45,10 +50,26 @@ fn generate_encoders(
   operations: List(context.AnalyzedOperation),
 ) -> String {
   let schemas = context.component_schemas(ctx)
+  let written_into_objects = allof_union.written_into_objects(schemas, ctx)
+  // The imports of a document with a union inside an allOf count what an
+  // allOf merges to. In the others an allOf is not looked into; see
+  // `test/generated_import_gaps.txt`.
+  let has_union_member =
+    list.any(schemas, fn(entry) { allof_union.has_union_member(entry.1, ctx) })
+  let encoded_schemas = case has_union_member {
+    True ->
+      list.map(schemas, fn(entry) {
+        case allof_union.merged(entry.1, ctx) {
+          Ok(merged) -> #(entry.0, Inline(allof_merge.object(merged)))
+          Error(Nil) -> entry
+        }
+      })
+    False -> schemas
+  }
 
   // Untyped additionalProperties are encoded with the encode_dynamic helper.
   let needs_dynamic =
-    list.any(schemas, fn(entry) {
+    list.any(encoded_schemas, fn(entry) {
       case entry.1 {
         Inline(ObjectSchema(additional_properties: Untyped, ..)) -> True
         _ -> False
@@ -56,7 +77,13 @@ fn generate_encoders(
     })
   let header =
     se.file_header(context.version)
-    |> se.imports(encoder_imports(schemas, needs_dynamic, ctx))
+    |> se.imports(encoder_imports(
+      encoded_schemas,
+      needs_dynamic,
+      written_into_objects,
+      has_union_member,
+      ctx,
+    ))
 
   // First pass: generate inline enum encoders
   let sb =
@@ -67,7 +94,7 @@ fn generate_encoders(
   // Second pass: generate main type encoders
   let sb =
     list.fold(schemas, sb, fn(sb, entry) {
-      generate_encoder(sb, entry.0, entry.1, ctx)
+      generate_encoder(sb, entry.0, entry.1, written_into_objects, ctx)
     })
 
   // Generate encoders for anonymous inline schemas from operations. Only
@@ -78,7 +105,13 @@ fn generate_encoders(
         Some(schema_obj) -> {
           let name =
             naming.to_snake_case(operation.operation_id) <> "_request_body"
-          generate_encoder(sb, name, Inline(schema_obj), ctx)
+          generate_encoder(
+            sb,
+            name,
+            Inline(schema_obj),
+            written_into_objects,
+            ctx,
+          )
         }
         None -> sb
       }
@@ -104,6 +137,8 @@ fn generate_encoders(
 fn encoder_imports(
   schemas: List(#(String, SchemaRef)),
   needs_dynamic: Bool,
+  written_into_objects: Set(String),
+  has_union_member: Bool,
   ctx: Context,
 ) -> List(String) {
   let needs_dict =
@@ -147,6 +182,43 @@ fn encoder_imports(
       |> ensure_import(codec_helpers.option_import(schemas))
     False -> imports
   }
+  let any_component = fn(check) {
+    list.any(context.component_schemas(ctx), fn(entry) {
+      check(entry.0, entry.1)
+    })
+  }
+  let imports =
+    [
+      // The properties of a union are joined to those of the allOf.
+      #(!set.is_empty(written_into_objects), "gleam/list"),
+      #(
+        any_component(fn(name, schema_ref) {
+          case schema_ref {
+            Inline(AnyOfSchema(schemas:, ..)) ->
+              set.contains(written_into_objects, name)
+              && allof_union.variants_repeat(schemas, ctx)
+            _ ->
+              allof_union.merged(schema_ref, ctx)
+              |> result.map(allof_union.parts_repeat(_, ctx))
+              |> result.unwrap(False)
+          }
+        }),
+        "gleam/dict",
+      ),
+      // An anyOf is a record of options.
+      #(
+        has_union_member
+          && any_component(fn(_, schema_ref) {
+          case schema_ref {
+            Inline(AnyOfSchema(..)) -> True
+            _ -> False
+          }
+        }),
+        codec_helpers.option_import(schemas),
+      ),
+    ]
+    |> import_analysis.needed_modules
+    |> list.fold(imports, ensure_import)
   case codec_helpers.needs_types(schemas) {
     True -> list.append(imports, [context.config(ctx).package <> "/types"])
     False -> imports
@@ -189,7 +261,7 @@ fn generate_inline_enum_encoders(
   {
     None, Inline(StringSchema(enum_values: [_, ..], ..)) -> {
       let enum_name = ir_build.inline_enum_type_name_for(parent_name, name, ctx)
-      generate_encoder(sb, enum_name, property, ctx)
+      generate_encoder(sb, enum_name, property, set.new(), ctx)
     }
     // Recurse into nested object / allOf properties so their
     // inline enums are emitted with the matching nested-path
@@ -283,20 +355,32 @@ fn generate_encoder(
   sb: se.StringBuilder,
   name: String,
   schema_ref: SchemaRef,
+  written_into_objects: Set(String),
   ctx: Context,
 ) -> se.StringBuilder {
   let type_name = naming.schema_to_type_name(name)
   let fn_name = "encode_" <> naming.to_snake_case(name)
+  let is_written_into_object = set.contains(written_into_objects, name)
 
   case schema_ref {
-    Inline(ObjectSchema(properties:, required:, additional_properties:, ..)) ->
+    Inline(ObjectSchema(
+      metadata:,
+      properties:,
+      required:,
+      additional_properties:,
+      ..,
+    )) ->
       generate_object_encoder(
         sb,
         name,
         fn_name,
-        properties,
-        required,
-        additional_properties,
+        allof_merge.from_object(
+          metadata,
+          properties,
+          required,
+          additional_properties,
+        ),
+        is_written_into_object,
         ctx,
       )
 
@@ -304,8 +388,29 @@ fn generate_encoder(
       generate_enum_encoder(sb, type_name, fn_name, enum_values, ctx)
 
     Inline(AllOfSchema(metadata:, schemas:)) -> {
-      let merged = allof_merge.merged_object(metadata, schemas, ctx)
-      generate_encoder(sb, name, Inline(merged), ctx)
+      let merged = allof_merge.merge(metadata, schemas, ctx)
+      case allof_union.wrapped(merged), is_written_into_object {
+        Ok(union), False ->
+          generate_simple_encoder(
+            sb,
+            fn_name,
+            schema_dispatch.component_type(name),
+            "encode_"
+              <> naming.to_snake_case(union.name)
+              <> "_json(value."
+              <> union.field_name
+              <> ")",
+          )
+        _, _ ->
+          generate_object_encoder(
+            sb,
+            name,
+            fn_name,
+            merged,
+            is_written_into_object,
+            ctx,
+          )
+      }
     }
 
     Inline(OneOfSchema(schemas:, discriminator:, ..)) -> {
@@ -316,13 +421,18 @@ fn generate_encoder(
         fn_name,
         schemas,
         discriminator,
+        is_written_into_object,
         ctx,
       )
     }
 
     Inline(AnyOfSchema(schemas:, ..)) -> {
       require_references(name, "anyOf", schemas)
-      generate_anyof_encoder(sb, type_name, fn_name, schemas)
+      let sb = generate_anyof_encoder(sb, type_name, fn_name, schemas)
+      case is_written_into_object {
+        True -> generate_anyof_properties(sb, type_name, fn_name, schemas, ctx)
+        False -> sb
+      }
     }
 
     Inline(StringSchema(metadata:, enum_values: [], ..) as schema_obj)
@@ -430,15 +540,44 @@ fn close_json_encoder(
   |> se.blank_line()
 }
 
+/// Open the function that returns the properties a value adds to the JSON
+/// object of an allOf.
+fn open_properties_encoder(
+  sb: se.StringBuilder,
+  fn_name: String,
+  parameter: String,
+  gleam_type: String,
+) -> se.StringBuilder {
+  sb
+  |> se.line(
+    "fn "
+    <> fn_name
+    <> "_json_properties("
+    <> parameter
+    <> ": "
+    <> gleam_type
+    <> ") -> List(#(String, json.Json)) {",
+  )
+}
+
+/// A call of the function that `open_properties_encoder` opens.
+fn properties_call(name: String, value: String) -> String {
+  "encode_" <> naming.to_snake_case(name) <> "_json_properties(" <> value <> ")"
+}
+
+/// Keeps the last of several pairs with the same key.
+const drop_repeated_keys = " |> dict.from_list |> dict.to_list"
+
 fn generate_object_encoder(
   sb: se.StringBuilder,
   name: String,
   fn_name: String,
-  properties: Dict(String, SchemaRef),
-  required: List(String),
-  additional_properties: openapi.AdditionalProperties,
+  object: Merged,
+  is_written_into_object: Bool,
   ctx: Context,
 ) -> se.StringBuilder {
+  let Merged(properties:, required:, additional_properties:, unions:, ..) =
+    object
   let gleam_type = schema_dispatch.component_type(name)
   // When additional_properties is Typed or Untyped we emit a `base_props`
   // list and merge in dict entries; Forbidden and Unspecified
@@ -472,8 +611,8 @@ fn generate_object_encoder(
       is_omittable(prop_name, prop_ref, required, ctx)
     })
 
-  // The body never reads `value` when it has no additional_properties to
-  // merge and every field (if any) is a constant (`required` +
+  // The body never reads `value` when it has no additional_properties or
+  // union to merge and every field (if any) is a constant (`required` +
   // single-value enum), whose wire literal is emitted directly. The `_json`
   // variant then takes `_value:`. The String variant still pipes through
   // `_json(value)` and keeps its own `value:` binding.
@@ -483,27 +622,39 @@ fn generate_object_encoder(
       schema_utils.constant_property_value(prop_ref, prop_name, required)
       != None
     })
-  let parameter = case encode_additional_property, all_constant {
-    None, True -> "_value"
-    None, False | Some(_), _ -> "value"
+  let parameter = case encode_additional_property, unions, all_constant {
+    None, [], True -> "_value"
+    _, _, _ -> "value"
   }
 
   // When a property is omittable the encoder switches from a static
   // `[<pairs>]` literal to `list.flatten([<lists>])`, so each omittable
   // property can contribute either an empty list (None) or a singleton
   // pair list (Some).
-  let #(open_list, close_list) = case has_omittable {
+  // A union contributes a list as well.
+  let in_lists = has_omittable || unions != []
+  let #(open_list, close_list) = case in_lists {
     True -> #("list.flatten([", "])")
     False -> #("[", "]")
   }
+  let #(open_object, close_object) = case is_written_into_object {
+    True -> #("", "")
+    False -> #("json.object(", ")")
+  }
+  let close_object = case allof_union.parts_repeat(object, ctx) {
+    True -> drop_repeated_keys <> close_object
+    False -> close_object
+  }
+  let sb = case is_written_into_object {
+    True -> open_properties_encoder(sb, fn_name, parameter, gleam_type)
+    False -> open_json_encoder(sb, fn_name, parameter, gleam_type)
+  }
   let sb =
-    sb
-    |> open_json_encoder(fn_name, parameter, gleam_type)
-    |> se.indent(1, case encode_additional_property {
+    se.indent(sb, 1, case encode_additional_property {
       Some(_) -> "let base_props = " <> open_list
-      None -> "json.object(" <> open_list
+      None -> open_object <> open_list
     })
-  let last_index = list.length(fields) - 1
+  let last_index = list.length(fields) + list.length(unions) - 1
   let sb =
     list.index_fold(fields, sb, fn(sb, field, index) {
       let #(#(prop_name, prop_ref), field_name) = field
@@ -518,12 +669,26 @@ fn generate_object_encoder(
         prop_ref,
         field_name,
         required,
-        has_omittable,
+        in_lists,
         separator,
         ctx,
       )
     })
-  case encode_additional_property {
+  let sb =
+    list.fold(unions, sb, fn(sb, union) {
+      let properties = properties_call(union.name, "value." <> union.field_name)
+      let properties = case allof_union.copied_properties(object, union, ctx) {
+        [] -> properties
+        [_, ..] as names ->
+          "list.filter("
+          <> properties
+          <> ", fn(property) { !list.contains([\""
+          <> string.join(names, "\", \"")
+          <> "\"], property.0) })"
+      }
+      se.indent(sb, 2, properties <> ",")
+    })
+  let sb = case encode_additional_property {
     Some(encode_value) ->
       sb
       |> se.indent(1, close_list)
@@ -533,8 +698,20 @@ fn generate_object_encoder(
       |> se.indent(3, "let #(k, v) = entry")
       |> se.indent(3, "#(k, " <> encode_value <> "(v))")
       |> se.indent(2, "})")
-      |> se.indent(1, "json.object(list.append(base_props, extra_props))")
-    None -> sb |> se.indent(1, close_list <> ")")
+      |> se.indent(
+        1,
+        open_object <> "list.append(base_props, extra_props)" <> close_object,
+      )
+    None -> sb |> se.indent(1, close_list <> close_object)
+  }
+  case is_written_into_object {
+    True ->
+      sb
+      |> se.line("}")
+      |> se.blank_line()
+      |> open_json_encoder(fn_name, "value", gleam_type)
+      |> se.indent(1, "json.object(" <> properties_call(name, "value") <> ")")
+    False -> sb
   }
   |> close_json_encoder(fn_name, gleam_type)
 }
@@ -662,37 +839,84 @@ fn generate_oneof_encoder(
   fn_name: String,
   schemas: List(SchemaRef),
   discriminator: Option(openapi.Discriminator),
+  is_written_into_object: Bool,
   ctx: Context,
 ) -> se.StringBuilder {
   let gleam_type = "types." <> type_name
+  let emit_case = fn(
+    sb,
+    encode_variant: fn(SchemaRef, String, String) -> String,
+  ) {
+    let sb = se.indent(sb, 1, "case value {")
+    list.fold(schemas, sb, fn(sb, schema_ref) {
+      case schema_ref {
+        Reference(name:, ref:) -> {
+          let #(binding, inner) = case discriminator {
+            Some(discriminator) ->
+              discriminated_inner(discriminator, name, ref, ctx)
+            None -> #("inner", "inner")
+          }
+          se.indent(
+            sb,
+            2,
+            gleam_type
+              <> naming.schema_to_type_name(name)
+              <> "("
+              <> binding
+              <> ") -> "
+              <> encode_variant(schema_ref, name, inner),
+          )
+        }
+        Inline(_) -> sb
+      }
+    })
+    |> se.indent(1, "}")
+  }
   let sb =
     sb
     |> open_json_encoder(fn_name, "value", gleam_type)
-    |> se.indent(1, "case value {")
+    |> emit_case(fn(schema_ref, _name, inner) {
+      schema_dispatch.json_encoder_expr(schema_ref, inner)
+    })
+    |> close_json_encoder(fn_name, gleam_type)
+  use <- bool.guard(!is_written_into_object, sb)
+  sb
+  |> open_properties_encoder(fn_name, "value", gleam_type)
+  |> emit_case(fn(_schema_ref, name, inner) { properties_call(name, inner) })
+  |> se.line("}")
+  |> se.blank_line()
+}
+
+/// The properties of an anyOf inside an allOf: those of every variant that
+/// is present.
+fn generate_anyof_properties(
+  sb: se.StringBuilder,
+  type_name: String,
+  fn_name: String,
+  schemas: List(SchemaRef),
+  ctx: Context,
+) -> se.StringBuilder {
+  let sb =
+    sb
+    |> open_properties_encoder(fn_name, "value", "types." <> type_name)
+    |> se.indent(1, "list.flatten([")
   list.fold(schemas, sb, fn(sb, schema_ref) {
     case schema_ref {
-      Reference(name:, ref:) -> {
-        let #(binding, inner) = case discriminator {
-          Some(discriminator) ->
-            discriminated_inner(discriminator, name, ref, ctx)
-          None -> #("inner", "inner")
-        }
-        se.indent(
-          sb,
-          2,
-          gleam_type
-            <> naming.schema_to_type_name(name)
-            <> "("
-            <> binding
-            <> ") -> "
-            <> schema_dispatch.json_encoder_expr(schema_ref, inner),
-        )
-      }
+      Reference(name:, ..) ->
+        sb
+        |> se.indent(2, "case value." <> naming.to_snake_case(name) <> " {")
+        |> se.indent(3, "option.Some(v) -> " <> properties_call(name, "v"))
+        |> se.indent(3, "option.None -> []")
+        |> se.indent(2, "},")
       Inline(_) -> sb
     }
   })
-  |> se.indent(1, "}")
-  |> close_json_encoder(fn_name, gleam_type)
+  |> se.indent(1, case allof_union.variants_repeat(schemas, ctx) {
+    True -> "])" <> drop_repeated_keys
+    False -> "])"
+  })
+  |> se.line("}")
+  |> se.blank_line()
 }
 
 /// anyOf encoder: encode the first non-None field from the record

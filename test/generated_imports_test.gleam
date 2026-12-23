@@ -600,6 +600,44 @@ fn component_documents() -> List(Labelled) {
           <> ref("Limited")
           <> "]}]}",
       ),
+      #(
+        "allOf {f?: string}, oneOf Pet",
+        "{allOf: [{type: object, properties: {f: {type: string}}}, {oneOf: ["
+          <> ref("Pet")
+          <> "]}]}",
+      ),
+      #(
+        "allOf {f: string}, anyOf Pet, Color holder",
+        "{allOf: [{type: object, required: [f], properties: {f: {type: string}}}, {anyOf: ["
+          <> ref("Pet")
+          <> ", {type: object, required: [c], properties: {c: {type: string}}}]}]}",
+      ),
+      #(
+        "allOf {f: string}, anyOf Pet, {id: string}",
+        "{allOf: [{type: object, required: [f], properties: {f: {type: string}}}, {anyOf: ["
+          <> ref("Pet")
+          <> ", {type: object, required: [id], properties: {id: {type: string}}}]}]}",
+      ),
+      #(
+        "allOf {f: string, ..: string}, oneOf Pet with discriminator",
+        "{allOf: [{type: object, required: [f], properties: {f: {type: string}}, additionalProperties: {type: string}}, {discriminator: {propertyName: id}, oneOf: ["
+          <> ref("Pet")
+          <> "]}]}",
+      ),
+      #(
+        "allOf {id: string}, oneOf Pet with discriminator",
+        "{allOf: [{type: object, required: [id], properties: {id: {type: string}}}, {discriminator: {propertyName: id}, oneOf: ["
+          <> ref("Pet")
+          <> "]}]}",
+      ),
+      #(
+        "allOf oneOf Pet, Limited alone",
+        "{allOf: [{oneOf: [" <> ref("Pet") <> ", " <> ref("Limited") <> "]}]}",
+      ),
+      #(
+        "allOf {f?: string}, anyOf required",
+        "{allOf: [{type: object, properties: {f: {type: string}}}, {anyOf: [{required: [f]}]}]}",
+      ),
     ])
   let leaves =
     list.flatten([

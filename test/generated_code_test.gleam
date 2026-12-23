@@ -790,3 +790,185 @@ pub fn router_trims_the_items_of_a_joined_boolean_array_test() {
   )
   |> should.be_true()
 }
+
+pub fn union_that_lists_the_allof_itself_adds_no_field_test() {
+  // How documents write inheritance: the parent is a union of its children.
+  let schemas =
+    "components:
+  schemas:
+    Animal:
+      oneOf:
+        - $ref: '#/components/schemas/Cat'
+        - $ref: '#/components/schemas/Dog'
+    Cat:
+      allOf:
+        - $ref: '#/components/schemas/Animal'
+        - type: object
+          required: [lives]
+          properties:
+            lives: { type: integer }
+    Kitten:
+      allOf:
+        - $ref: '#/components/schemas/Cat'
+        - type: object
+          required: [weeks]
+          properties:
+            weeks: { type: integer }
+    Dog:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string }
+    Owned:
+      allOf:
+        - $ref: '#/components/schemas/Animal'
+        - $ref: '#/components/schemas/Animal'
+        - type: object
+          required: [owner]
+          properties:
+            owner: { type: string }
+"
+  let types = generated(spec(no_paths, schemas), "types.gleam")
+  [
+    "  Cat(lives: Int)",
+    "  Kitten(lives: Int, weeks: Int)",
+    "  Owned(owner: String, animal: Animal)",
+  ]
+  |> list.filter(fn(line) { !string.contains(types, line) })
+  |> should.equal([])
+}
+
+pub fn union_fields_have_names_of_their_own_test() {
+  // A property keeps its name, and a component called like an imported
+  // module gets an underscore.
+  generated(
+    spec(
+      no_paths,
+      "components:
+  schemas:
+    Option:
+      oneOf:
+        - $ref: '#/components/schemas/Item'
+    Item:
+      type: object
+      properties:
+        name: { type: string }
+    Choice:
+      allOf:
+        - type: object
+          required: [one_of]
+          properties:
+            one_of: { type: string }
+        - oneOf:
+            - $ref: '#/components/schemas/Item'
+        - oneOf:
+            - $ref: '#/components/schemas/Item'
+        - $ref: '#/components/schemas/Option'
+",
+    ),
+    "types.gleam",
+  )
+  |> string.contains(
+    "  Choice(one_of: String, one_of_2: ChoicePart1, one_of_3: ChoicePart2, option_: Option)",
+  )
+  |> should.be_true()
+}
+
+pub fn closed_allof_accepts_the_keys_of_its_union_test() {
+  generated(
+    spec(
+      no_paths,
+      "components:
+  schemas:
+    Closed:
+      allOf:
+        - type: object
+          required: [id]
+          additionalProperties: false
+          properties:
+            id: { type: string }
+        - oneOf:
+            - type: object
+              properties:
+                id: { type: string }
+                size: { type: integer }
+            - type: object
+              properties:
+                color: { type: string }
+",
+    ),
+    "decode.gleam",
+  )
+  |> string.contains(
+    "let extra_props = dict.drop(all_props, [\"id\", \"color\", \"size\"])",
+  )
+  |> should.be_true()
+}
+
+pub fn repeated_keys_are_dropped_only_when_two_parts_can_have_them_test() {
+  let object = fn(property, rest) {
+    "{type: object, properties: {"
+    <> property
+    <> ": {type: string}}"
+    <> rest
+    <> "}"
+  }
+  let open = ", additionalProperties: true"
+  let drops_repeated_keys = fn(members: List(String)) {
+    generated(
+      spec(
+        no_paths,
+        "components:\n  schemas:\n    Main: {allOf: ["
+          <> string.join(members, ", ")
+          <> "]}\n",
+      ),
+      "encode.gleam",
+    )
+    |> string.contains("|> dict.from_list |> dict.to_list")
+  }
+  let one_of = fn(variant) { "{oneOf: [" <> variant <> "]}" }
+  let any_of = fn(left, right) { "{anyOf: [" <> left <> ", " <> right <> "]}" }
+  let base = object("a", "")
+  [
+    [base, one_of(object("b", ""))],
+    [base, one_of(object("a", ""))],
+    // The keys of the allOf that an open variant copies are filtered out.
+    [base, one_of(object("b", open))],
+    [object("a", open), one_of(object("b", ""))],
+    [object("a", open), one_of(object("b", open))],
+    [base, one_of(object("b", "")), one_of(object("c", ""))],
+    [base, one_of(object("b", "")), one_of(object("b", ""))],
+    [base, one_of(object("b", open)), one_of(object("c", ""))],
+    [base, one_of(object("b", "")), one_of(object("c", open))],
+    [base, any_of(object("b", ""), object("c", ""))],
+    [base, any_of(object("b", ""), object("b", ""))],
+  ]
+  |> list.map(drops_repeated_keys)
+  |> should.equal([
+    False, True, False, False, True, False, True, True, True, False, True,
+  ])
+}
+
+pub fn union_with_a_variant_that_wraps_a_scalar_keeps_its_field_test() {
+  generated(
+    spec(
+      no_paths,
+      "components:
+  schemas:
+    Named:
+      allOf: [{ type: string }]
+    Main:
+      allOf:
+        - type: object
+          required: [id]
+          properties:
+            id: { type: string }
+        - oneOf:
+            - $ref: '#/components/schemas/Named'
+",
+    ),
+    "types.gleam",
+  )
+  |> string.contains("  Main(id: String, one_of: MainPart1)")
+  |> should.be_true()
+}
