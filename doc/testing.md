@@ -53,13 +53,13 @@ The atago suites in `e2e/` run the escript: `init`, `generate`, `validate`, the 
 
 `gleam run -m metamon/mutation -- run` changes one operator, `!` or boolean literal in a module under `src/` at a time and runs `gleam test --target erlang` on each change; `gleam run -m metamon/mutation -- gate` then fails on a survivor that `doc/mutation/baseline.json` does not list, and `gleam run -m metamon/mutation -- baseline` records a full run as the baseline. `.github/workflows/mutation.yml` mutates the modules a pull request or push changes and runs the gate; the weekly run mutates every module in two parts. `just mutation` and `just mutation-record` run the same steps locally.
 
-The baseline comes from a full run on CI (2026-11-29, run 46259964225), with the rows of `codegen/client` and `codegen/guards` taken from a local run after more tests were added for them. The rows of the 44 modules changed in the refactoring of 2026-12-23 come from the pull request job (run 51222422305). The first baseline (run 46076687779) counted 105 mutants as killed that were alive: metamon runs the suite in several copies of the project at once, and the tests then shared scratch files under `/tmp`, so a copy failed when a neighbour deleted or rewrote its files. Tests keep scratch files under `build/test-scratch` for that reason. To record a new one, download the `mutation-results` artifact of a weekly run to `build/mutation/results.json` and run `just mutation-record`, which also rewrites the table below. `just mutation` runs every module locally; a loaded machine can time out tests that pass on CI, so record the baseline from a CI run.
+The baseline comes from a full run on CI (2026-11-29, run 46259964225), with the rows of `codegen/client` and `codegen/guards` taken from a local run after more tests were added for them. The rows of the 44 modules changed in the refactoring of 2026-12-23 come from the pull request job (run 51222422305), except for the ten that changed for unions inside an allOf, which were run locally the same day. The first baseline (run 46076687779) counted 105 mutants as killed that were alive: metamon runs the suite in several copies of the project at once, and the tests then shared scratch files under `/tmp`, so a copy failed when a neighbour deleted or rewrote its files. Tests keep scratch files under `build/test-scratch` for that reason. To record a new one, download the `mutation-results` artifact of a weekly run to `build/mutation/results.json` and run `just mutation-record`, which also rewrites the table below. `just mutation` runs every module locally; a loaded machine can time out tests that pass on CI, so record the baseline from a CI run.
 
 ### Survivors that no test can kill
 
 These survivors were reviewed one by one and stay in the baseline, because no input can tell the mutant from the original. The other survivors in the baseline have not been reviewed yet.
 
-- Indentation of the generated code: `client_request.gleam` lines 185, 188, 626, 627, 629, 636, 637, 638, 675, 677, 684, 685, 700, 715 and 755, and `encoders.gleam` 722 change the indent width passed to the string builder. Gleam ignores indentation, and `oaspec generate` runs `gleam format` on its output.
+- Indentation of the generated code: `client_request.gleam` lines 185, 188, 626, 627, 629, 636, 637, 638, 675, 677, 684, 685, 700, 715 and 755, and `encoders.gleam` 946 change the indent width passed to the string builder. Gleam ignores indentation, and `oaspec generate` runs `gleam format` on its output.
 - The `Ref` arm of a `RefOr` in a resolved spec: `ir_build.gleam` 299. `resolve` turns every `RefOr` into a `Value` before code generation.
 - A `$ref` that does not resolve: `client_ir.gleam` 365 and `schema_utils.gleam` 365. `validate` rejects a spec with such a `$ref` before the code is generated.
 - Inline schemas that `hoist` has already moved to components: `schema_utils.gleam` 300 (an inline `oneOf` branch) and `router_ir.gleam` 293 (an inline object or `allOf` body).
@@ -72,13 +72,15 @@ These survivors were reviewed one by one and stay in the baseline, because no in
 |---|---:|---:|---:|---:|
 | `oaspec/config` | 3 | 1 | 0 | 75.0% |
 | `oaspec/internal/cli` | 25 | 7 | 0 | 78.1% |
+| `oaspec/internal/codegen/allof_merge` | 7 | 0 | 0 | 100.0% |
+| `oaspec/internal/codegen/allof_union` | 16 | 0 | 0 | 100.0% |
 | `oaspec/internal/codegen/client` | 6 | 0 | 0 | 100.0% |
 | `oaspec/internal/codegen/client_ir` | 77 | 4 | 0 | 95.1% |
 | `oaspec/internal/codegen/client_request` | 10 | 15 | 0 | 40.0% |
 | `oaspec/internal/codegen/codec_helpers` | 4 | 0 | 0 | 100.0% |
 | `oaspec/internal/codegen/context` | 2 | 2 | 0 | 50.0% |
-| `oaspec/internal/codegen/decoders` | 4 | 0 | 0 | 100.0% |
-| `oaspec/internal/codegen/encoders` | 15 | 1 | 0 | 93.8% |
+| `oaspec/internal/codegen/decoders` | 8 | 0 | 0 | 100.0% |
+| `oaspec/internal/codegen/encoders` | 25 | 1 | 0 | 96.2% |
 | `oaspec/internal/codegen/guards` | 25 | 2 | 0 | 92.6% |
 | `oaspec/internal/codegen/import_analysis` | 13 | 0 | 0 | 100.0% |
 | `oaspec/internal/codegen/ir_build` | 10 | 1 | 0 | 90.9% |
@@ -109,5 +111,5 @@ These survivors were reviewed one by one and stay in the baseline, because no in
 | `oaspec/internal/util/http` | 13 | 0 | 0 | 100.0% |
 | `oaspec/internal/util/naming` | 6 | 1 | 0 | 85.7% |
 | `oaspec/transport` | 16 | 0 | 0 | 100.0% |
-| all | 521 | 79 | 0 | 86.8% |
+| all | 558 | 79 | 0 | 87.6% |
 <!-- mutation:end -->
