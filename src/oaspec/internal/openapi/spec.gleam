@@ -22,6 +22,14 @@ pub fn unwrap_ref(ref_or: RefOr(a)) -> a {
   }
 }
 
+/// The inline value; `Error(Nil)` for a `$ref`.
+pub fn value(ref_or: RefOr(a)) -> Result(a, Nil) {
+  case ref_or {
+    Value(value) -> Ok(value)
+    Ref(_) -> Error(Nil)
+  }
+}
+
 /// Extract the schema from a parameter's payload, if it uses schema encoding.
 pub fn parameter_schema(param: Parameter(stage)) -> Option(SchemaRef) {
   case param.payload {

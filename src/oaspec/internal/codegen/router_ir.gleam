@@ -12,7 +12,7 @@ import oaspec/internal/codegen/server_request_decode as decode_helpers
 import oaspec/internal/openapi/spec
 import oaspec/internal/util/content_type
 import oaspec/internal/util/naming
-import oaspec/openapi.{type Resolved, Inline, Reference, Value}
+import oaspec/openapi.{type Resolved, Inline, Reference}
 
 /// Structured requirements for router generation.
 pub type RouterRequirements {
@@ -50,7 +50,7 @@ pub fn analyze(ctx: Context) -> RouterRequirements {
     list.map(context.operations(ctx), fn(entry) { entry.operation })
   let params =
     list.flat_map(operations, fn(operation) {
-      list.filter_map(operation.parameters, resolved_value)
+      list.filter_map(operation.parameters, spec.value)
     })
   let any_param = fn(check) { list.any(params, check) }
   let has_param_in = fn(location) {
@@ -59,11 +59,11 @@ pub fn analyze(ctx: Context) -> RouterRequirements {
   let bodies =
     list.filter_map(operations, fn(operation) {
       option.to_result(operation.request_body, Nil)
-      |> result.try(resolved_value)
+      |> result.try(spec.value)
     })
   let responses =
     list.flat_map(operations, fn(operation) {
-      dict.values(operation.responses) |> list.filter_map(resolved_value)
+      dict.values(operation.responses) |> list.filter_map(spec.value)
     })
   let header_specs =
     list.flat_map(responses, fn(response) {
@@ -240,13 +240,6 @@ pub fn analyze(ctx: Context) -> RouterRequirements {
     needs_guards: context.config(ctx).validate
       && list.any(bodies, body_needs_guard_validation(_, ctx)),
   )
-}
-
-fn resolved_value(ref_or: openapi.RefOr(a)) -> Result(a, Nil) {
-  case ref_or {
-    Value(value) -> Ok(value)
-    openapi.Ref(_) -> Error(Nil)
-  }
 }
 
 /// Render the final import list from structured requirements.

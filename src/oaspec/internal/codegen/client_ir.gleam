@@ -10,7 +10,7 @@ import oaspec/internal/codegen/operation_ir
 import oaspec/internal/codegen/schema_utils
 import oaspec/internal/openapi/spec
 import oaspec/internal/util/content_type
-import oaspec/openapi.{type Resolved, Inline, Value}
+import oaspec/openapi.{type Resolved, Inline}
 
 /// Structured import / helper requirements for client generation.
 pub type ClientRequirements {
@@ -39,7 +39,7 @@ pub fn analyze(ctx: Context) -> ClientRequirements {
   let operations = list.map(analyzed, fn(entry) { entry.operation })
   let params =
     list.flat_map(operations, fn(operation) {
-      list.filter_map(operation.parameters, resolved_value)
+      list.filter_map(operation.parameters, spec.value)
     })
   let has_param_in = fn(location) {
     list.any(params, fn(param) { param.in_ == location })
@@ -47,7 +47,7 @@ pub fn analyze(ctx: Context) -> ClientRequirements {
   let bodies =
     list.filter_map(operations, fn(operation) {
       option.to_result(operation.request_body, Nil)
-      |> result.try(resolved_value)
+      |> result.try(spec.value)
     })
   let bodies_of = fn(name) {
     list.filter_map(bodies, fn(body) { dict.get(body.content, name) })
@@ -56,7 +56,7 @@ pub fn analyze(ctx: Context) -> ClientRequirements {
   let multiparts = bodies_of("multipart/form-data")
   let responses =
     list.flat_map(operations, fn(operation) {
-      dict.values(operation.responses) |> list.filter_map(resolved_value)
+      dict.values(operation.responses) |> list.filter_map(spec.value)
     })
   let headers =
     list.flat_map(responses, fn(response) { dict.values(response.headers) })
@@ -224,13 +224,6 @@ pub fn analyze(ctx: Context) -> ClientRequirements {
       result.is_ok(body_validator(body, ctx))
     }),
   )
-}
-
-fn resolved_value(ref_or: openapi.RefOr(a)) -> Result(a, Nil) {
-  case ref_or {
-    Value(value) -> Ok(value)
-    openapi.Ref(_) -> Error(Nil)
-  }
 }
 
 /// The component schema whose validator the client runs on the body before

@@ -19,6 +19,7 @@ import oaspec/internal/codegen/ir.{
 import oaspec/internal/codegen/schema_dispatch
 import oaspec/internal/codegen/schema_utils
 import oaspec/internal/openapi/dedup
+import oaspec/internal/openapi/spec
 import oaspec/internal/util/content_type
 import oaspec/internal/util/http
 import oaspec/internal/util/naming
@@ -88,7 +89,7 @@ fn request_type_decl(
   case operation.parameters, operation.request_body {
     [], None -> Error(Nil)
     _, _ -> {
-      let parameters = list.filter_map(operation.parameters, resolved_value)
+      let parameters = list.filter_map(operation.parameters, spec.value)
       let parameter_fields =
         list.map2(
           parameters,
@@ -107,13 +108,6 @@ fn request_type_decl(
         ),
       ))
     }
-  }
-}
-
-fn resolved_value(ref_or: openapi.RefOr(a)) -> Result(a, Nil) {
-  case ref_or {
-    Value(value) -> Ok(value)
-    Ref(_) -> Error(Nil)
   }
 }
 
@@ -246,7 +240,7 @@ fn response_header_records(
   http.sort_response_entries(dict.to_list(operation.responses))
   |> list.filter_map(fn(entry) {
     let #(status_code, ref_or) = entry
-    use response <- result.try(resolved_value(ref_or))
+    use response <- result.try(spec.value(ref_or))
     case schema_utils.sorted_entries(response.headers) {
       [] -> Error(Nil)
       headers -> {
@@ -349,7 +343,7 @@ fn response_type_decl(
       let variants =
         list.filter_map(responses, fn(entry) {
           let #(status_code, ref_or) = entry
-          resolved_value(ref_or)
+          spec.value(ref_or)
           |> result.map(response_variant(type_name, op_id, status_code, _))
         })
       Ok(ir.declaration(

@@ -54,7 +54,13 @@ fn reaches(
   }
 }
 
-fn allof_members(schema_obj: SchemaObject) -> List(SchemaRef) {
+/// `reaches` through allOf members only.
+fn reaches_through_allof(
+  schema_ref: SchemaRef,
+  ctx: Context,
+  leaf: fn(SchemaObject) -> Bool,
+) -> Bool {
+  use schema_obj <- reaches(schema_ref, ctx, set.new(), leaf)
   case schema_obj {
     AllOfSchema(schemas:, ..) -> schemas
     _ -> []
@@ -66,19 +72,12 @@ pub fn schema_has_additional_properties(
   schema_ref: SchemaRef,
   ctx: Context,
 ) -> Bool {
-  reaches(
-    schema_ref,
-    ctx,
-    set.new(),
-    fn(schema_obj) {
-      case schema_obj {
-        ObjectSchema(additional_properties: Typed(_), ..) -> True
-        ObjectSchema(additional_properties: Untyped, ..) -> True
-        _ -> False
-      }
-    },
-    allof_members,
-  )
+  use schema_obj <- reaches_through_allof(schema_ref, ctx)
+  case schema_obj {
+    ObjectSchema(additional_properties: Typed(_), ..)
+    | ObjectSchema(additional_properties: Untyped, ..) -> True
+    _ -> False
+  }
 }
 
 /// Check if a schema has `additionalProperties: false` (needs Dict for the
@@ -88,18 +87,11 @@ pub fn schema_has_forbidden_additional_properties(
   schema_ref: SchemaRef,
   ctx: Context,
 ) -> Bool {
-  reaches(
-    schema_ref,
-    ctx,
-    set.new(),
-    fn(schema_obj) {
-      case schema_obj {
-        ObjectSchema(additional_properties: Forbidden, ..) -> True
-        _ -> False
-      }
-    },
-    allof_members,
-  )
+  use schema_obj <- reaches_through_allof(schema_ref, ctx)
+  case schema_obj {
+    ObjectSchema(additional_properties: Forbidden, ..) -> True
+    _ -> False
+  }
 }
 
 /// Check if a schema is — or transitively contains — a `oneOf` with at least
@@ -144,40 +136,24 @@ pub fn schema_has_untyped_additional_properties(
   schema_ref: SchemaRef,
   ctx: Context,
 ) -> Bool {
-  reaches(
-    schema_ref,
-    ctx,
-    set.new(),
-    fn(schema_obj) {
-      case schema_obj {
-        ObjectSchema(additional_properties: Untyped, ..) -> True
-        _ -> False
-      }
-    },
-    allof_members,
-  )
+  use schema_obj <- reaches_through_allof(schema_ref, ctx)
+  case schema_obj {
+    ObjectSchema(additional_properties: Untyped, ..) -> True
+    _ -> False
+  }
 }
 
 /// Check if a schema has any optional or nullable fields that would need Option.
 pub fn schema_has_optional_fields(schema_ref: SchemaRef, ctx: Context) -> Bool {
-  reaches(
-    schema_ref,
-    ctx,
-    set.new(),
-    fn(schema_obj) {
-      case schema_obj {
-        ObjectSchema(properties:, required:, ..) ->
-          dict.to_list(properties)
-          |> list.any(fn(entry) {
-            let #(prop_name, prop_ref) = entry
-            !list.contains(required, prop_name)
-            || schema_ref_is_nullable(prop_ref, ctx)
-          })
-        _ -> False
-      }
-    },
-    allof_members,
-  )
+  use schema_obj <- reaches_through_allof(schema_ref, ctx)
+  case schema_obj {
+    ObjectSchema(properties:, required:, ..) ->
+      list.any(dict.to_list(properties), fn(property) {
+        !list.contains(required, property.0)
+        || schema_ref_is_nullable(property.1, ctx)
+      })
+    _ -> False
+  }
 }
 
 /// Detect a property that is fully determined by the
