@@ -191,13 +191,9 @@ pub fn resolve_paths(
   files: List(GeneratedFile),
   cfg: config.Config,
 ) -> List(#(String, String)) {
-  files
-  |> list.filter(fn(f) { f.write_mode != context.SkipIfExists })
-  |> placements(cfg)
-  |> list.flat_map(fn(placement) {
-    let #(dir, dir_files) = placement
-    list.map(dir_files, fn(f) { #(dir <> "/" <> f.path, f.content) })
-  })
+  list.filter(files, fn(file) { file.write_mode != context.SkipIfExists })
+  |> place(cfg)
+  |> list.map(fn(entry) { #(entry.0, { entry.1 }.content) })
 }
 
 /// Every file path the generator would write for the given config — including
@@ -211,11 +207,7 @@ pub fn expected_paths(
   files: List(GeneratedFile),
   cfg: config.Config,
 ) -> List(String) {
-  placements(files, cfg)
-  |> list.flat_map(fn(placement) {
-    let #(dir, dir_files) = placement
-    list.map(dir_files, fn(f) { dir <> "/" <> f.path })
-  })
+  place(files, cfg) |> list.map(fn(entry) { entry.0 })
 }
 
 /// Return the output directories that would be written to for the given config.
@@ -240,29 +232,28 @@ pub fn owned_dirs(
   cfg: config.Config,
 ) -> List(String) {
   let sub_dirs = fn(target) {
-    files
-    |> list.filter(fn(f) { f.target == target })
-    |> list.filter_map(fn(f) { parent_dir(f.path) })
+    list.filter(files, fn(file) { file.target == target })
+    |> list.filter_map(fn(file) { parent_dir(file.path) })
     |> list.unique
   }
-  let server_sub_dirs = case cfg.handler_layout {
-    config.PerOperation ->
-      list.unique(["handlers", ..sub_dirs(context.ServerTarget)])
-    config.SingleFile -> sub_dirs(context.ServerTarget)
+  let server_dirs = fn() {
+    case cfg.handler_layout {
+      config.PerOperation ->
+        list.unique(["handlers", ..sub_dirs(context.ServerTarget)])
+      config.SingleFile -> sub_dirs(context.ServerTarget)
+    }
+    |> list.map(fn(dir) { cfg.output_server <> "/" <> dir })
   }
-  let server_dirs = case cfg.mode {
-    Server | Both ->
-      list.map(server_sub_dirs, fn(d) { cfg.output_server <> "/" <> d })
-    Client -> []
+  let client_dirs = fn() {
+    sub_dirs(context.ClientTarget)
+    |> list.map(fn(dir) { cfg.output_client <> "/" <> dir })
   }
-  let client_dirs = case cfg.mode {
-    Client | Both ->
-      list.map(sub_dirs(context.ClientTarget), fn(d) {
-        cfg.output_client <> "/" <> d
-      })
-    Server -> []
+  let sub_dirs = case cfg.mode {
+    Server -> server_dirs()
+    Client -> client_dirs()
+    Both -> list.append(server_dirs(), client_dirs())
   }
-  list.flatten([output_dirs(cfg), server_dirs, client_dirs])
+  list.append(output_dirs(cfg), sub_dirs)
 }
 
 /// Convert a write error to a human-readable string.

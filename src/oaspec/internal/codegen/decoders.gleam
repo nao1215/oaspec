@@ -895,7 +895,7 @@ fn decoder_for_array_items(
 /// or otherwise spelled siblings (e.g. `<base>-list`) are caught
 /// alongside the literal `<base>List` form.
 fn synthetic_list_suffix_for(base: String, ctx: Context) -> String {
-  naming.synthetic_list_suffix_with_set(base, context.component_type_names(ctx))
+  naming.synthetic_list_suffix(base, context.component_type_names(ctx))
 }
 
 /// Add a doc comment if description is present.

@@ -104,24 +104,7 @@ pub fn to_pascal_case(input: String) -> String {
   |> split_words(re)
   |> list.map(capitalize)
   |> string.join("")
-  |> ensure_letter_start_pascal
-}
-
-/// Pascal-case equivalent of `ensure_letter_start`: digit-led
-/// results get an `N` prefix (instead of `n_`) so the result still
-/// reads as a single PascalCase token (`404` → `N404`, not
-/// `n_404` which would round-trip incorrectly through the snake/
-/// pascal converters).
-fn ensure_letter_start_pascal(input: String) -> String {
-  case string.pop_grapheme(input) {
-    Ok(#(first, _rest)) ->
-      case is_digit(first) {
-        True -> "N" <> input
-        False -> input
-      }
-    // nolint: thrown_away_error -- pop_grapheme only fails on empty input; passing it through unchanged is correct here
-    Error(_) -> input
-  }
+  |> prefix_digit("N")
 }
 
 /// Convert a string to snake_case for Gleam function/variable names.
@@ -156,7 +139,7 @@ pub fn to_snake_case(input: String) -> String {
     |> split_words(re)
     |> list.map(string.lowercase)
     |> string.join("_")
-    |> ensure_letter_start
+    |> prefix_digit("n_")
   escape_keyword(result)
 }
 
@@ -171,12 +154,11 @@ pub fn to_snake_case(input: String) -> String {
 /// schema's natural decoder name and shifts the synthetic one,
 /// since the user does not own upstream specs like Kubernetes /
 /// Stripe and cannot rename.
-/// Like `synthetic_list_suffix`, but compares in the Gleam-mapped
-/// `<Schema>List` namespace via the precomputed component-type-names
-/// set on the `Context`. Catches dashed / otherwise-spelled siblings
-/// (e.g. `<base>-list`) that the raw-schema-name form misses, and
-/// avoids rebuilding the mapped list per call.
-pub fn synthetic_list_suffix_with_set(
+///
+/// Compares in the Gleam-mapped `<Schema>List` namespace via the
+/// precomputed component-type-names set on the `Context`, so dashed /
+/// otherwise-spelled siblings (e.g. `<base>-list`) are caught too.
+pub fn synthetic_list_suffix(
   base_name: String,
   component_type_names: dict.Dict(String, Nil),
 ) -> String {
@@ -305,20 +287,18 @@ fn rewrite_leading_signs(input: String) -> String {
   }
 }
 
-/// Prepend `n_` if the first grapheme is a digit, so a numeric-led
+/// Prepend `prefix` if the first grapheme is a digit, so a numeric-led
 /// result (`404`, `1_2` from a deduped `+1`/`-1`) becomes a valid
-/// Gleam identifier (`n_404`, `n_1_2`). Empty strings are left
-/// alone — that path is impossible from `to_snake_case` after
-/// non-empty input, but the guard keeps the helper composable.
-fn ensure_letter_start(input: String) -> String {
-  case string.pop_grapheme(input) {
-    Ok(#(first, _rest)) ->
+/// Gleam identifier (`n_404`, `n_1_2`). PascalCase names take `N` instead of
+/// `n_`, so the result still reads as a single token (`N404`).
+fn prefix_digit(input: String, prefix: String) -> String {
+  case string.first(input) {
+    Ok(first) ->
       case is_digit(first) {
-        True -> "n_" <> input
+        True -> prefix <> input
         False -> input
       }
-    // nolint: thrown_away_error -- pop_grapheme only fails on empty input; passing it through unchanged is correct here
-    Error(_) -> input
+    Error(Nil) -> input
   }
 }
 

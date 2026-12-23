@@ -1,9 +1,9 @@
 //// Rules over `oaspec/config.Config` that the CLI applies after loading a
 //// config, kept out of the public config module.
 
+import gleam/bool
 import gleam/list
 import gleam/option.{type Option, None, Some}
-import gleam/result
 import gleam/string
 import oaspec/config.{
   type Config, type ConfigError, type GenerateMode, type Include, Both, Client,
@@ -72,68 +72,50 @@ pub fn with_output(config: Config, output: Option(String)) -> Config {
 pub fn validate_output_package_match(
   config: Config,
 ) -> Result(Nil, ConfigError) {
-  let pkg = package_segments(config.package)
-  case pkg {
-    // Empty package would make the rule vacuously true; bail out
-    // explicitly so a stray `package: ""` does not silently disable
-    // the validation.
-    [] -> Ok(Nil)
-    _ ->
-      case config.mode {
-        Server | Both ->
-          validate_path_tail_matches_package(
-            "output.server",
-            config.output_server,
-            pkg,
-            False,
-          )
-        Client -> Ok(Nil)
-      }
-      |> result.try(fn(_) {
-        case config.mode {
-          Client | Both ->
-            validate_path_tail_matches_package(
-              "output.client",
-              config.output_client,
-              pkg,
-              True,
-            )
-          Server -> Ok(Nil)
-        }
-      })
+  let package = package_segments(config.package)
+  // Empty package would make the rule vacuously true; bail out
+  // explicitly so a stray `package: ""` does not silently disable
+  // the validation.
+  use <- bool.guard(package == [], Ok(Nil))
+  use output <- list.try_each(outputs(config))
+  validate_path_tail_matches_package(output, package)
+}
+
+/// An output directory of the config, with the key that sets it.
+type Output {
+  Output(field: String, path: String, allow_client_suffix: Bool)
+}
+
+/// The output directories the config's mode writes to.
+fn outputs(config: Config) -> List(Output) {
+  let server = Output("output.server", config.output_server, False)
+  let client = Output("output.client", config.output_client, True)
+  case config.mode {
+    Server -> [server]
+    Client -> [client]
+    Both -> [server, client]
   }
 }
 
 fn validate_path_tail_matches_package(
-  field: String,
-  path: String,
-  pkg: List(String),
-  allow_client_suffix: Bool,
+  output: Output,
+  package: List(String),
 ) -> Result(Nil, ConfigError) {
-  let tail = last_n(path_segments(path), list.length(pkg))
-  let pkg_with_suffix = suffix_last_segment(pkg, "_client")
-  case tail == pkg, allow_client_suffix && tail == pkg_with_suffix {
-    True, _ | _, True -> Ok(Nil)
-    False, False ->
-      Error(
-        InvalidValue(field: field, detail: case allow_client_suffix {
-          True ->
-            "Output path tail '"
-            <> string.join(tail, "/")
-            <> "' must match package '"
-            <> string.join(pkg, "/")
-            <> "' or '"
-            <> string.join(pkg_with_suffix, "/")
-            <> "'"
-          False ->
-            "Output path tail '"
-            <> string.join(tail, "/")
-            <> "' must match package '"
-            <> string.join(pkg, "/")
-            <> "'"
-        }),
-      )
+  let tail = last_n(path_segments(output.path), list.length(package))
+  let allowed = case output.allow_client_suffix {
+    True -> [package, suffix_last_segment(package, "_client")]
+    False -> [package]
   }
+  use <- bool.guard(list.contains(allowed, tail), Ok(Nil))
+  let names =
+    list.map(allowed, fn(segments) { "'" <> string.join(segments, "/") <> "'" })
+  Error(InvalidValue(
+    field: output.field,
+    detail: "Output path tail '"
+      <> string.join(tail, "/")
+      <> "' must match package "
+      <> string.join(names, " or "),
+  ))
 }
 
 /// Split a package name into its slash-separated segments. Empty
@@ -201,30 +183,12 @@ fn suffix_last_segment(segments: List(String), suffix: String) -> List(String) {
 /// `[pkg, src, foo]` (last is `foo` and `src` appears earlier → bad).
 pub fn validate_output_dir_layout(config: Config) -> Result(Nil, ConfigError) {
   let segment_count = list.length(package_segments(config.package))
-  case segment_count {
-    // Empty package: nothing to peel; skip the layout rule entirely.
-    0 -> Ok(Nil)
-    _ ->
-      case config.mode {
-        Server | Both ->
-          case path_has_misplaced_src(config.output_server, segment_count) {
-            False -> Ok(Nil)
-            True ->
-              Error(misplaced_src_error("output.server", config.output_server))
-          }
-        Client -> Ok(Nil)
-      }
-      |> result.try(fn(_) {
-        case config.mode {
-          Client | Both ->
-            case path_has_misplaced_src(config.output_client, segment_count) {
-              False -> Ok(Nil)
-              True ->
-                Error(misplaced_src_error("output.client", config.output_client))
-            }
-          Server -> Ok(Nil)
-        }
-      })
+  // Empty package: nothing to peel; skip the layout rule entirely.
+  use <- bool.guard(segment_count == 0, Ok(Nil))
+  use output <- list.try_each(outputs(config))
+  case path_has_misplaced_src(output.path, segment_count) {
+    False -> Ok(Nil)
+    True -> Error(misplaced_src_error(output.field, output.path))
   }
 }
 
