@@ -3849,6 +3849,9 @@ pub fn content_type_from_string_case() {
   content_type.from_string("application/octet-stream")
   |> should.equal(content_type.ApplicationOctetStream)
 
+  content_type.from_string("image/png")
+  |> should.equal(content_type.UnsupportedContentType("image/png"))
+
   // application/x-ndjson aliases to TextPlain (issue #261)
   content_type.from_string("application/x-ndjson")
   |> should.equal(content_type.TextPlain)
@@ -3972,26 +3975,6 @@ pub fn content_type_text_x_markdown_is_supported_request_case() {
   |> should.be_true()
 }
 
-pub fn content_type_to_string_case() {
-  content_type.to_string(content_type.ApplicationJson)
-  |> should.equal("application/json")
-
-  content_type.to_string(content_type.TextPlain)
-  |> should.equal("text/plain")
-
-  content_type.to_string(content_type.MultipartFormData)
-  |> should.equal("multipart/form-data")
-
-  content_type.to_string(content_type.FormUrlEncoded)
-  |> should.equal("application/x-www-form-urlencoded")
-
-  content_type.to_string(content_type.ApplicationXml)
-  |> should.equal("application/xml")
-
-  content_type.to_string(content_type.ApplicationOctetStream)
-  |> should.equal("application/octet-stream")
-}
-
 pub fn content_type_is_supported_request_case() {
   content_type.is_supported_request(content_type.ApplicationJson)
   |> should.be_true()
@@ -4021,24 +4004,6 @@ pub fn content_type_is_supported_response_case() {
 
   content_type.is_supported_response(content_type.MultipartFormData)
   |> should.be_false()
-}
-
-pub fn content_type_roundtrip_case() {
-  content_type.from_string("application/json")
-  |> content_type.to_string()
-  |> should.equal("application/json")
-
-  content_type.from_string("text/plain")
-  |> content_type.to_string()
-  |> should.equal("text/plain")
-
-  content_type.from_string("multipart/form-data")
-  |> content_type.to_string()
-  |> should.equal("multipart/form-data")
-
-  content_type.from_string("image/png")
-  |> content_type.to_string()
-  |> should.equal("image/png")
 }
 
 pub fn parse_accepts_oauth2_scheme_case() {
@@ -8995,8 +8960,6 @@ pub fn wildcard_content_type_passes_validation_case() {
 pub fn wildcard_content_type_classified_as_supported_case() {
   content_type.from_string("*/*")
   |> should.equal(content_type.Wildcard)
-  content_type.to_string(content_type.Wildcard)
-  |> should.equal("*/*")
   content_type.is_supported_request(content_type.Wildcard)
   |> should.be_true()
   content_type.is_supported_response(content_type.Wildcard)
@@ -9829,21 +9792,26 @@ pub fn schema_dispatch_primitive_types_case() {
   |> should.equal("Int")
 }
 
-/// schema_dispatch.to_string_expr must produce correct conversion expressions.
+/// schema_dispatch.schema_ref_to_string_expr must produce correct conversion expressions.
 pub fn schema_dispatch_to_string_expr_case() {
-  schema_dispatch.to_string_expr(
-    openapi.IntegerSchema(
-      metadata: schema.default_metadata(),
-      format: None,
-      minimum: None,
-      maximum: None,
-      exclusive_minimum: None,
-      exclusive_maximum: None,
-      multiple_of: None,
-    ),
-    "x",
-  )
+  to_string_expr(openapi.IntegerSchema(
+    metadata: schema.default_metadata(),
+    format: None,
+    minimum: None,
+    maximum: None,
+    exclusive_minimum: None,
+    exclusive_maximum: None,
+    multiple_of: None,
+  ))
   |> should.equal("int.to_string(x)")
+}
+
+fn to_string_expr(schema_obj: openapi.SchemaObject) -> String {
+  schema_dispatch.schema_ref_to_string_expr(
+    openapi.Inline(schema_obj),
+    "x",
+    make_ctx("test/fixtures/petstore.yaml"),
+  )
 }
 
 // --- Gleam Code IR tests ---
@@ -11535,19 +11503,21 @@ paths:
 
 pub fn filter_by_mode_drops_server_errors_for_client_case() {
   let issues = [
-    diagnostic.validation(
-      path: "x",
-      detail: "server-only",
-      severity: openapi.SeverityError,
+    openapi.Diagnostic(
+      ..diagnostic.validation_error_both(
+        path: "x",
+        detail: "server-only",
+        hint: None,
+      ),
       target: openapi.TargetServer,
-      hint: None,
     ),
-    diagnostic.validation(
-      path: "y",
-      detail: "shared",
-      severity: openapi.SeverityError,
+    openapi.Diagnostic(
+      ..diagnostic.validation_error_both(
+        path: "y",
+        detail: "shared",
+        hint: None,
+      ),
       target: openapi.TargetBoth,
-      hint: None,
     ),
   ]
   let filtered = diagnostic.filter_by_mode(issues, config.Client)
@@ -11557,19 +11527,21 @@ pub fn filter_by_mode_drops_server_errors_for_client_case() {
 
 pub fn filter_by_mode_drops_client_errors_for_server_case() {
   let issues = [
-    diagnostic.validation(
-      path: "x",
-      detail: "client-only",
-      severity: openapi.SeverityError,
+    openapi.Diagnostic(
+      ..diagnostic.validation_error_both(
+        path: "x",
+        detail: "client-only",
+        hint: None,
+      ),
       target: openapi.TargetClient,
-      hint: None,
     ),
-    diagnostic.validation(
-      path: "y",
-      detail: "shared",
-      severity: openapi.SeverityError,
+    openapi.Diagnostic(
+      ..diagnostic.validation_error_both(
+        path: "y",
+        detail: "shared",
+        hint: None,
+      ),
       target: openapi.TargetBoth,
-      hint: None,
     ),
   ]
   let filtered = diagnostic.filter_by_mode(issues, config.Server)
@@ -11579,26 +11551,29 @@ pub fn filter_by_mode_drops_client_errors_for_server_case() {
 
 pub fn filter_by_mode_keeps_all_errors_for_both_case() {
   let issues = [
-    diagnostic.validation(
-      path: "x",
-      detail: "client-only",
-      severity: openapi.SeverityError,
+    openapi.Diagnostic(
+      ..diagnostic.validation_error_both(
+        path: "x",
+        detail: "client-only",
+        hint: None,
+      ),
       target: openapi.TargetClient,
-      hint: None,
     ),
-    diagnostic.validation(
-      path: "y",
-      detail: "server-only",
-      severity: openapi.SeverityError,
+    openapi.Diagnostic(
+      ..diagnostic.validation_error_both(
+        path: "y",
+        detail: "server-only",
+        hint: None,
+      ),
       target: openapi.TargetServer,
-      hint: None,
     ),
-    diagnostic.validation(
-      path: "z",
-      detail: "shared",
-      severity: openapi.SeverityError,
+    openapi.Diagnostic(
+      ..diagnostic.validation_error_both(
+        path: "z",
+        detail: "shared",
+        hint: None,
+      ),
       target: openapi.TargetBoth,
-      hint: None,
     ),
   ]
   let filtered = diagnostic.filter_by_mode(issues, config.Both)

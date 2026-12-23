@@ -60,23 +60,73 @@ pub fn naming_capitalize_all_lower_test() {
 // client_response tests
 // ===================================================================
 
+/// The expression the client decodes a JSON response of this schema with.
+fn response_decode_expr(
+  schema_ref: openapi.SchemaRef,
+  op_id: String,
+) -> String {
+  let response =
+    openapi.Response(
+      description: None,
+      content: dict.from_list([
+        #(
+          "application/json",
+          openapi.MediaType(
+            schema: Some(schema_ref),
+            example: None,
+            examples: dict.new(),
+            encoding: dict.new(),
+          ),
+        ),
+      ]),
+      headers: dict.new(),
+      links: dict.new(),
+    )
+  let generated =
+    client_response.generate_response(
+      string_extra.new(),
+      op_id,
+      openapi.Status(200),
+      response,
+    )
+    |> string_extra.to_string
+  let assert Ok(#(_, after)) = string.split_once(generated, "case ")
+  let assert Ok(#(expr, _)) = string.split_once(after, " {\n")
+  expr
+}
+
+/// The decoder of the items of an array response.
+fn item_decoder(items: openapi.SchemaObject) -> String {
+  let array =
+    openapi.ArraySchema(
+      metadata: schema.default_metadata(),
+      items: openapi.Inline(items),
+      min_items: None,
+      max_items: None,
+      unique_items: False,
+    )
+  let assert "json.parse(text, dyn_decode.list(" <> rest =
+    response_decode_expr(openapi.Inline(array), "listItems")
+  string.drop_end(rest, 2)
+}
+
 pub fn client_response_inline_schema_to_decoder_string_test() {
-  client_response.inline_schema_to_decoder(test_helpers.string_schema())
+  item_decoder(test_helpers.string_schema())
   |> should.equal("dyn_decode.string")
 }
 
 pub fn client_response_inline_schema_to_decoder_int_test() {
-  client_response.inline_schema_to_decoder(test_helpers.int_schema())
+  item_decoder(test_helpers.int_schema())
   |> should.equal("dyn_decode.int")
 }
 
 pub fn client_response_inline_schema_to_decoder_float_test() {
-  client_response.inline_schema_to_decoder(test_helpers.float_schema())
+  item_decoder(test_helpers.float_schema())
   |> should.equal("dyn_decode.float")
 }
 
 pub fn client_response_inline_schema_to_decoder_bool_test() {
-  client_response.inline_schema_to_decoder(test_helpers.bool_schema())
+  item_decoder(test_helpers.bool_schema())
   |> should.equal("dyn_decode.bool")
 }
 
@@ -90,38 +140,26 @@ pub fn client_response_inline_schema_to_decoder_object_fallback_test() {
       min_properties: None,
       max_properties: None,
     )
-  client_response.inline_schema_to_decoder(obj)
+  item_decoder(obj)
   |> should.equal("dyn_decode.string")
 }
 
 pub fn client_response_get_response_decode_expr_reference_test() {
   let schema_ref =
     openapi.Reference(ref: "#/components/schemas/User", name: "User")
-  client_response.get_response_decode_expr(
-    schema_ref,
-    "getUser",
-    openapi.Status(200),
-  )
+  response_decode_expr(schema_ref, "getUser")
   |> should.equal("decode.decode_user(text)")
 }
 
 pub fn client_response_get_response_decode_expr_inline_string_test() {
   let schema_ref = openapi.Inline(test_helpers.string_schema())
-  client_response.get_response_decode_expr(
-    schema_ref,
-    "getUser",
-    openapi.Status(200),
-  )
+  response_decode_expr(schema_ref, "getUser")
   |> should.equal("json.parse(text, dyn_decode.string)")
 }
 
 pub fn client_response_get_response_decode_expr_inline_int_test() {
   let schema_ref = openapi.Inline(test_helpers.int_schema())
-  client_response.get_response_decode_expr(
-    schema_ref,
-    "getUser",
-    openapi.Status(200),
-  )
+  response_decode_expr(schema_ref, "getUser")
   |> should.equal("json.parse(text, dyn_decode.int)")
 }
 
@@ -134,11 +172,7 @@ pub fn client_response_get_response_decode_expr_array_ref_test() {
       max_items: None,
       unique_items: False,
     ))
-  client_response.get_response_decode_expr(
-    schema_ref,
-    "listPets",
-    openapi.Status(200),
-  )
+  response_decode_expr(schema_ref, "listPets")
   |> should.equal("json.parse(text, dyn_decode.list(decode.pet_decoder()))")
 }
 
@@ -151,11 +185,7 @@ pub fn client_response_get_response_decode_expr_array_inline_test() {
       max_items: None,
       unique_items: False,
     ))
-  client_response.get_response_decode_expr(
-    schema_ref,
-    "getNumbers",
-    openapi.Status(200),
-  )
+  response_decode_expr(schema_ref, "getNumbers")
   // The list combinator lives on `gleam/dynamic/decode` (imported as
   // `dyn_decode` in client.gleam); the local `decode` module is the
   // generated per-spec one and has no `list/2`.
@@ -216,23 +246,23 @@ pub fn server_request_decode_body_field_kind_needs_float_false_test() {
 
 pub fn server_request_decode_body_field_kind_inline_test() {
   let ctx = test_helpers.make_minimal_ctx()
-  server_request_decode.body_field_kind(
-    openapi.Inline(test_helpers.string_schema()),
+  server_request_decode.schema_ref_body_field_kind(
+    Some(openapi.Inline(test_helpers.string_schema())),
     ctx,
   )
   |> should.equal(server_request_decode.BodyFieldString)
-  server_request_decode.body_field_kind(
-    openapi.Inline(test_helpers.int_schema()),
+  server_request_decode.schema_ref_body_field_kind(
+    Some(openapi.Inline(test_helpers.int_schema())),
     ctx,
   )
   |> should.equal(server_request_decode.BodyFieldInt)
-  server_request_decode.body_field_kind(
-    openapi.Inline(test_helpers.float_schema()),
+  server_request_decode.schema_ref_body_field_kind(
+    Some(openapi.Inline(test_helpers.float_schema())),
     ctx,
   )
   |> should.equal(server_request_decode.BodyFieldFloat)
-  server_request_decode.body_field_kind(
-    openapi.Inline(test_helpers.bool_schema()),
+  server_request_decode.schema_ref_body_field_kind(
+    Some(openapi.Inline(test_helpers.bool_schema())),
     ctx,
   )
   |> should.equal(server_request_decode.BodyFieldBool)
@@ -248,7 +278,7 @@ pub fn server_request_decode_body_field_kind_array_test() {
       max_items: None,
       unique_items: False,
     ))
-  server_request_decode.body_field_kind(arr, ctx)
+  server_request_decode.schema_ref_body_field_kind(Some(arr), ctx)
   |> should.equal(server_request_decode.BodyFieldIntArray)
 }
 
@@ -456,6 +486,34 @@ pub fn server_request_decode_request_body_not_form_test() {
 // client_request tests
 // ===================================================================
 
+/// The type of the `body` argument of the client function.
+fn body_type(body, op_id) -> String {
+  let operation =
+    openapi.Operation(
+      operation_id: Some(op_id),
+      summary: None,
+      description: None,
+      tags: [],
+      parameters: [],
+      request_body: Some(openapi.Value(body)),
+      responses: dict.new(),
+      deprecated: False,
+      security: None,
+      callbacks: dict.new(),
+      servers: [],
+      external_docs: None,
+    )
+  let signature =
+    client_request.build_param_list(
+      [],
+      operation,
+      op_id,
+      test_helpers.make_minimal_ctx(),
+    )
+  let assert Ok(#(_, gleam_type)) = string.split_once(signature, "body body: ")
+  gleam_type
+}
+
 pub fn client_request_get_body_type_reference_test() {
   let rb =
     openapi.RequestBody(
@@ -476,7 +534,7 @@ pub fn client_request_get_body_type_reference_test() {
       ]),
       required: True,
     )
-  client_request.get_body_type(rb, "createPet")
+  body_type(rb, "createPet")
   |> should.equal("types.Pet")
 }
 
@@ -497,7 +555,7 @@ pub fn client_request_get_body_type_inline_string_test() {
       ]),
       required: True,
     )
-  client_request.get_body_type(rb, "createMessage")
+  body_type(rb, "createMessage")
   |> should.equal("String")
 }
 
@@ -518,7 +576,7 @@ pub fn client_request_get_body_type_inline_int_test() {
       ]),
       required: True,
     )
-  client_request.get_body_type(rb, "setCount")
+  body_type(rb, "setCount")
   |> should.equal("Int")
 }
 
@@ -539,14 +597,14 @@ pub fn client_request_get_body_type_multi_content_test() {
       ]),
       required: True,
     )
-  client_request.get_body_type(rb, "createItem")
+  body_type(rb, "createItem")
   |> should.equal("String")
 }
 
 pub fn client_request_get_body_type_empty_content_test() {
   let rb =
     openapi.RequestBody(description: None, content: dict.new(), required: True)
-  client_request.get_body_type(rb, "noContent")
+  body_type(rb, "noContent")
   |> should.equal("String")
 }
 
@@ -576,7 +634,7 @@ pub fn client_request_get_body_type_inline_object_test() {
       ]),
       required: True,
     )
-  client_request.get_body_type(rb, "createItem")
+  body_type(rb, "createItem")
   |> should.equal("types.CreateItemRequestBody")
 }
 
@@ -752,6 +810,24 @@ pub fn schema_utils_sorted_entries_single_test() {
 // allof_merge tests
 // ===================================================================
 
+type Merged {
+  Merged(
+    properties: dict.Dict(String, openapi.SchemaRef),
+    required: List(String),
+    additional_properties: openapi.AdditionalProperties,
+  )
+}
+
+fn merge(schemas, ctx) -> Merged {
+  let assert openapi.ObjectSchema(
+    properties:,
+    required:,
+    additional_properties:,
+    ..,
+  ) = allof_merge.merged_object(schema.default_metadata(), schemas, ctx)
+  Merged(properties:, required:, additional_properties:)
+}
+
 pub fn allof_merge_single_object_test() {
   let ctx = test_helpers.make_minimal_ctx()
   let obj =
@@ -766,7 +842,7 @@ pub fn allof_merge_single_object_test() {
       min_properties: None,
       max_properties: None,
     )
-  let result = allof_merge.merge_allof_schemas([openapi.Inline(obj)], ctx)
+  let result = merge([openapi.Inline(obj)], ctx)
   dict.size(result.properties) |> should.equal(2)
   result.required |> should.equal(["name"])
   result.additional_properties |> should.equal(openapi.Forbidden)
@@ -796,11 +872,7 @@ pub fn allof_merge_two_objects_test() {
       min_properties: None,
       max_properties: None,
     )
-  let result =
-    allof_merge.merge_allof_schemas(
-      [openapi.Inline(obj1), openapi.Inline(obj2)],
-      ctx,
-    )
+  let result = merge([openapi.Inline(obj1), openapi.Inline(obj2)], ctx)
   dict.size(result.properties) |> should.equal(2)
   list.contains(result.required, "name") |> should.be_true()
   list.contains(result.required, "age") |> should.be_true()
@@ -808,11 +880,7 @@ pub fn allof_merge_two_objects_test() {
 
 pub fn allof_merge_non_object_value_field_test() {
   let ctx = test_helpers.make_minimal_ctx()
-  let result =
-    allof_merge.merge_allof_schemas(
-      [openapi.Inline(test_helpers.string_schema())],
-      ctx,
-    )
+  let result = merge([openapi.Inline(test_helpers.string_schema())], ctx)
   dict.has_key(result.properties, "value") |> should.be_true()
 }
 
@@ -838,11 +906,7 @@ pub fn allof_merge_additional_properties_typed_wins_test() {
       min_properties: None,
       max_properties: None,
     )
-  let result =
-    allof_merge.merge_allof_schemas(
-      [openapi.Inline(obj1), openapi.Inline(obj2)],
-      ctx,
-    )
+  let result = merge([openapi.Inline(obj1), openapi.Inline(obj2)], ctx)
   // Typed should take precedence over Untyped
   case result.additional_properties {
     openapi.Typed(_) -> True
@@ -853,7 +917,7 @@ pub fn allof_merge_additional_properties_typed_wins_test() {
 
 pub fn allof_merge_empty_schemas_test() {
   let ctx = test_helpers.make_minimal_ctx()
-  let result = allof_merge.merge_allof_schemas([], ctx)
+  let result = merge([], ctx)
   dict.size(result.properties) |> should.equal(0)
   result.required |> should.equal([])
 }

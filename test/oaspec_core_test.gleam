@@ -110,10 +110,8 @@ pub fn content_type_helpers_test() {
   let _ = support.content_type_text_html_is_supported_response_case()
   let _ = support.content_type_vendor_diff_is_supported_response_case()
   let _ = support.content_type_text_x_markdown_is_supported_request_case()
-  let _ = support.content_type_to_string_case()
   let _ = support.content_type_is_supported_request_case()
   let _ = support.content_type_is_supported_response_case()
-  let _ = support.content_type_roundtrip_case()
   let _ =
     support.capability_registry_covers_content_type_response_helpers_case()
   let _ = support.capability_registry_covers_content_type_request_helpers_case()

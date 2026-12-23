@@ -80,7 +80,7 @@ fn schema_ref_qualified_type(ref: SchemaRef) -> String {
 
 /// Map a primitive schema to its to_string expression.
 /// Returns the expression that converts a value to String for URL encoding.
-pub fn to_string_expr(schema: SchemaObject, value: String) -> String {
+fn to_string_expr(schema: SchemaObject, value: String) -> String {
   case schema {
     IntegerSchema(..) -> "int.to_string(" <> value <> ")"
     NumberSchema(..) -> "float.to_string(" <> value <> ")"

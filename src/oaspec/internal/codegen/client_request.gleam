@@ -58,10 +58,8 @@ pub fn named_params(
 pub fn request_body(
   operation: openapi.Operation(Resolved),
 ) -> Option(openapi.RequestBody(Resolved)) {
-  case operation.request_body {
-    Some(Value(body)) -> Some(body)
-    Some(openapi.Ref(_)) | None -> None
-  }
+  use body <- option.then(operation.request_body)
+  spec.value(body) |> option.from_result
 }
 
 /// Whether the caller chooses between several content types. The generated
@@ -230,10 +228,7 @@ fn emit_prepend_items(
 /// `BitArray`), and forcing it through `String` means arbitrary
 /// binary payloads cannot round-trip. The `String` fallback for
 /// every other content type stays unchanged.
-pub fn get_body_type(
-  rb: openapi.RequestBody(Resolved),
-  op_id: String,
-) -> String {
+fn get_body_type(rb: openapi.RequestBody(Resolved), op_id: String) -> String {
   let content_entries = schema_utils.sorted_entries(rb.content)
   case content_entries {
     // Multiple content types: use pre-serialized String

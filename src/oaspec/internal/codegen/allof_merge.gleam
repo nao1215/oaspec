@@ -11,7 +11,7 @@ import oaspec/openapi.{
 }
 
 /// Result of merging allOf sub-schemas.
-pub type MergedAllOf {
+type MergedAllOf {
   MergedAllOf(
     properties: dict.Dict(String, SchemaRef),
     required: List(String),
@@ -30,10 +30,7 @@ pub type MergedAllOf {
 /// oapi-codegen fixture) adds nothing by referencing itself, and
 /// treating it as a synthetic field nested the schema in itself without
 /// end, so `generate` never finished.
-pub fn merge_allof_schemas(
-  schemas: List(SchemaRef),
-  ctx: Context,
-) -> MergedAllOf {
+fn merge_allof_schemas(schemas: List(SchemaRef), ctx: Context) -> MergedAllOf {
   merge_members(
     schemas,
     ctx,

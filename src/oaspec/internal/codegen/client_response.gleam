@@ -314,7 +314,7 @@ fn header_field_extraction(
 /// `dyn_decode`. An array of `$ref` items goes through the per-schema
 /// decoder instead of the synthetic `decode_<schema>_list` wrapper, which
 /// is only emitted for object schemas.
-pub fn get_response_decode_expr(
+fn get_response_decode_expr(
   schema_ref: openapi.SchemaRef,
   op_id: String,
   status_code: openapi.HttpStatusCode,
@@ -350,7 +350,7 @@ pub fn get_response_decode_expr(
 /// Convert an inline schema to a decoder expression for use in generated
 /// client code (uses `dyn_decode` to avoid colliding with the `decode`
 /// module that holds the spec-derived decoders).
-pub fn inline_schema_to_decoder(s: openapi.SchemaObject) -> String {
+fn inline_schema_to_decoder(s: openapi.SchemaObject) -> String {
   case s {
     openapi.StringSchema(..) -> "dyn_decode.string"
     openapi.IntegerSchema(..) -> "dyn_decode.int"

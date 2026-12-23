@@ -115,7 +115,7 @@ pub fn is_json_compatible(s: String) -> Bool {
 }
 
 /// Convert a ContentType back to its string representation.
-pub fn to_string(content_type: ContentType) -> String {
+fn to_string(content_type: ContentType) -> String {
   case content_type {
     ApplicationJson -> "application/json"
     TextPlain -> "text/plain"

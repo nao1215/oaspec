@@ -61,7 +61,7 @@ pub fn schema_ref_body_field_kind(
   }
 }
 
-pub fn body_field_kind(schema_ref: SchemaRef, ctx: Context) -> BodyFieldKind {
+fn body_field_kind(schema_ref: SchemaRef, ctx: Context) -> BodyFieldKind {
   case context.resolve_schema_ref(schema_ref, ctx) {
     Ok(openapi.StringSchema(..)) -> BodyFieldString
     Ok(openapi.IntegerSchema(..)) -> BodyFieldInt
