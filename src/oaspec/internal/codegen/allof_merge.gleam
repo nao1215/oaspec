@@ -94,14 +94,11 @@ pub fn merge(
       ),
     )
   let unions = list.reverse(unions)
-  // The fields of the properties keep their names, so the unions go last.
-  let property_names = dict.keys(properties)
-  let field_names =
-    list.map(unions, fn(union) { union.0 })
-    |> list.append(property_names, _)
-    |> dedup.dedup_property_names
-    |> list.drop(list.length(property_names))
-    |> list.map(dedup.avoid_module_alias)
+  // Naming every property runs regular expressions, and only a union needs it.
+  let field_names = case unions {
+    [] -> []
+    [_, ..] -> union_field_names(unions, dict.keys(properties))
+  }
   Merged(
     metadata:,
     properties:,
@@ -113,6 +110,18 @@ pub fn merge(
     restrictions: list.reverse(restrictions),
     union_members:,
   )
+}
+
+fn union_field_names(
+  unions: List(#(String, String)),
+  property_names: List(String),
+) -> List(String) {
+  // The fields of the properties keep their names, so the unions go last.
+  list.map(unions, fn(union) { union.0 })
+  |> list.append(property_names, _)
+  |> dedup.dedup_property_names
+  |> list.drop(list.length(property_names))
+  |> list.map(dedup.avoid_module_alias)
 }
 
 /// An object schema in the form of a merged allOf.
