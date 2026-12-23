@@ -20,6 +20,7 @@ import oaspec/internal/openapi/hoist
 import oaspec/internal/openapi/schema
 import oaspec/internal/util/content_type
 import oaspec/internal/util/naming
+import oaspec/internal/util/string_extra
 import oaspec/openapi
 import test_helpers
 
@@ -579,7 +580,17 @@ pub fn client_request_get_body_type_inline_object_test() {
   |> should.equal("types.CreateItemRequestBody")
 }
 
-pub fn client_request_is_exploded_array_param_default_test() {
+/// What the client emits for an array query parameter `p`.
+fn query_entries(param, ctx) -> option.Option(String) {
+  client_request.generate_array_query_param(
+    string_extra.new(),
+    client_request.NamedParam(param:, name: "p"),
+    ctx,
+  )
+  |> option.map(string_extra.to_string)
+}
+
+pub fn client_request_array_query_param_default_test() {
   let ctx = test_helpers.make_minimal_ctx()
   let arr =
     openapi.ArraySchema(
@@ -600,11 +611,13 @@ pub fn client_request_is_exploded_array_param_default_test() {
       False,
     )
   // Default: form style + explode=true
-  client_request.is_exploded_array_param(param, ctx)
-  |> should.be_true()
+  query_entries(param, ctx)
+  |> should.equal(Some(
+    "  let query = list.fold(p, query, fn(acc, item) {\n    [#(\"tags\", fn(x) { x }(item)), ..acc]\n  })\n",
+  ))
 }
 
-pub fn client_request_is_exploded_array_param_explicit_false_test() {
+pub fn client_request_array_query_param_explicit_false_test() {
   let ctx = test_helpers.make_minimal_ctx()
   let arr =
     openapi.ArraySchema(
@@ -624,16 +637,16 @@ pub fn client_request_is_exploded_array_param_explicit_false_test() {
       Some(False),
       False,
     )
-  client_request.is_exploded_array_param(param, ctx)
-  |> should.be_false()
+  query_entries(param, ctx)
+  |> should.equal(None)
 }
 
-pub fn client_request_is_exploded_array_param_non_array_test() {
+pub fn client_request_array_query_param_non_array_test() {
   let ctx = test_helpers.make_minimal_ctx()
   let param =
     test_helpers.simple_param("name", True, test_helpers.string_schema())
-  client_request.is_exploded_array_param(param, ctx)
-  |> should.be_false()
+  query_entries(param, ctx)
+  |> should.equal(None)
 }
 
 pub fn client_request_is_deep_object_param_object_test() {
@@ -669,28 +682,49 @@ pub fn client_request_is_deep_object_param_string_test() {
   |> should.be_false()
 }
 
-pub fn client_request_multipart_field_is_binary_true_test() {
-  let ctx = test_helpers.make_minimal_ctx()
-  let binary_schema =
-    openapi.StringSchema(
-      metadata: schema.default_metadata(),
-      format: Some("binary"),
-      enum_values: [],
-      min_length: None,
-      max_length: None,
-      pattern: None,
+pub fn client_request_multipart_part_headers_test() {
+  let part = fn(schema_obj) {
+    let properties = dict.from_list([#("file", openapi.Inline(schema_obj))])
+    let body_schema =
+      openapi.ObjectSchema(
+        metadata: schema.default_metadata(),
+        properties:,
+        required: ["file"],
+        additional_properties: openapi.Unspecified,
+        min_properties: None,
+        max_properties: None,
+      )
+    let body =
+      openapi.RequestBody(
+        description: None,
+        content: dict.from_list([
+          #(
+            "multipart/form-data",
+            openapi.MediaType(
+              schema: Some(openapi.Inline(body_schema)),
+              example: None,
+              examples: dict.new(),
+              encoding: dict.new(),
+            ),
+          ),
+        ]),
+        required: True,
+      )
+    client_request.generate_multipart_body(
+      string_extra.new(),
+      body,
+      "upload",
+      test_helpers.make_minimal_ctx(),
     )
-  client_request.multipart_field_is_binary(openapi.Inline(binary_schema), ctx)
+    |> string_extra.to_string
+  }
+  let is_binary = fn(schema_obj) {
+    string.contains(part(schema_obj), "Content-Type: application/octet-stream")
+  }
+  let assert openapi.StringSchema(..) as text = test_helpers.string_schema()
+  is_binary(openapi.StringSchema(..text, format: Some("binary")))
   |> should.be_true()
-}
-
-pub fn client_request_multipart_field_is_binary_false_test() {
-  let ctx = test_helpers.make_minimal_ctx()
-  client_request.multipart_field_is_binary(
-    openapi.Inline(test_helpers.string_schema()),
-    ctx,
-  )
-  |> should.be_false()
+  is_binary(text) |> should.be_false()
 }
 
 // ===================================================================

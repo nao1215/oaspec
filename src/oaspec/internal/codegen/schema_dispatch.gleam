@@ -185,6 +185,15 @@ pub fn json_encoder_expr(ref: SchemaRef, value: String) -> String {
   }
 }
 
+/// `json_encoder_expr` for a module that imports the generated encoders as
+/// `encode`.
+pub fn imported_json_encoder_expr(ref: SchemaRef, value: String) -> String {
+  case ref {
+    Reference(..) -> "encode." <> json_encoder_expr(ref, value)
+    Inline(_) -> json_encoder_expr(ref, value)
+  }
+}
+
 /// Map a schema ref to its JSON encoder function reference (for
 /// higher-order use). Inline composites fall back to a `fn(_) {
 /// json.null() }` lambda — the codegen still emits valid Gleam, and
@@ -198,6 +207,15 @@ pub fn json_encoder_fn(ref: SchemaRef) -> String {
     Inline(BooleanSchema(..)) -> "json.bool"
     Reference(name:, ..) -> "encode_" <> naming.to_snake_case(name) <> "_json"
     Inline(_) -> "fn(_) { json.null() }"
+  }
+}
+
+/// `json_encoder_fn` for a module that imports the generated encoders as
+/// `encode`.
+pub fn imported_json_encoder_fn(ref: SchemaRef) -> String {
+  case ref {
+    Reference(..) -> "encode." <> json_encoder_fn(ref)
+    Inline(_) -> json_encoder_fn(ref)
   }
 }
 

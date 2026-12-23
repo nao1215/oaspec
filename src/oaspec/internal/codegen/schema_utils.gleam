@@ -10,9 +10,9 @@ import oaspec/internal/openapi/resolver
 import oaspec/internal/util/http
 import oaspec/openapi.{
   type HttpStatusCode, type MediaType, type Operation, type Resolved,
-  type SchemaObject, type SchemaRef, AllOfSchema, ArraySchema, BooleanSchema,
-  Forbidden, Inline, IntegerSchema, NumberSchema, ObjectSchema, OneOfSchema, Ref,
-  Reference, StringSchema, Typed, Untyped, Value,
+  type SchemaObject, type SchemaRef, AllOfSchema, AnyOfSchema, ArraySchema,
+  BooleanSchema, Forbidden, Inline, IntegerSchema, NumberSchema, ObjectSchema,
+  OneOfSchema, Ref, Reference, StringSchema, Typed, Untyped, Value,
 }
 
 /// Whether `leaf` holds for the schema or for a schema it is built from:
@@ -351,6 +351,58 @@ pub fn array_items(schema_ref: SchemaRef, ctx: Context) -> Option(SchemaRef) {
   case context.resolve_schema_ref(schema_ref, ctx) {
     Ok(ArraySchema(items:, ..)) -> Some(items)
     _ -> None
+  }
+}
+
+/// The sorted properties and the required names of the object schema that
+/// `schema_ref` is, or is a `$ref` to; empty for anything else.
+pub fn resolved_object_properties(
+  schema_ref: Option(SchemaRef),
+  ctx: Context,
+) -> #(List(#(String, SchemaRef)), List(String)) {
+  case option.map(schema_ref, context.resolve_schema_ref(_, ctx)) {
+    Some(Ok(ObjectSchema(properties:, required:, ..))) -> #(
+      sorted_entries(properties),
+      required,
+    )
+    _ -> #([], [])
+  }
+}
+
+/// Whether `predicate` holds for the schema or for one nested in its object
+/// properties and array items.
+pub fn contains(
+  schema_ref: SchemaRef,
+  ctx: Context,
+  predicate: fn(SchemaObject) -> Bool,
+) -> Bool {
+  case context.resolve_schema_ref(schema_ref, ctx) {
+    Ok(schema_obj) ->
+      predicate(schema_obj)
+      || case schema_obj {
+        ArraySchema(items:, ..) -> contains(items, ctx, predicate)
+        ObjectSchema(properties:, ..) ->
+          list.any(dict.values(properties), contains(_, ctx, predicate))
+        _ -> False
+      }
+    // nolint: thrown_away_error -- an unresolved ref contributes nothing here; the resolver reports the ref error separately
+    Error(_) -> False
+  }
+}
+
+/// Whether the schema is a oneOf, anyOf or allOf, or has one nested in its
+/// object properties and array items.
+///
+/// There is no agreed-upon bracket-or-repeat wire format for composite
+/// shapes (a 2025 Stripe spec hits this on `metadata`, `address`,
+/// `documents`, `tags`, etc.), so the client sends a form field or
+/// deep-object property that contains one as a single percent-encoded JSON
+/// string.
+pub fn contains_composite(schema_ref: SchemaRef, ctx: Context) -> Bool {
+  use schema_obj <- contains(schema_ref, ctx)
+  case schema_obj {
+    OneOfSchema(..) | AnyOfSchema(..) | AllOfSchema(..) -> True
+    _ -> False
   }
 }
 

@@ -2,6 +2,7 @@ import gleam/dict
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/string
+import oaspec/internal/codegen/schema_utils
 import oaspec/internal/util/content_type
 import oaspec/internal/util/http
 import oaspec/internal/util/naming
@@ -25,20 +26,23 @@ fn status_branch_pattern(status_code: openapi.HttpStatusCode) -> String {
   }
 }
 
-/// Prepend the runtime status binding to a variant
-/// constructor's argument list when the status code is `default`. For
-/// every other status the variant arity is unchanged.
-fn prepend_default_status(
-  arg: String,
+/// The expression that builds the response variant. The `default` variant
+/// takes the runtime status first, then every variant takes its body, if
+/// any, and its headers record, if any.
+fn variant_expr(
+  variant_name: String,
   status_code: openapi.HttpStatusCode,
+  body: Option(String),
+  headers: Option(HeadersRecord),
 ) -> String {
-  case status_code {
-    openapi.DefaultStatus ->
-      case arg {
-        "" -> "status"
-        _ -> "status, " <> arg
-      }
-    _ -> arg
+  let status = case status_code {
+    openapi.DefaultStatus -> Some("status")
+    openapi.Status(_) | openapi.StatusRange(_) -> None
+  }
+  let headers = option.map(headers, fn(headers) { headers.record_expr })
+  case option.values([status, body, headers]) {
+    [] -> variant_name
+    arguments -> variant_name <> "(" <> string.join(arguments, ", ") <> ")"
   }
 }
 
@@ -52,220 +56,95 @@ fn prepend_default_status(
 /// unparseable header short-circuits with
 /// `Error(InvalidResponse(detail: ...))`. Optional headers emit a
 /// plain `let`, defaulting to `None` when the lookup or parse fails.
-pub type HeadersRecord {
+type HeadersRecord {
   HeadersRecord(pre_statements: List(String), record_expr: String)
 }
 
-/// Generate response handling for a single content type. Emits a branch
-/// of the `case resp.status { ... }` ladder inside a generated
+/// Generate the branch of one declared response. Emits an arm of the
+/// `case resp.status { ... }` ladder inside a generated
 /// `decode_<op>_response` function.
 ///
 /// Body extraction is performed before decoding: text-shaped responses
 /// extract via `text_body(resp.body)` and binary responses via
 /// `bytes_body(resp.body)`. Both helpers return `ClientError` values so
-/// the caller can short-circuit with `use`.
-pub fn generate_single_content_response(
+/// the caller can short-circuit with `use`. A response with several
+/// content types carries the raw text body.
+pub fn generate_response(
   sb: se.StringBuilder,
-  status_code: openapi.HttpStatusCode,
-  variant_name: String,
-  media_type_name: String,
-  media_type: openapi.MediaType,
   op_id: String,
-  headers: Option(HeadersRecord),
+  status_code: openapi.HttpStatusCode,
+  response: openapi.Response(Resolved),
 ) -> se.StringBuilder {
-  case content_type.from_string(media_type_name) {
-    content_type.ApplicationOctetStream | content_type.Wildcard ->
-      case media_type.schema {
-        Some(_) ->
-          body_branch(sb, status_code, variant_name, "bytes", headers, fn(sb) {
-            se.indent(sb, 3, "use bytes <- result.try(bytes_body(resp.body))")
-          })
-        _ -> empty_body_branch(sb, status_code, variant_name, headers)
-      }
-
-    content_type.TextPlain
-    | content_type.ApplicationXml
-    | content_type.TextXml ->
-      case media_type.schema {
-        Some(_) ->
-          body_branch(sb, status_code, variant_name, "text", headers, fn(sb) {
-            se.indent(sb, 3, "use text <- result.try(text_body(resp.body))")
-          })
-        _ -> empty_body_branch(sb, status_code, variant_name, headers)
-      }
-
-    _ ->
-      case media_type.schema {
-        Some(schema_ref) -> {
-          let decode_expr =
-            get_response_decode_expr(schema_ref, op_id, status_code)
-          let sb =
-            sb
-            |> se.indent(2, status_branch_pattern(status_code) <> " -> {")
-            |> se.indent(3, "use text <- result.try(text_body(resp.body))")
-            |> emit_pre_statements(headers)
-          sb
-          |> se.indent(3, "case " <> decode_expr <> " {")
-          |> se.indent(
-            4,
-            "Ok(decoded) -> Ok("
-              <> variant_name
-              <> "("
-              <> prepend_default_status(
-              append_headers_arg("decoded", headers),
-              status_code,
-            )
-              <> "))",
+  let variant_name =
+    "response_types."
+    <> naming.schema_to_type_name(op_id)
+    <> "Response"
+    <> http.status_code_suffix(status_code)
+  let headers = build_headers_record(variant_name, response)
+  let variant = variant_expr(variant_name, status_code, _, headers)
+  let text = "use text <- result.try(text_body(resp.body))"
+  case dict.to_list(response.content) {
+    [] | [#(_, openapi.MediaType(schema: None, ..))] ->
+      branch(sb, status_code, [], headers, ["Ok(" <> variant(None) <> ")"])
+    [_, _, ..] ->
+      branch(sb, status_code, [text], headers, [
+        "Ok(" <> variant(Some("text")) <> ")",
+      ])
+    [#(name, openapi.MediaType(schema: Some(schema_ref), ..))] ->
+      case content_type.from_string(name) {
+        content_type.ApplicationOctetStream | content_type.Wildcard ->
+          branch(
+            sb,
+            status_code,
+            ["use bytes <- result.try(bytes_body(resp.body))"],
+            headers,
+            ["Ok(" <> variant(Some("bytes")) <> ")"],
           )
-          |> se.indent(
-            4,
-            "Error(_) -> Error(DecodeFailure(detail: \"Failed to decode response body\"))",
-          )
-          |> se.indent(3, "}")
-          |> se.indent(2, "}")
-        }
-        _ -> empty_body_branch(sb, status_code, variant_name, headers)
+        content_type.TextPlain
+        | content_type.ApplicationXml
+        | content_type.TextXml ->
+          branch(sb, status_code, [text], headers, [
+            "Ok(" <> variant(Some("text")) <> ")",
+          ])
+        content_type.ApplicationJson
+        | content_type.MultipartFormData
+        | content_type.FormUrlEncoded
+        | content_type.UnsupportedContentType(_) ->
+          branch(sb, status_code, [text], headers, [
+            "case "
+              <> get_response_decode_expr(schema_ref, op_id, status_code)
+              <> " {",
+            "  Ok(decoded) -> Ok(" <> variant(Some("decoded")) <> ")",
+            "  Error(_) -> Error(DecodeFailure(detail: \"Failed to decode response body\"))",
+            "}",
+          ])
       }
   }
 }
 
-/// Common branch shape for content branches that extract a body
-/// value (`text` / `bytes`) directly into the variant constructor
-/// without an intervening decoder. The `extract_body` callback emits
-/// the `use <body> <- ...` line; the rest is reused across binary
-/// and text/xml branches.
-fn body_branch(
+/// Emit one arm: the statements that extract the body, those that extract
+/// the headers, then the result. A single expression goes on the arm's own
+/// line.
+fn branch(
   sb: se.StringBuilder,
   status_code: openapi.HttpStatusCode,
-  variant_name: String,
-  body_arg: String,
+  extract_body: List(String),
   headers: Option(HeadersRecord),
-  extract_body: fn(se.StringBuilder) -> se.StringBuilder,
+  result: List(String),
 ) -> se.StringBuilder {
-  sb
-  |> se.indent(2, status_branch_pattern(status_code) <> " -> {")
-  |> extract_body
-  |> emit_pre_statements(headers)
-  |> se.indent(
-    3,
-    "Ok("
-      <> variant_name
-      <> "("
-      <> prepend_default_status(
-      append_headers_arg(body_arg, headers),
-      status_code,
-    )
-      <> "))",
-  )
-  |> se.indent(2, "}")
-}
-
-/// Shared empty-body branch for status entries that have
-/// no schema (e.g. 204 No Content) but may still carry a typed
-/// headers record. Emits a single-line `<status> -> Ok(...)` when the
-/// headers record has no pre-statements, or a multi-line block when
-/// any required header forces a `use` chain.
-fn empty_body_branch(
-  sb: se.StringBuilder,
-  status_code: openapi.HttpStatusCode,
-  variant_name: String,
-  headers: Option(HeadersRecord),
-) -> se.StringBuilder {
-  case headers {
-    Some(HeadersRecord(pre_statements: [_, ..], record_expr: expr)) ->
-      sb
-      |> se.indent(2, status_branch_pattern(status_code) <> " -> {")
-      |> emit_pre_statements(headers)
-      |> se.indent(
-        3,
-        "Ok("
-          <> variant_name
-          <> "("
-          <> prepend_default_status(expr, status_code)
-          <> "))",
-      )
+  let extract_headers = case headers {
+    Some(headers) -> headers.pre_statements
+    None -> []
+  }
+  let pattern = status_branch_pattern(status_code)
+  case list.flatten([extract_body, extract_headers, result]) {
+    [expression] -> se.indent(sb, 2, pattern <> " -> " <> expression)
+    lines ->
+      list.fold(lines, se.indent(sb, 2, pattern <> " -> {"), fn(sb, line) {
+        se.indent(sb, 3, line)
+      })
       |> se.indent(2, "}")
-    Some(HeadersRecord(record_expr: expr, ..)) ->
-      sb
-      |> se.indent(
-        2,
-        status_branch_pattern(status_code)
-          <> " -> Ok("
-          <> variant_name
-          <> "("
-          <> prepend_default_status(expr, status_code)
-          <> "))",
-      )
-    None ->
-      sb
-      |> se.indent(
-        2,
-        status_branch_pattern(status_code)
-          <> " -> Ok("
-          <> variant_name
-          <> case status_code {
-          openapi.DefaultStatus -> "(status)"
-          _ -> ""
-        }
-          <> ")",
-      )
   }
-}
-
-/// Emit each header pre-statement at the appropriate indentation
-/// level (3, inside the per-status block). No-op when the response
-/// declares no headers.
-fn emit_pre_statements(
-  sb: se.StringBuilder,
-  headers: Option(HeadersRecord),
-) -> se.StringBuilder {
-  case headers {
-    Some(HeadersRecord(pre_statements: stmts, ..)) ->
-      list.fold(stmts, sb, fn(acc, line) { se.indent(acc, 3, line) })
-    None -> sb
-  }
-}
-
-/// When a response declares headers, the variant
-/// constructor takes the body value followed by the typed headers
-/// record. This helper appends the headers expression to a body
-/// argument so callers do not need to know whether headers exist.
-fn append_headers_arg(
-  body_arg: String,
-  headers: Option(HeadersRecord),
-) -> String {
-  case headers {
-    Some(HeadersRecord(record_expr: expr, ..)) -> body_arg <> ", " <> expr
-    None -> body_arg
-  }
-}
-
-/// Generate the per-status branch for responses that declare no
-/// `content` entries (e.g. 204 No Content, or anywhere the spec uses
-/// just `description:` and optional `headers:`). When typed headers
-/// are present this still emits the headers extraction; otherwise
-/// it collapses to a single `<status> -> Ok(<Variant>)` line.
-pub fn generate_empty_content_response(
-  sb: se.StringBuilder,
-  status_code: openapi.HttpStatusCode,
-  variant_name: String,
-  headers: Option(HeadersRecord),
-) -> se.StringBuilder {
-  empty_body_branch(sb, status_code, variant_name, headers)
-}
-
-/// Generate response handling for multiple content types. Multi-content
-/// response variants carry the raw text body, so the branch just
-/// extracts text and constructs the variant.
-pub fn generate_multi_content_response(
-  sb: se.StringBuilder,
-  status_code: openapi.HttpStatusCode,
-  variant_name: String,
-  headers: Option(HeadersRecord),
-) -> se.StringBuilder {
-  body_branch(sb, status_code, variant_name, "text", headers, fn(sb) {
-    se.indent(sb, 3, "use text <- result.try(text_body(resp.body))")
-  })
 }
 
 /// Build the typed-headers record for a response, or
@@ -287,37 +166,25 @@ pub fn generate_multi_content_response(
 /// rejected at generation time with a clear `panic` so the user
 /// sees the gap explicitly rather than getting a cryptic compile
 /// error in the generated module.
-pub fn build_headers_record(
-  op_id: String,
-  status_code: openapi.HttpStatusCode,
+fn build_headers_record(
+  variant_name: String,
   response: openapi.Response(Resolved),
 ) -> Option(HeadersRecord) {
-  let headers =
-    response.headers
-    |> dict.to_list
-    |> list.sort(fn(a, b) { string.compare(a.0, b.0) })
-  case headers {
+  case schema_utils.sorted_entries(response.headers) {
     [] -> None
-    _ -> {
-      let record_name =
-        "response_types."
-        <> naming.schema_to_type_name(op_id)
-        <> "Response"
-        <> http.status_code_suffix(status_code)
-        <> "Headers"
+    headers -> {
       let fields =
         list.map(headers, fn(entry) {
-          let #(header_name, header) = entry
-          let field_name = naming.to_snake_case(header_name)
-          let pre_statement =
-            header_field_extraction(field_name, header_name, header)
-          #(field_name, pre_statement)
+          let field_name = naming.to_snake_case(entry.0)
+          #(field_name, header_field_extraction(field_name, entry.0, entry.1))
         })
-      let pre_statements = list.map(fields, fn(p) { p.1 })
-      let assignments = list.map(fields, fn(p) { p.0 <> ": " <> p.0 })
+      let arguments = list.map(fields, fn(field) { field.0 <> ": " <> field.0 })
       Some(HeadersRecord(
-        pre_statements: pre_statements,
-        record_expr: record_name <> "(" <> string.join(assignments, ", ") <> ")",
+        pre_statements: list.map(fields, fn(field) { field.1 }),
+        record_expr: variant_name
+          <> "Headers("
+          <> string.join(arguments, ", ")
+          <> ")",
       ))
     }
   }
@@ -384,142 +251,99 @@ fn header_field_extraction(
   header_name: String,
   header: openapi.Header,
 ) -> String {
-  let lookup = header_lookup_expr(header_name)
-  let kind = classify_header_schema(header.schema, header_name)
-  case header.required, kind {
-    False, StringHeader ->
-      "let "
-      <> field_name
-      <> " = "
-      <> lookup
-      <> " |> result.map(Some) |> result.unwrap(None)"
-    True, StringHeader ->
-      "use "
-      <> field_name
-      <> " <- result.try("
-      <> lookup
-      <> " |> result.map_error(fn(_) { "
-      <> missing_required_error(header_name, "string")
-      <> " }))"
-    False, IntHeader ->
-      "let "
-      <> field_name
-      <> " = "
-      <> lookup
-      <> " |> result.try(int.parse) |> result.map(Some) |> result.unwrap(None)"
-    True, IntHeader ->
-      "use "
-      <> field_name
-      <> " <- result.try("
-      <> lookup
-      <> " |> result.try(int.parse) |> result.map_error(fn(_) { "
-      <> missing_required_error(header_name, "integer")
-      <> " }))"
-    False, FloatHeader ->
-      "let "
-      <> field_name
-      <> " = "
-      <> lookup
-      <> " |> result.try(float.parse) |> result.map(Some) |> result.unwrap(None)"
-    True, FloatHeader ->
-      "use "
-      <> field_name
-      <> " <- result.try("
-      <> lookup
-      <> " |> result.try(float.parse) |> result.map_error(fn(_) { "
-      <> missing_required_error(header_name, "number")
-      <> " }))"
-    False, BoolHeader ->
+  // HTTP headers are case-insensitive on the wire; normalise to
+  // lowercase so the lookup works regardless of how the upstream
+  // server cased the name.
+  let lookup =
+    "list.key_find(resp.headers, \"" <> string.lowercase(header_name) <> "\")"
+  let invalid = fn(kind) {
+    "InvalidResponse(detail: \"missing or invalid required "
+    <> kind
+    <> " header: "
+    <> header_name
+    <> "\")"
+  }
+  // `parse` turns the String of the lookup into the field's type.
+  let extract = fn(parse, kind) {
+    case header.required {
+      True ->
+        "use "
+        <> field_name
+        <> " <- result.try("
+        <> lookup
+        <> parse
+        <> " |> result.map_error(fn(_) { "
+        <> invalid(kind)
+        <> " }))"
+      False ->
+        "let "
+        <> field_name
+        <> " = "
+        <> lookup
+        <> parse
+        <> " |> result.map(Some) |> result.unwrap(None)"
+    }
+  }
+  case classify_header_schema(header.schema, header_name), header.required {
+    StringHeader, _ -> extract("", "string")
+    IntHeader, _ -> extract(" |> result.try(int.parse)", "integer")
+    FloatHeader, _ -> extract(" |> result.try(float.parse)", "number")
+    BoolHeader, False ->
       "let "
       <> field_name
       <> " = case "
       <> lookup
       <> " { Ok(\"true\") -> Some(True) Ok(\"false\") -> Some(False) _ -> None }"
-    True, BoolHeader ->
+    BoolHeader, True ->
       "use "
       <> field_name
       <> " <- result.try(case "
       <> lookup
       <> " { Ok(\"true\") -> Ok(True) Ok(\"false\") -> Ok(False) _ -> Error("
-      <> missing_required_error_inner(header_name, "boolean")
+      <> invalid("boolean")
       <> ") })"
   }
-}
-
-fn missing_required_error(header_name: String, kind: String) -> String {
-  "InvalidResponse(detail: \"missing or invalid required "
-  <> kind
-  <> " header: "
-  <> header_name
-  <> "\")"
-}
-
-fn missing_required_error_inner(header_name: String, kind: String) -> String {
-  // Same payload as `missing_required_error/2` but built without the
-  // outer `fn(_) { ... }` wrapper, used inside an inline
-  // `case ... { ... -> Error(...) }` branch.
-  "InvalidResponse(detail: \"missing or invalid required "
-  <> kind
-  <> " header: "
-  <> header_name
-  <> "\")"
-}
-
-fn header_lookup_expr(header_name: String) -> String {
-  // HTTP headers are case-insensitive on the wire; normalise to
-  // lowercase so the lookup works regardless of how the upstream
-  // server cased the name.
-  "list.key_find(resp.headers, \"" <> string.lowercase(header_name) <> "\")"
 }
 
 /// Decoder expression for a response body. The emitted expression
 /// references `text` (which the caller's surrounding `use` brings into
 /// scope from `text_body(resp.body)`).
+///
+/// `decode` in the generated client is the per-spec decode module, which
+/// has no `list` combinator; `gleam/dynamic/decode` is imported as
+/// `dyn_decode`. An array of `$ref` items goes through the per-schema
+/// decoder instead of the synthetic `decode_<schema>_list` wrapper, which
+/// is only emitted for object schemas.
 pub fn get_response_decode_expr(
   schema_ref: openapi.SchemaRef,
   op_id: String,
   status_code: openapi.HttpStatusCode,
 ) -> String {
   case schema_ref {
-    Reference(name:, ..) -> {
+    Reference(name:, ..) ->
       "decode.decode_" <> naming.to_snake_case(name) <> "(text)"
-    }
-    Inline(openapi.ArraySchema(items:, ..)) ->
-      case items {
-        Reference(name:, ..) -> {
-          // Parse with `decode.list(<schema>_decoder())` directly
-          // instead of calling the synthetic `decode_<schema>_list`
-          // wrapper.
-          // The wrapper is only emitted for object schemas, so an
-          // array of `$ref` to an enum / primitive / oneOf / anyOf
-          // would otherwise reference a non-existent function.
-          // Going through the per-schema decoder works for every
-          // schema kind and also dodges the `XxxList` rename pass.
-          "json.parse(text, dyn_decode.list(decode."
-          <> naming.to_snake_case(name)
-          <> "_decoder()))"
-        }
-        Inline(inner) -> {
-          // `decode` here is the generated per-spec decode module; it
-          // has no `list` combinator. The list combinator lives on
-          // `gleam/dynamic/decode` — imported as `dyn_decode` — so we
-          // route through that.
-          let inner_decoder = inline_schema_to_decoder(inner)
-          "json.parse(text, dyn_decode.list(" <> inner_decoder <> "))"
-        }
+    Inline(ArraySchema(items:, ..)) -> {
+      let item_decoder = case items {
+        Reference(name:, ..) ->
+          "decode." <> naming.to_snake_case(name) <> "_decoder()"
+        Inline(inner) -> inline_schema_to_decoder(inner)
       }
-    Inline(openapi.StringSchema(..)) -> "json.parse(text, dyn_decode.string)"
-    Inline(openapi.IntegerSchema(..)) -> "json.parse(text, dyn_decode.int)"
-    Inline(openapi.NumberSchema(..)) -> "json.parse(text, dyn_decode.float)"
-    Inline(openapi.BooleanSchema(..)) -> "json.parse(text, dyn_decode.bool)"
-    Inline(_) -> {
-      let fn_name =
-        "decode_"
-        <> naming.to_snake_case(op_id)
-        <> "_response_"
-        <> naming.to_snake_case(http.status_code_suffix(status_code))
-      "decode." <> fn_name <> "(text)"
+      "json.parse(text, dyn_decode.list(" <> item_decoder <> "))"
     }
+    Inline(StringSchema(..) as schema_obj)
+    | Inline(IntegerSchema(..) as schema_obj)
+    | Inline(NumberSchema(..) as schema_obj)
+    | Inline(BooleanSchema(..) as schema_obj) ->
+      "json.parse(text, " <> inline_schema_to_decoder(schema_obj) <> ")"
+    Inline(ObjectSchema(..))
+    | Inline(AllOfSchema(..))
+    | Inline(OneOfSchema(..))
+    | Inline(AnyOfSchema(..)) ->
+      "decode.decode_"
+      <> naming.to_snake_case(op_id)
+      <> "_response_"
+      <> naming.to_snake_case(http.status_code_suffix(status_code))
+      <> "(text)"
   }
 }
 
