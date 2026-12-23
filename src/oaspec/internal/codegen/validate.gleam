@@ -4,6 +4,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/regexp
 import gleam/string
 import oaspec/config
+import oaspec/internal/codegen/allof_union
 import oaspec/internal/codegen/context.{type Context}
 import oaspec/internal/codegen/schema_utils
 import oaspec/internal/openapi/diagnostic
@@ -26,21 +27,17 @@ import oaspec/openapi.{
 /// surface without telling the user, which is worse than failing the spec.
 pub fn validate(ctx: Context) -> List(Diagnostic) {
   let operations = context.operations(ctx)
-  let op_errors = validate_operations(ctx, operations)
-  let opid_errors = validate_unique_operation_ids(operations)
-  let schema_errors = validate_component_schemas(ctx)
-  let schema_collision_errors = validate_unique_schema_names(ctx)
-  let security_errors = validate_security_schemes(ctx, operations)
   // A spec may declare both `Foo` and `FooList` (Kubernetes and Stripe
   // do); the codegen names the synthetic `List(Foo)` decoder
   // `decode_foo_list_items` in that case (see
   // `naming.synthetic_list_suffix`), so no collision check is needed.
   list.flatten([
-    op_errors,
-    opid_errors,
-    schema_errors,
-    schema_collision_errors,
-    security_errors,
+    list.flat_map(operations, validate_operation(_, ctx)),
+    validate_unique_operation_ids(operations),
+    validate_component_schemas(ctx),
+    validate_allof_unions(ctx),
+    validate_unique_schema_names(ctx),
+    validate_security_schemes(ctx, operations),
   ])
 }
 
@@ -51,16 +48,20 @@ pub fn validate(ctx: Context) -> List(Diagnostic) {
 fn validate_unique_operation_ids(
   operations: List(context.AnalyzedOperation),
 ) -> List(Diagnostic) {
-  let literal = group_operations_by_id(operations, fn(op_id) { op_id })
-  let by_function =
-    group_operations_by_id(operations, naming.operation_to_function_name)
-
+  let sites_by = fn(to_key: fn(String) -> String) {
+    list.map(operations, fn(entry) {
+      let context.AnalyzedOperation(op_id, _operation, path, method) = entry
+      let site = string.uppercase(spec.method_to_string(method)) <> " " <> path
+      #(to_key(op_id), site)
+    })
+    |> group_values
+  }
+  let literal = sites_by(fn(op_id) { op_id })
   let literal_errors =
-    dict.to_list(literal)
-    |> list.filter_map(fn(entry) {
-      let #(op_id, sites) = entry
-      case sites {
-        [_, _, ..] -> Ok(duplicate_operation_id_diagnostic(op_id, sites))
+    list.filter_map(dict.to_list(literal), fn(entry) {
+      case entry {
+        #(op_id, [_, _, ..] as sites) ->
+          Ok(duplicate_operation_id_diagnostic(op_id, sites))
         _ -> Error(Nil)
       }
     })
@@ -71,16 +72,14 @@ fn validate_unique_operation_ids(
   // diagnostic (same sites, same name), to avoid emitting two diagnostics
   // for the same root cause.
   let function_errors =
-    dict.to_list(by_function)
+    dict.to_list(sites_by(naming.operation_to_function_name))
     |> list.filter_map(fn(entry) {
-      let #(fn_name, sites) = entry
-      case sites {
-        [_, _, ..] -> {
-          case dict.get(literal, fn_name) {
-            Ok(literal_sites) if literal_sites == sites -> Error(Nil)
-            _ -> Ok(duplicate_function_name_diagnostic(fn_name, sites))
+      case entry {
+        #(fn_name, [_, _, ..] as sites) ->
+          case dict.get(literal, fn_name) == Ok(sites) {
+            True -> Error(Nil)
+            False -> Ok(duplicate_function_name_diagnostic(fn_name, sites))
           }
-        }
         _ -> Error(Nil)
       }
     })
@@ -88,25 +87,17 @@ fn validate_unique_operation_ids(
   list.append(literal_errors, function_errors)
 }
 
-fn group_operations_by_id(
-  operations: List(context.AnalyzedOperation),
-  key_fn: fn(String) -> String,
+/// The values of each key, in the order they appear.
+fn group_values(
+  entries: List(#(String, String)),
 ) -> Dict(String, List(String)) {
-  // Accumulate site lists in reverse (prepend is O(1)) then reverse each
-  // value once at the end, so a large spec that collides many
-  // operationIds under the same case-folded form stays O(N).
-  let reversed =
-    list.fold(operations, dict.new(), fn(acc, entry) {
-      let context.AnalyzedOperation(op_id, _operation, path, method) = entry
-      let key = key_fn(op_id)
-      let site = string.uppercase(spec.method_to_string(method)) <> " " <> path
-      case dict.get(acc, key) {
-        Ok(existing) -> dict.insert(acc, key, [site, ..existing])
-        // nolint: thrown_away_error -- dict.get's Error signals absence of key; we start a new list for the first occurrence
-        Error(_) -> dict.insert(acc, key, [site])
-      }
-    })
-  dict.map_values(reversed, fn(_key, sites) { list.reverse(sites) })
+  // Accumulate each list in reverse (prepend is O(1)), so a large spec that
+  // collides many names under the same key stays O(N).
+  list.fold(entries, dict.new(), fn(groups, entry) {
+    use values <- dict.upsert(groups, entry.0)
+    [entry.1, ..option.unwrap(values, [])]
+  })
+  |> dict.map_values(fn(_key, values) { list.reverse(values) })
 }
 
 fn duplicate_operation_id_diagnostic(
@@ -141,51 +132,64 @@ fn duplicate_function_name_diagnostic(
   )
 }
 
-/// Validate all operations for unsupported patterns.
-fn validate_operations(
+/// Validate an operation for unsupported patterns.
+fn validate_operation(
+  operation: context.AnalyzedOperation,
   ctx: Context,
-  operations: List(context.AnalyzedOperation),
 ) -> List(Diagnostic) {
-  list.flat_map(operations, fn(op) {
-    let context.AnalyzedOperation(op_id, operation, path, _method) = op
-    // All refs are guaranteed to be resolved by this point
-    let resolved_params = list.map(operation.parameters, spec.unwrap_ref)
-    let resolved_request_body = case operation.request_body {
-      Some(ref_or) -> Some(spec.unwrap_ref(ref_or))
-      None -> None
-    }
-    let resolved_responses =
-      dict.to_list(operation.responses)
-      |> list.map(fn(entry) {
-        let #(status_code, ref_or) = entry
-        #(status_code, spec.unwrap_ref(ref_or))
-      })
-      |> dict.from_list
-    let path_errors =
-      validate_path_template_params(op_id, path, resolved_params)
-    let param_errors = validate_parameters(op_id, resolved_params, ctx)
-    let body_errors = validate_request_body(op_id, resolved_request_body, ctx)
-    let response_errors = validate_responses(op_id, resolved_responses, ctx)
-    let missing_responses_errors = case dict.is_empty(resolved_responses) {
-      True -> [
-        diagnostic.validation_error_both(
-          path: op_id,
-          detail: "Operation has no responses defined. OpenAPI 3.x requires at least one response.",
-          hint: Some(
-            "Add at least one response (e.g., '200': { description: ok }) to this operation.",
-          ),
-        ),
-      ]
-      False -> []
-    }
-    list.flatten([
-      path_errors,
-      param_errors,
-      body_errors,
-      response_errors,
-      missing_responses_errors,
-    ])
-  })
+  let context.AnalyzedOperation(op_id, operation, path, _method) = operation
+  // All refs are guaranteed to be resolved by this point
+  let params = list.map(operation.parameters, spec.unwrap_ref)
+  let body_errors = case operation.request_body {
+    Some(body) -> validate_request_body(op_id, spec.unwrap_ref(body), ctx)
+    None -> []
+  }
+  let missing_responses_errors = case dict.is_empty(operation.responses) {
+    True -> [
+      validation_error(
+        op_id,
+        "Operation has no responses defined. OpenAPI 3.x requires at least one response.",
+        "Add at least one response (e.g., '200': { description: ok }) to this operation.",
+      ),
+    ]
+    False -> []
+  }
+  list.flatten([
+    validate_path_template_params(op_id, path, params),
+    list.flat_map(params, validate_parameter(op_id, _, ctx)),
+    body_errors,
+    validate_responses(op_id, operation.responses, ctx),
+    missing_responses_errors,
+  ])
+}
+
+fn validation_error(path: String, detail: String, hint: String) -> Diagnostic {
+  diagnostic.validation_error_both(path:, detail:, hint: Some(hint))
+}
+
+fn server_error(path: String, detail: String, hint: String) -> Diagnostic {
+  diagnostic.validation_error_server(path:, detail:, hint: Some(hint))
+}
+
+/// Run a check that only applies when server code is generated.
+fn when_server(
+  ctx: Context,
+  check: fn() -> List(Diagnostic),
+) -> List(Diagnostic) {
+  case context.config(ctx).mode {
+    config.Client -> []
+    config.Server | config.Both -> check()
+  }
+}
+
+/// The object a schema or `$ref` stands for; None when there is no schema
+/// or the `$ref` does not resolve, which has a diagnostic of its own.
+fn resolve_optional(
+  schema_ref: Option(SchemaRef),
+  ctx: Context,
+) -> Option(SchemaObject) {
+  use schema_ref <- option.then(schema_ref)
+  context.resolve_schema_ref(schema_ref, ctx) |> option.from_result
 }
 
 /// Validate that all {param} templates in the path have a corresponding
@@ -196,37 +200,26 @@ fn validate_path_template_params(
   path: String,
   params: List(openapi.Parameter(Resolved)),
 ) -> List(Diagnostic) {
-  let template_names = extract_path_template_names(path)
-  let path_param_names =
-    list.filter_map(params, fn(p) {
-      case p.in_ {
-        openapi.InPath -> Ok(p.name)
-        _ -> Error(Nil)
-      }
-    })
-  list.filter_map(template_names, fn(name) {
-    case list.contains(path_param_names, name) {
-      True -> Error(Nil)
-      False -> {
-        let defined = case path_param_names {
-          [] -> ""
-          names ->
-            " Defined path parameters: " <> string.join(names, ", ") <> "."
-        }
-        Ok(diagnostic.validation_error_both(
-          path: op_id <> ".path",
-          detail: "Path template parameter '{"
-            <> name
-            <> "}' in '"
-            <> path
-            <> "' has no corresponding parameter definition.",
-          hint: Some(
-            "Add a parameter definition with 'in: path' for this variable, or remove it from the path template."
-            <> defined,
-          ),
-        ))
-      }
-    }
+  let defined_names =
+    list.filter(params, fn(param) { param.in_ == openapi.InPath })
+    |> list.map(fn(param) { param.name })
+  let defined = case defined_names {
+    [] -> ""
+    names -> " Defined path parameters: " <> string.join(names, ", ") <> "."
+  }
+  extract_path_template_names(path)
+  |> list.filter(fn(name) { !list.contains(defined_names, name) })
+  |> list.map(fn(name) {
+    validation_error(
+      op_id <> ".path",
+      "Path template parameter '{"
+        <> name
+        <> "}' in '"
+        <> path
+        <> "' has no corresponding parameter definition.",
+      "Add a parameter definition with 'in: path' for this variable, or remove it from the path template."
+        <> defined,
+    )
   })
 }
 
@@ -244,60 +237,54 @@ fn extract_path_template_names(path: String) -> List(String) {
   })
 }
 
-/// Validate parameters for unsupported serialization styles.
+/// Validate a parameter for unsupported serialization styles.
 /// Supported: form (default), deepObject (query+object), exploded array,
 /// pipeDelimited / spaceDelimited (query+array only).
 /// Unsupported: matrix, label.
-fn validate_parameters(
+fn validate_parameter(
   op_id: String,
-  params: List(openapi.Parameter(Resolved)),
+  param: openapi.Parameter(Resolved),
   ctx: Context,
 ) -> List(Diagnostic) {
-  list.flat_map(params, fn(p) {
-    let path = op_id <> ".parameters." <> p.name
-    let style_errors = case p.style {
-      Some(openapi.MatrixStyle) | Some(openapi.LabelStyle) -> [
-        diagnostic.validation_error_both(
-          path: path,
-          detail: "Parameter style is not supported. Supported styles: form, simple, deepObject, pipeDelimited, spaceDelimited.",
-          hint: Some(
-            "Use style 'form', 'simple', 'deepObject', 'pipeDelimited', or 'spaceDelimited' instead.",
-          ),
-        ),
-      ]
-      Some(openapi.PipeDelimitedStyle) ->
-        validate_delimited_style(path, p, "pipeDelimited", ctx)
-      Some(openapi.SpaceDelimitedStyle) ->
-        validate_delimited_style(path, p, "spaceDelimited", ctx)
-      _ -> []
-    }
-    // Parameter.payload is ParameterContent when Parameter.content is used instead of schema.
-    // We don't support the content-based parameter serialization.
-    let content_errors = case p.payload {
-      openapi.ParameterContent(_) -> [
-        diagnostic.validation_error_both(
-          path: path,
-          detail: "Parameters using 'content' instead of 'schema' are not supported.",
-          hint: Some(
-            "Replace the 'content' field with a 'schema' field in the parameter definition.",
-          ),
-        ),
-      ]
-      openapi.ParameterSchema(_) -> []
-    }
+  let path = op_id <> ".parameters." <> param.name
+  let schema_obj = resolve_optional(spec.parameter_schema(param), ctx)
+  let style_errors = case param.style {
+    Some(openapi.MatrixStyle) | Some(openapi.LabelStyle) -> [
+      validation_error(
+        path,
+        "Parameter style is not supported. Supported styles: form, simple, deepObject, pipeDelimited, spaceDelimited.",
+        "Use style 'form', 'simple', 'deepObject', 'pipeDelimited', or 'spaceDelimited' instead.",
+      ),
+    ]
+    Some(openapi.PipeDelimitedStyle) ->
+      validate_delimited_style(path, param, schema_obj, "pipeDelimited")
+    Some(openapi.SpaceDelimitedStyle) ->
+      validate_delimited_style(path, param, schema_obj, "spaceDelimited")
+    Some(openapi.FormStyle)
+    | Some(openapi.SimpleStyle)
+    | Some(openapi.DeepObjectStyle)
+    | None -> []
+  }
+  let content_errors = case param.payload {
+    openapi.ParameterContent(_) -> [
+      validation_error(
+        path,
+        "Parameters using 'content' instead of 'schema' are not supported.",
+        "Replace the 'content' field with a 'schema' field in the parameter definition.",
+      ),
+    ]
+    openapi.ParameterSchema(_) -> []
+  }
+  list.flatten([
+    style_errors,
+    content_errors,
     // Object/complex schemas in query/header/cookie params require deepObject
     // style. Without it, codegen cannot stringify the value and falls through
     // to raw variable name, producing invalid generated code.
-    let complex_schema_errors = validate_complex_param_schema(path, p, ctx)
-    let server_structured_param_errors =
-      validate_server_structured_param(path, p, ctx)
-    list.flatten([
-      style_errors,
-      content_errors,
-      complex_schema_errors,
-      server_structured_param_errors,
-    ])
-  })
+    validate_complex_param_schema(path, param, schema_obj, ctx),
+    validate_array_param_items(path, param, schema_obj, ctx),
+    validate_server_deep_object_param(path, param, schema_obj, ctx),
+  ])
 }
 
 /// Validate pipeDelimited / spaceDelimited parameter styles.
@@ -305,191 +292,113 @@ fn validate_parameters(
 fn validate_delimited_style(
   path: String,
   param: openapi.Parameter(Resolved),
+  schema_obj: Option(SchemaObject),
   style_name: String,
-  ctx: Context,
 ) -> List(Diagnostic) {
   let location_errors = case param.in_ {
     openapi.InQuery -> []
-    _ -> [
-      diagnostic.validation_error_both(
-        path: path,
-        detail: "Parameter style '"
+    openapi.InPath | openapi.InHeader | openapi.InCookie -> [
+      validation_error(
+        path,
+        "Parameter style '"
           <> style_name
           <> "' is only supported for 'in: query'.",
-        hint: Some(
-          "Move this parameter to 'in: query' or switch to a style valid for its location.",
-        ),
+        "Move this parameter to 'in: query' or switch to a style valid for its location.",
       ),
     ]
   }
-  let schema_errors = case
-    option.then(spec.parameter_schema(param), fn(r) {
-      context.resolve_schema_ref(r, ctx) |> option.from_result
-    })
-  {
+  let schema_errors = case schema_obj {
     Some(ArraySchema(..)) -> []
     _ -> [
-      diagnostic.validation_error_both(
-        path: path,
-        detail: "Parameter style '"
-          <> style_name
-          <> "' requires an array schema.",
-        hint: Some(
-          "Change the schema to 'type: array' or switch to style 'form'.",
-        ),
+      validation_error(
+        path,
+        "Parameter style '" <> style_name <> "' requires an array schema.",
+        "Change the schema to 'type: array' or switch to style 'form'.",
       ),
     ]
   }
-  list.flatten([location_errors, schema_errors])
+  list.append(location_errors, schema_errors)
 }
 
-fn validate_server_structured_param(
+/// Array items without a string form have no wire format in a header or a
+/// cookie. In a query the client sends the array as JSON
+/// (`<param>=<JSON array string>`, the same shape used for form-urlencoded
+/// composite fields), but the server decoder still requires primitive items.
+fn validate_array_param_items(
   path: String,
   param: openapi.Parameter(Resolved),
+  schema_obj: Option(SchemaObject),
   ctx: Context,
 ) -> List(Diagnostic) {
-  let schema_obj =
-    option.then(spec.parameter_schema(param), fn(r) {
-      context.resolve_schema_ref(r, ctx) |> option.from_result
-    })
-  // Array parameters with non-primitive items would panic in
-  // both client and server codegen with "inline composite schema
-  // reached to_string_fn after hoist" because `to_string_fn` has no
-  // path for composite item types — even after hoist promotes the
-  // item to a `$ref`, `to_string_fn` recurses into the resolved
-  // ObjectSchema and hits the same panic. Reject in BOTH modes
-  // when the items resolve to a non-primitive shape.
-  let array_errors = case param.in_, schema_obj {
-    // Query array parameters with non-primitive items take the JSON
-    // escape hatch on the client side (`<param>=<JSON array string>`,
-    // the same shape used for form-urlencoded
-    // composite fields). The server decoder still requires primitive
-    // items, so the diagnostic remains gated to server mode.
-    openapi.InQuery, Some(ArraySchema(items:, ..)) ->
-      case schema_utils.resolves_to_primitive(items, ctx) {
-        True -> []
-        False ->
-          case context.config(ctx).mode {
-            config.Client -> []
-            _ -> [
-              diagnostic.validation_error_server(
-                path: path,
-                detail: "Query array parameters are only supported for primitive items (string, integer, number, boolean), whether inline or via $ref, in server code generation.",
-                hint: Some(
-                  "Switch to mode: client to use the JSON escape hatch, or replace the item schema with a primitive type.",
-                ),
-              ),
-            ]
-          }
-      }
-    openapi.InHeader, Some(ArraySchema(items:, ..)) ->
-      case schema_utils.resolves_to_primitive(items, ctx) {
-        True -> []
-        False -> [
-          diagnostic.validation_error_both(
-            path: path,
-            detail: "Header array parameters are only supported for primitive items (string, integer, number, boolean), whether inline or via $ref.",
-            hint: Some(
-              "Replace the item schema with a primitive type (string, integer, number, boolean).",
-            ),
-          ),
-        ]
-      }
-    // Cookie array params take the same
-    // exploded-array codegen path as query/header (see
-    // `client_request.generate_exploded_array_query_param`-style
-    // emission), so a non-primitive item schema would panic in
-    // `to_string_fn` for them too. Reject in both modes.
-    openapi.InCookie, Some(ArraySchema(items:, ..)) ->
-      case schema_utils.resolves_to_primitive(items, ctx) {
-        True -> []
-        False -> [
-          diagnostic.validation_error_both(
-            path: path,
-            detail: "Cookie array parameters are only supported for primitive items (string, integer, number, boolean), whether inline or via $ref.",
-            hint: Some(
-              "Replace the item schema with a primitive type (string, integer, number, boolean).",
-            ),
-          ),
-        ]
-      }
-    _, _ -> []
+  let has_complex_items = case schema_obj {
+    Some(ArraySchema(items:, ..)) ->
+      !schema_utils.resolves_to_primitive(items, ctx)
+    _ -> False
   }
-  // The deepObject server-only constraint (primitive scalars /
-  // primitive arrays only) stays gated to server mode — the client
-  // emitter handles nested objects.
-  let deep_object_errors = case context.config(ctx).mode {
-    config.Client -> []
-    _ -> validate_server_deep_object_param(path, param, ctx)
+  let single_value_error = fn(location) {
+    validation_error(
+      path,
+      location
+        <> " array parameters are only supported for primitive items (string, integer, number, boolean), whether inline or via $ref.",
+      "Replace the item schema with a primitive type (string, integer, number, boolean).",
+    )
   }
-  list.flatten([array_errors, deep_object_errors])
+  case has_complex_items, param.in_ {
+    False, _ | True, openapi.InPath -> []
+    True, openapi.InQuery -> {
+      use <- when_server(ctx)
+      [
+        server_error(
+          path,
+          "Query array parameters are only supported for primitive items (string, integer, number, boolean), whether inline or via $ref, in server code generation.",
+          "Switch to mode: client to use the JSON escape hatch, or replace the item schema with a primitive type.",
+        ),
+      ]
+    }
+    True, openapi.InHeader -> [single_value_error("Header")]
+    True, openapi.InCookie -> [single_value_error("Cookie")]
+  }
 }
 
 fn validate_server_deep_object_param(
   path: String,
   param: openapi.Parameter(Resolved),
+  schema_obj: Option(SchemaObject),
   ctx: Context,
 ) -> List(Diagnostic) {
-  case
-    param.in_,
-    param.style,
-    option.then(spec.parameter_schema(param), fn(r) {
-      context.resolve_schema_ref(r, ctx) |> option.from_result
-    })
-  {
+  use <- when_server(ctx)
+  case param.in_, param.style, schema_obj {
     openapi.InQuery,
       Some(openapi.DeepObjectStyle),
       Some(ObjectSchema(properties:, ..))
-    ->
-      dict.to_list(properties)
-      |> list.flat_map(fn(entry) {
-        let #(prop_name, prop_ref) = entry
-        case deep_object_server_leaf_supported(prop_ref, ctx) {
-          True -> []
-          False -> [
-            diagnostic.validation_error_server(
-              path: path <> "." <> prop_name,
-              detail: "deepObject properties are only supported for inline primitive scalars and inline primitive array leaves in server code generation.",
-              hint: Some(
-                "Simplify deepObject properties to primitive scalars or primitive arrays.",
-              ),
-            ),
-          ]
-        }
-      })
+    -> {
+      use #(name, property) <- list.filter_map(dict.to_list(properties))
+      case deep_object_server_leaf_supported(property, ctx) {
+        True -> Error(Nil)
+        False ->
+          Ok(server_error(
+            path <> "." <> name,
+            "deepObject properties are only supported for inline primitive scalars and inline primitive array leaves in server code generation.",
+            "Simplify deepObject properties to primitive scalars or primitive arrays.",
+          ))
+      }
+    }
     _, _, _ -> []
   }
 }
 
+/// Client-mode codegen expands nested object properties into
+/// bracketed-bracketed query keys, but server-mode decoding requires
+/// primitive scalars / inline-item primitive arrays.
 fn deep_object_server_leaf_supported(
   schema_ref: SchemaRef,
   ctx: Context,
 ) -> Bool {
-  // Client-mode codegen expands nested object properties into
-  // bracketed-bracketed query keys, but server-mode decoding requires
-  // primitive scalars / primitive arrays.
-  case schema_ref {
-    Inline(StringSchema(..))
-    | Inline(IntegerSchema(..))
-    | Inline(NumberSchema(..))
-    | Inline(BooleanSchema(..))
-    | Inline(ArraySchema(items: Inline(StringSchema(..)), ..))
-    | Inline(ArraySchema(items: Inline(IntegerSchema(..)), ..))
-    | Inline(ArraySchema(items: Inline(NumberSchema(..)), ..))
-    | Inline(ArraySchema(items: Inline(BooleanSchema(..)), ..)) -> True
-    Reference(..) ->
-      case context.resolve_schema_ref(schema_ref, ctx) |> option.from_result {
-        Some(StringSchema(..))
-        | Some(IntegerSchema(..))
-        | Some(NumberSchema(..))
-        | Some(BooleanSchema(..))
-        | Some(ArraySchema(items: Inline(StringSchema(..)), ..))
-        | Some(ArraySchema(items: Inline(IntegerSchema(..)), ..))
-        | Some(ArraySchema(items: Inline(NumberSchema(..)), ..))
-        | Some(ArraySchema(items: Inline(BooleanSchema(..)), ..)) -> True
-        _ -> False
-      }
-    _ -> False
+  case context.resolve_schema_ref(schema_ref, ctx) {
+    Ok(ArraySchema(items: Inline(_) as items, ..)) ->
+      schema_utils.resolves_to_primitive(items, ctx)
+    Ok(ArraySchema(items: Reference(..), ..)) -> False
+    _ -> schema_utils.resolves_to_primitive(schema_ref, ctx)
   }
 }
 
@@ -517,350 +426,238 @@ fn deep_object_server_leaf_supported(
 fn validate_complex_param_schema(
   path: String,
   param: openapi.Parameter(Resolved),
+  schema_obj: Option(SchemaObject),
   ctx: Context,
 ) -> List(Diagnostic) {
-  case param.style {
-    Some(openapi.DeepObjectStyle) ->
-      // deepObject supports one level of object nesting only.
-      // Reject nested object properties since codegen produces
-      // invalid code (e.g., uri.percent_encode(filter.meta)).
-      validate_deep_object_no_nested_objects(path, param, ctx)
-    _ ->
-      case
-        option.then(spec.parameter_schema(param), fn(r) {
-          context.resolve_schema_ref(r, ctx) |> option.from_result
-        })
-      {
-        Some(ObjectSchema(..))
-        | Some(AllOfSchema(..))
-        | Some(OneOfSchema(..))
-        | Some(AnyOfSchema(..)) ->
-          case param.in_ {
-            openapi.InPath ->
-              case context.config(ctx).mode {
-                config.Client -> []
-                _ -> [
-                  diagnostic.validation_error_server(
-                    path: path,
-                    detail: "Complex path parameters are not supported for server code generation.",
-                    hint: Some(
-                      "Use a simple scalar type (string, integer, number, boolean) for path parameters.",
-                    ),
-                  ),
-                ]
-              }
-            _ -> [
-              diagnostic.validation_warning_both(
-                path: path,
-                detail: "Complex schema (object/oneOf/allOf/anyOf) parameter has no explicit 'style'; falling back to form-style serialization. This works for oneOf-of-primitives and shallow objects but may not match the spec author's intent for deeply nested objects.",
-                hint: Some(
-                  "Declare 'style: deepObject' explicitly if the parameter encodes a structured object.",
-                ),
-              ),
-            ]
-          }
-        _ -> []
+  case param.style, schema_obj {
+    Some(openapi.DeepObjectStyle), Some(ObjectSchema(properties:, ..)) ->
+      validate_deep_object_composites(path, properties, ctx)
+    Some(openapi.DeepObjectStyle), _ -> []
+    _, Some(ObjectSchema(..))
+    | _, Some(AllOfSchema(..))
+    | _, Some(OneOfSchema(..))
+    | _, Some(AnyOfSchema(..))
+    ->
+      case param.in_ {
+        openapi.InPath -> {
+          use <- when_server(ctx)
+          [
+            server_error(
+              path,
+              "Complex path parameters are not supported for server code generation.",
+              "Use a simple scalar type (string, integer, number, boolean) for path parameters.",
+            ),
+          ]
+        }
+        openapi.InQuery | openapi.InHeader | openapi.InCookie -> [
+          diagnostic.validation_warning_both(
+            path: path,
+            detail: "Complex schema (object/oneOf/allOf/anyOf) parameter has no explicit 'style'; falling back to form-style serialization. This works for oneOf-of-primitives and shallow objects but may not match the spec author's intent for deeply nested objects.",
+            hint: Some(
+              "Declare 'style: deepObject' explicitly if the parameter encodes a structured object.",
+            ),
+          ),
+        ]
       }
+    _, _ -> []
   }
 }
 
-/// Validate that a deepObject parameter has no unsupported property
-/// shapes. an object-typed property is allowed (encoded
-/// as `parent[outer][inner]=value` and modeled as `Dict(String, String)`
-/// in the generated client). Composite properties (`oneOf` / `anyOf` /
-/// `allOf`) take the JSON escape hatch — `parent[<prop>]=<JSON
-/// string>` — the same shape used for form-urlencoded
-/// composite fields, on the client side. The server decoder does
-/// not yet handle the JSON-escaped form, so the diagnostic stays
-/// gated to server mode.
-fn validate_deep_object_no_nested_objects(
+/// Composite properties of a deepObject parameter take the JSON escape
+/// hatch — `parent[<prop>]=<JSON string>`, the same shape used for
+/// form-urlencoded composite fields — on the client side. The server decoder
+/// does not handle the JSON-escaped form.
+fn validate_deep_object_composites(
   path: String,
-  param: openapi.Parameter(Resolved),
+  properties: Dict(String, SchemaRef),
   ctx: Context,
 ) -> List(Diagnostic) {
-  case context.config(ctx).mode {
-    config.Client -> []
-    _ ->
-      case
-        option.then(spec.parameter_schema(param), fn(r) {
-          context.resolve_schema_ref(r, ctx) |> option.from_result
-        })
-      {
-        Some(ObjectSchema(properties:, ..)) ->
-          dict.to_list(properties)
-          |> list.flat_map(fn(entry) {
-            let #(prop_name, prop_ref) = entry
-            case
-              context.resolve_schema_ref(prop_ref, ctx) |> option.from_result
-            {
-              Some(ObjectSchema(..)) | Some(AllOfSchema(..)) -> []
-              Some(OneOfSchema(..)) | Some(AnyOfSchema(..)) -> [
-                diagnostic.validation_error_server(
-                  path: path <> "." <> prop_name,
-                  detail: "Nested oneOf/anyOf properties in deepObject parameters are not supported in server code generation. Only primitive scalars, primitive arrays, and single-level nested objects (Dict(String, String)) are supported.",
-                  hint: Some(
-                    "Switch to mode: client to use the JSON escape hatch, or flatten the property structure.",
-                  ),
-                ),
-              ]
-              _ -> []
-            }
-          })
-        _ -> []
-      }
+  use <- when_server(ctx)
+  use #(name, property) <- list.filter_map(dict.to_list(properties))
+  case context.resolve_schema_ref(property, ctx) {
+    Ok(OneOfSchema(..)) | Ok(AnyOfSchema(..)) ->
+      Ok(server_error(
+        path <> "." <> name,
+        "Nested oneOf/anyOf properties in deepObject parameters are not supported in server code generation. Only primitive scalars, primitive arrays, and single-level nested objects (Dict(String, String)) are supported.",
+        "Switch to mode: client to use the JSON escape hatch, or flatten the property structure.",
+      ))
+    _ -> Error(Nil)
   }
 }
 
 /// Validate request body for unsupported patterns.
 fn validate_request_body(
   op_id: String,
-  request_body: Option(openapi.RequestBody(Resolved)),
+  body: openapi.RequestBody(Resolved),
   ctx: Context,
 ) -> List(Diagnostic) {
-  case request_body {
+  let path = op_id <> ".requestBody"
+  let unsupported =
+    list.find(dict.keys(body.content), fn(name) {
+      !content_type.is_supported_request(content_type.from_string(name))
+    })
+  let content_type_errors = case unsupported {
+    Error(Nil) -> []
+    Ok(name) -> [
+      validation_error(
+        path,
+        "Content type '"
+          <> name
+          <> "' is not supported. Supported request content types: application/json (and +json suffix types), text/plain, multipart/form-data, application/x-www-form-urlencoded, application/octet-stream, */*.",
+        "Use application/json (or a +json suffix type like application/problem+json), text/plain, multipart/form-data, application/x-www-form-urlencoded, application/octet-stream, or */*.",
+      ),
+    ]
+  }
+  let form = body_object(body, "application/x-www-form-urlencoded", ctx)
+  let multipart = body_object(body, "multipart/form-data", ctx)
+  list.flatten([
+    content_type_errors,
+    list.flat_map(dict.values(body.content), validate_media_type_schema(
+      path,
+      _,
+      ctx,
+    )),
+    validate_multipart_fields(path, multipart, ctx),
+    require_object_body(path, form, "application/x-www-form-urlencoded"),
+    require_sole_content_type(
+      path,
+      body,
+      "application/x-www-form-urlencoded",
+      ctx,
+    ),
+    validate_form_urlencoded_fields(path, form, ctx),
+    require_sole_content_type(path, body, "multipart/form-data", ctx),
+    validate_server_multipart_fields(path, multipart, ctx),
+    validate_server_request_body_content_types(path, body, ctx),
+  ])
+}
+
+fn validate_media_type_schema(
+  path: String,
+  media_type: openapi.MediaType,
+  ctx: Context,
+) -> List(Diagnostic) {
+  case media_type.schema {
+    Some(schema_ref) -> validate_schema_ref_recursive(path, schema_ref, ctx)
     None -> []
-    Some(rb) -> {
-      let content_keys = dict.keys(rb.content)
-      let unsupported =
-        list.filter(content_keys, fn(key) {
-          !content_type.is_supported_request(content_type.from_string(key))
-        })
-      let content_type_errors = case unsupported {
-        [] -> []
-        [media_type, ..] -> [
-          diagnostic.validation_error_both(
-            path: op_id <> ".requestBody",
-            detail: "Content type '"
-              <> media_type
-              <> "' is not supported. Supported request content types: application/json (and +json suffix types), text/plain, multipart/form-data, application/x-www-form-urlencoded, application/octet-stream, */*.",
-            hint: Some(
-              "Use application/json (or a +json suffix type like application/problem+json), text/plain, multipart/form-data, application/x-www-form-urlencoded, application/octet-stream, or */*.",
-            ),
-          ),
-        ]
-      }
-      // Recurse into request body schemas
-      let schema_errors =
-        dict.to_list(rb.content)
-        |> list.flat_map(fn(entry) {
-          let #(_media_type, media_type) = entry
-          case media_type.schema {
-            Some(schema_ref) ->
-              validate_schema_ref_recursive(
-                op_id <> ".requestBody",
-                schema_ref,
-                ctx,
-              )
-            None -> []
-          }
-        })
-      let multipart_field_errors =
-        validate_multipart_request_body_fields(op_id, rb.content, ctx)
-      let form_urlencoded_errors =
-        validate_form_urlencoded_schema(op_id, rb.content, ctx)
-      let server_form_urlencoded_errors =
-        validate_server_form_urlencoded_request_body(
-          op_id,
-          rb.content,
-          content_keys,
-          ctx,
-        )
-      let server_multipart_errors =
-        validate_server_multipart_request_body(
-          op_id,
-          rb.content,
-          content_keys,
-          ctx,
-        )
-      // Server router has explicit typed support for application/json,
-      // application/x-www-form-urlencoded, and multipart/form-data. Other
-      // supported content types still fall back to raw String and must be
-      // rejected here.
-      let server_body_errors =
-        validate_server_request_body_content_types(op_id, content_keys, ctx)
-      list.flatten([
-        content_type_errors,
-        schema_errors,
-        multipart_field_errors,
-        form_urlencoded_errors,
-        server_form_urlencoded_errors,
-        server_multipart_errors,
-        server_body_errors,
-      ])
+  }
+}
+
+/// The schema of the body's `content_type`, if it has one.
+fn body_object(
+  body: openapi.RequestBody(Resolved),
+  content_type: String,
+  ctx: Context,
+) -> Option(SchemaObject) {
+  case dict.get(body.content, content_type) {
+    Ok(media_type) -> resolve_optional(media_type.schema, ctx)
+    Error(Nil) -> None
+  }
+}
+
+fn object_entries(
+  schema_obj: Option(SchemaObject),
+) -> List(#(String, SchemaRef)) {
+  case schema_obj {
+    Some(ObjectSchema(properties:, ..)) -> dict.to_list(properties)
+    _ -> []
+  }
+}
+
+/// Non-object schemas produce empty form bodies in the generated code.
+fn require_object_body(
+  path: String,
+  schema_obj: Option(SchemaObject),
+  content_type: String,
+) -> List(Diagnostic) {
+  case schema_obj {
+    Some(ObjectSchema(..)) | None -> []
+    Some(_) -> [
+      validation_error(
+        path,
+        content_type <> " request bodies must use an object schema.",
+        "Wrap fields in an object schema with properties for each form field.",
+      ),
+    ]
+  }
+}
+
+/// The router reads a form or multipart body only when it is the only
+/// content type of the operation.
+fn require_sole_content_type(
+  path: String,
+  body: openapi.RequestBody(Resolved),
+  content_type: String,
+  ctx: Context,
+) -> List(Diagnostic) {
+  use <- when_server(ctx)
+  case dict.has_key(body.content, content_type), dict.size(body.content) > 1 {
+    True, True -> [
+      server_error(
+        path,
+        content_type
+          <> " request bodies are only supported as the sole request content type for server code generation.",
+        "Remove other content type definitions from this operation's request body.",
+      ),
+    ]
+    _, _ -> []
+  }
+}
+
+fn validate_multipart_fields(
+  path: String,
+  schema_obj: Option(SchemaObject),
+  ctx: Context,
+) -> List(Diagnostic) {
+  let field_errors = {
+    use #(name, field) <- list.filter_map(object_entries(schema_obj))
+    case multipart_field_is_stringifiable(field, ctx) {
+      True -> Error(Nil)
+      False ->
+        Ok(validation_error(
+          path <> ".multipart." <> name,
+          "multipart/form-data fields must be string, integer, number, boolean, binary, or string enums.",
+          "Use a primitive scalar type, binary, or string enum for multipart fields.",
+        ))
     }
   }
+  list.append(
+    field_errors,
+    require_object_body(path, schema_obj, "multipart/form-data"),
+  )
 }
 
-fn validate_multipart_request_body_fields(
-  op_id: String,
-  content: dict.Dict(String, openapi.MediaType),
+/// The client accepts every shape `form_urlencoded_field_codegen_safe`
+/// green-lights — primitives, primitive arrays at any depth, nested objects
+/// at any depth, arrays of objects. The server decoder is more constrained:
+/// it requires shallow primitive-leaf shapes.
+fn validate_form_urlencoded_fields(
+  path: String,
+  schema_obj: Option(SchemaObject),
   ctx: Context,
 ) -> List(Diagnostic) {
-  case dict.get(content, "multipart/form-data") {
-    Ok(media_type) ->
-      case
-        option.then(media_type.schema, fn(r) {
-          context.resolve_schema_ref(r, ctx) |> option.from_result
-        })
-      {
-        Some(ObjectSchema(properties:, ..)) ->
-          dict.to_list(properties)
-          |> list.flat_map(fn(entry) {
-            let #(field_name, field_schema) = entry
-            case multipart_field_is_stringifiable(field_schema, ctx) {
-              True -> []
-              False -> [
-                diagnostic.validation_error_both(
-                  path: op_id <> ".requestBody.multipart." <> field_name,
-                  detail: "multipart/form-data fields must be string, integer, number, boolean, binary, or string enums.",
-                  hint: Some(
-                    "Use a primitive scalar type, binary, or string enum for multipart fields.",
-                  ),
-                ),
-              ]
-            }
-          })
-        Some(_) -> [
-          diagnostic.validation_error_both(
-            path: op_id <> ".requestBody",
-            detail: "multipart/form-data request bodies must use an object schema.",
-            hint: Some(
-              "Wrap fields in an object schema with properties for each form field.",
-            ),
-          ),
-        ]
-        None -> []
-      }
-    // nolint: thrown_away_error -- absence of the content type means there is nothing to validate here
-    Error(_) -> []
-  }
-}
-
-/// Validate that application/x-www-form-urlencoded uses an object schema.
-/// Non-object schemas produce empty form bodies in the generated code.
-fn validate_form_urlencoded_schema(
-  op_id: String,
-  content: dict.Dict(String, openapi.MediaType),
-  ctx: Context,
-) -> List(Diagnostic) {
-  case dict.get(content, "application/x-www-form-urlencoded") {
-    Ok(media_type) ->
-      case
-        option.then(media_type.schema, fn(r) {
-          context.resolve_schema_ref(r, ctx) |> option.from_result
-        })
-      {
-        Some(ObjectSchema(..)) -> []
-        Some(_) -> [
-          diagnostic.validation_error_both(
-            path: op_id <> ".requestBody",
-            detail: "application/x-www-form-urlencoded request bodies must use an object schema.",
-            hint: Some(
-              "Wrap fields in an object schema with properties for each form field.",
-            ),
-          ),
-        ]
-        None -> []
-      }
-    // nolint: thrown_away_error -- absence of the content type means there is nothing to validate here
-    Error(_) -> []
-  }
-}
-
-/// Validate that request body content types are supported for server codegen.
-/// Server router only handles application/json with typed decode; other types
-/// that pass the general is_supported_request check (multipart/form-data,
-/// application/x-www-form-urlencoded) are passed as raw String which breaks
-/// the typed body contract.
-fn validate_server_form_urlencoded_request_body(
-  op_id: String,
-  content: dict.Dict(String, openapi.MediaType),
-  content_keys: List(String),
-  ctx: Context,
-) -> List(Diagnostic) {
-  // Nested arrays inside a form-urlencoded body's nested
-  // objects would panic the client codegen too — `generate_form_nested_object`
-  // routes them through `multipart_field_to_string_fn`, which calls
-  // `to_string_fn` on an Inline ArraySchema and hits the
-  // "inline schema reached to_string_fn after hoist" panic. Reject
-  // those shapes in BOTH modes; the server-mode-only multi-content
-  // restriction stays gated to server.
-  let server_mode_errors = case context.config(ctx).mode {
-    config.Client -> []
-    _ ->
-      case dict.get(content, "application/x-www-form-urlencoded") {
-        Ok(_) ->
-          case list.length(content_keys) > 1 {
-            True -> [
-              diagnostic.validation_error_server(
-                path: op_id <> ".requestBody",
-                detail: "application/x-www-form-urlencoded request bodies are only supported as the sole request content type for server code generation.",
-                hint: Some(
-                  "Remove other content type definitions from this operation's request body.",
-                ),
-              ),
-            ]
-            False -> []
-          }
-        // nolint: thrown_away_error -- absence of the content type means there is nothing to validate here
-        Error(_) -> []
-      }
-  }
-
-  let field_errors = case
-    dict.get(content, "application/x-www-form-urlencoded")
+  use #(name, field) <- list.filter_map(object_entries(schema_obj))
+  let path = path <> ".form." <> name
+  case
+    form_urlencoded_field_codegen_safe(field, ctx),
+    form_urlencoded_server_field_supported(field, ctx, 0)
   {
-    Ok(media_type) ->
-      case
-        option.then(media_type.schema, fn(r) {
-          context.resolve_schema_ref(r, ctx) |> option.from_result
-        })
-      {
-        Some(ObjectSchema(properties:, ..)) ->
-          dict.to_list(properties)
-          |> list.flat_map(fn(entry) {
-            let #(field_name, field_schema) = entry
-            // Client codegen accepts every shape this predicate
-            // green-lights — primitives, primitive arrays at any
-            // depth, nested objects at any depth, arrays of objects.
-            // The server decoder is more constrained: it requires
-            // shallow primitive-leaf shapes, so surface a server-only
-            // diagnostic for the shapes the client handles but the
-            // server doesn't.
-            let client_safe =
-              form_urlencoded_field_codegen_safe(field_schema, ctx)
-            let server_safe =
-              form_urlencoded_server_field_supported(field_schema, ctx, 0)
-            case client_safe, server_safe {
-              True, True -> []
-              True, False -> [
-                diagnostic.validation_error_server(
-                  path: op_id <> ".requestBody.form." <> field_name,
-                  detail: "application/x-www-form-urlencoded server request bodies only support primitive scalars, primitive arrays at the top level, and nested objects with primitive leaves (max 5 levels). Nested arrays-within-objects, oneOf, anyOf, and allOf properties are not yet supported on the server side.",
-                  hint: Some(
-                    "Switch to mode: client for now, or simplify to primitive scalars, primitive arrays at the top level, or shallow nested objects with primitive leaves.",
-                  ),
-                ),
-              ]
-              False, _ -> [
-                diagnostic.validation_error_both(
-                  path: op_id <> ".requestBody.form." <> field_name,
-                  detail: "application/x-www-form-urlencoded request body field has a shape the codegen does not yet know how to serialise.",
-                  hint: Some(
-                    "Switch this field to a concrete primitive, object, array, or composite schema, or set encoding."
-                    <> field_name
-                    <> ".contentType: application/json to opt the field into the JSON escape hatch.",
-                  ),
-                ),
-              ]
-            }
-          })
-        _ -> []
-      }
-    // nolint: thrown_away_error -- absence of the content type means there is nothing to validate here
-    Error(_) -> []
+    True, True -> Error(Nil)
+    True, False ->
+      Ok(server_error(
+        path,
+        "application/x-www-form-urlencoded server request bodies only support primitive scalars, primitive arrays at the top level, and nested objects with primitive leaves (max 5 levels). Nested arrays-within-objects, oneOf, anyOf, and allOf properties are not yet supported on the server side.",
+        "Switch to mode: client for now, or simplify to primitive scalars, primitive arrays at the top level, or shallow nested objects with primitive leaves.",
+      ))
+    False, _ ->
+      Ok(validation_error(
+        path,
+        "application/x-www-form-urlencoded request body field has a shape the codegen does not yet know how to serialise.",
+        "Switch this field to a concrete primitive, object, array, or composite schema, or set encoding."
+          <> name
+          <> ".contentType: application/json to opt the field into the JSON escape hatch.",
+      ))
   }
-  list.append(server_mode_errors, field_errors)
 }
 
 /// Predicate matching the server-side decode contract today:
@@ -875,301 +672,156 @@ fn form_urlencoded_server_field_supported(
   ctx: Context,
   depth: Int,
 ) -> Bool {
-  case context.resolve_schema_ref(schema_ref, ctx) |> option.from_result {
-    Some(StringSchema(..))
-    | Some(IntegerSchema(..))
-    | Some(NumberSchema(..))
-    | Some(BooleanSchema(..)) -> True
-    Some(ArraySchema(items:, ..)) ->
-      case context.resolve_schema_ref(items, ctx) |> option.from_result {
-        Some(StringSchema(..))
-        | Some(IntegerSchema(..))
-        | Some(NumberSchema(..))
-        | Some(BooleanSchema(..)) -> True
-        _ -> False
-      }
-    Some(ObjectSchema(properties:, ..)) if depth < 5 ->
-      dict.to_list(properties)
-      |> list.all(fn(entry) {
-        let #(_, child_schema) = entry
-        form_urlencoded_server_field_supported(child_schema, ctx, depth + 1)
-      })
-    _ -> False
+  case context.resolve_schema_ref(schema_ref, ctx) {
+    Ok(ArraySchema(items:, ..)) ->
+      schema_utils.resolves_to_primitive(items, ctx)
+    Ok(ObjectSchema(properties:, ..)) if depth < 5 ->
+      list.all(dict.values(properties), form_urlencoded_server_field_supported(
+        _,
+        ctx,
+        depth + 1,
+      ))
+    _ -> schema_utils.resolves_to_primitive(schema_ref, ctx)
   }
 }
 
 /// Form-urlencoded shape predicate. Accepts every shape the codegen
 /// can render via the bracket-index wire format
 /// (`field[a][b][0][c]=v`, Stripe / qs `indices` compatible):
-/// primitive scalars, primitive arrays at any depth, nested objects
-/// at any depth, and arrays-of-objects (whose items the hoist pass
-/// has already promoted to a `Reference`, so the codegen sees a
+/// primitive scalars, arrays and nested objects at any depth (the hoist pass
+/// has already promoted object items to a `Reference`, so the codegen sees a
 /// nameable `ObjectSchema` here).
 ///
-/// Composite shapes (`oneOf` / `anyOf` / `allOf`) at the field level
+/// Composite shapes (`oneOf` / `anyOf` / `allOf`) at the field or item level
 /// also pass: they take the JSON-escape-hatch branch in the client
 /// emitter (`field=<percent-encoded JSON string>`), the same shape
 /// `encoding.<field>.contentType: application/json` would request
 /// explicitly. Without this branch real-world specs (Stripe, GitHub)
 /// would validate-reject for ~hundreds of fields with no spec change
-/// the user can make.
+/// the user can make. What is left to reject is a `$ref` that does not
+/// resolve.
 fn form_urlencoded_field_codegen_safe(
   schema_ref: SchemaRef,
   ctx: Context,
 ) -> Bool {
-  case context.resolve_schema_ref(schema_ref, ctx) |> option.from_result {
-    Some(StringSchema(..))
-    | Some(IntegerSchema(..))
-    | Some(NumberSchema(..))
-    | Some(BooleanSchema(..)) -> True
-    Some(ArraySchema(items:, ..)) ->
-      form_urlencoded_array_items_codegen_safe(items, ctx)
-    Some(ObjectSchema(properties:, ..)) ->
-      dict.to_list(properties)
-      |> list.all(fn(entry) {
-        let #(_, child_schema) = entry
-        form_urlencoded_field_codegen_safe(child_schema, ctx)
-      })
-    Some(OneOfSchema(..)) | Some(AnyOfSchema(..)) | Some(AllOfSchema(..)) ->
-      True
-    _ -> False
+  case context.resolve_schema_ref(schema_ref, ctx) {
+    Ok(ArraySchema(items:, ..)) ->
+      form_urlencoded_field_codegen_safe(items, ctx)
+    Ok(ObjectSchema(properties:, ..)) ->
+      list.all(dict.values(properties), form_urlencoded_field_codegen_safe(
+        _,
+        ctx,
+      ))
+    Ok(_) -> True
+    // nolint: thrown_away_error -- the caller reports the field
+    Error(_) -> False
   }
 }
 
-/// Items of an array inside a form-urlencoded body may be a primitive
-/// scalar (rendered as `key[i]=v`), a primitive array (rendered as
-/// `key[i][j]=v`), or an object whose properties recurse through the
-/// same predicate (rendered as `key[i][prop]=v`).
-///
-/// Composites at the item level (`items: { anyOf: ... }`, common in
-/// the Stripe spec on `documents.<kind>.files.items`) escalate the
-/// whole containing field to the JSON escape hatch, just like a
-/// composite at the field level would. They pass the predicate so
-/// the field is not validate-rejected; the client emitter recognises
-/// the composite-via-items shape and emits a single JSON-encoded
-/// form value for the entire field.
-fn form_urlencoded_array_items_codegen_safe(
-  items: SchemaRef,
-  ctx: Context,
-) -> Bool {
-  case context.resolve_schema_ref(items, ctx) |> option.from_result {
-    Some(StringSchema(..))
-    | Some(IntegerSchema(..))
-    | Some(NumberSchema(..))
-    | Some(BooleanSchema(..)) -> True
-    Some(ArraySchema(items: inner_items, ..)) ->
-      form_urlencoded_array_items_codegen_safe(inner_items, ctx)
-    Some(ObjectSchema(properties:, ..)) ->
-      dict.to_list(properties)
-      |> list.all(fn(entry) {
-        let #(_, child_schema) = entry
-        form_urlencoded_field_codegen_safe(child_schema, ctx)
-      })
-    Some(OneOfSchema(..)) | Some(AnyOfSchema(..)) | Some(AllOfSchema(..)) ->
-      True
-    _ -> False
-  }
-}
-
+/// Server router has explicit typed support for application/json,
+/// application/x-www-form-urlencoded, and multipart/form-data, and passes
+/// text/plain, application/octet-stream and */* through as they are. Other
+/// supported content types would fall back to a raw String and must be
+/// rejected here.
 fn validate_server_request_body_content_types(
-  op_id: String,
-  content_keys: List(String),
+  path: String,
+  body: openapi.RequestBody(Resolved),
   ctx: Context,
 ) -> List(Diagnostic) {
-  case context.config(ctx).mode {
-    config.Client -> []
-    _ -> {
-      let non_json_but_supported =
-        list.filter(content_keys, fn(key) {
-          key != "application/json"
-          && key != "application/x-www-form-urlencoded"
-          && key != "multipart/form-data"
-          && key != "application/octet-stream"
-          && key != "text/plain"
-          // */* lands in the same lane as
-          // application/octet-stream — raw bytes through the server's
-          // body parameter — so server codegen accepts it too.
-          && key != "*/*"
-          && content_type.is_supported_request(content_type.from_string(key))
-        })
-      list.map(non_json_but_supported, fn(media_type) {
-        diagnostic.validation_error_server(
-          path: op_id <> ".requestBody",
-          detail: "Content type '"
-            <> media_type
-            <> "' is not supported for server code generation. Server router only supports application/json request bodies with typed decoding.",
-          hint: Some(
-            "Use application/json for typed server request bodies, or multipart/form-data, application/x-www-form-urlencoded, application/octet-stream, text/plain, or */* for non-JSON payloads.",
-          ),
-        )
-      })
-    }
-  }
+  use <- when_server(ctx)
+  let routed = [
+    "application/json", "application/x-www-form-urlencoded",
+    "multipart/form-data", "application/octet-stream", "text/plain", "*/*",
+  ]
+  dict.keys(body.content)
+  |> list.filter(fn(name) {
+    !list.contains(routed, name)
+    && content_type.is_supported_request(content_type.from_string(name))
+  })
+  |> list.map(fn(name) {
+    server_error(
+      path,
+      "Content type '"
+        <> name
+        <> "' is not supported for server code generation. Server router only supports application/json request bodies with typed decoding.",
+      "Use application/json for typed server request bodies, or multipart/form-data, application/x-www-form-urlencoded, application/octet-stream, text/plain, or */* for non-JSON payloads.",
+    )
+  })
 }
 
-fn validate_server_multipart_request_body(
-  op_id: String,
-  content: dict.Dict(String, openapi.MediaType),
-  content_keys: List(String),
+fn validate_server_multipart_fields(
+  path: String,
+  schema_obj: Option(SchemaObject),
   ctx: Context,
 ) -> List(Diagnostic) {
-  case context.config(ctx).mode {
-    config.Client -> []
-    _ ->
-      case dict.get(content, "multipart/form-data") {
-        Ok(media_type) -> {
-          let content_type_errors = case list.length(content_keys) > 1 {
-            True -> [
-              diagnostic.validation_error_server(
-                path: op_id <> ".requestBody",
-                detail: "multipart/form-data request bodies are only supported as the sole request content type for server code generation.",
-                hint: Some(
-                  "Remove other content type definitions from this operation's request body.",
-                ),
-              ),
-            ]
-            False -> []
-          }
-          let field_errors = case
-            option.then(media_type.schema, fn(r) {
-              context.resolve_schema_ref(r, ctx) |> option.from_result
-            })
-          {
-            Some(ObjectSchema(properties:, ..)) ->
-              dict.to_list(properties)
-              |> list.flat_map(fn(entry) {
-                let #(field_name, field_schema) = entry
-                case multipart_server_field_supported(field_schema, ctx) {
-                  True -> []
-                  False -> [
-                    diagnostic.validation_error_server(
-                      path: op_id <> ".requestBody.multipart." <> field_name,
-                      detail: "multipart/form-data server request bodies only support primitive scalar fields.",
-                      hint: Some(
-                        "Use primitive scalar types or arrays of primitive scalars (string, integer, number, boolean) for multipart form fields.",
-                      ),
-                    ),
-                  ]
-                }
-              })
-            _ -> []
-          }
-          list.append(content_type_errors, field_errors)
-        }
-        // nolint: thrown_away_error -- absence of the content type means there is nothing to validate here
-        Error(_) -> []
-      }
+  use <- when_server(ctx)
+  use #(name, field) <- list.filter_map(object_entries(schema_obj))
+  let is_supported = case schema_utils.array_items(field, ctx) {
+    Some(items) -> schema_utils.resolves_to_primitive(items, ctx)
+    None -> schema_utils.resolves_to_primitive(field, ctx)
+  }
+  case is_supported {
+    True -> Error(Nil)
+    False ->
+      Ok(server_error(
+        path <> ".multipart." <> name,
+        "multipart/form-data server request bodies only support primitive scalar fields.",
+        "Use primitive scalar types or arrays of primitive scalars (string, integer, number, boolean) for multipart form fields.",
+      ))
   }
 }
 
-fn multipart_server_field_supported(
-  schema_ref: SchemaRef,
-  ctx: Context,
-) -> Bool {
-  case context.resolve_schema_ref(schema_ref, ctx) |> option.from_result {
-    Some(StringSchema(..))
-    | Some(IntegerSchema(..))
-    | Some(NumberSchema(..))
-    | Some(BooleanSchema(..)) -> True
-    Some(ArraySchema(items:, ..)) ->
-      multipart_server_array_item_supported(items, ctx)
-    _ -> False
-  }
-}
-
-fn multipart_server_array_item_supported(
-  schema_ref: SchemaRef,
-  ctx: Context,
-) -> Bool {
-  case context.resolve_schema_ref(schema_ref, ctx) |> option.from_result {
-    Some(StringSchema(..))
-    | Some(IntegerSchema(..))
-    | Some(NumberSchema(..))
-    | Some(BooleanSchema(..)) -> True
-    _ -> False
-  }
-}
-
+/// Arrays are emitted as repeated parts (`name=v1`, `name=v2`, ...) per the
+/// OAS 3 multipart serialization rules, and objects as a single part with
+/// `Content-Type: application/json` carrying the JSON-encoded value.
+/// Both shapes appear in real specs (Stripe's `POST /v1/files`
+/// accepts `expand: array of strings` and `file_link_data: object`).
 fn multipart_field_is_stringifiable(
   schema_ref: SchemaRef,
   ctx: Context,
 ) -> Bool {
-  case context.resolve_schema_ref(schema_ref, ctx) |> option.from_result {
-    Some(StringSchema(..))
-    | Some(IntegerSchema(..))
-    | Some(NumberSchema(..))
-    | Some(BooleanSchema(..)) -> True
-    // Arrays of primitives are emitted as repeated parts
-    // (`name=v1`, `name=v2`, ...) per the OAS 3 multipart serialization
-    // rules, and objects are emitted as a single part with
-    // `Content-Type: application/json` carrying the JSON-encoded value.
-    // Both shapes appear in real specs (Stripe's `POST /v1/files`
-    // accepts `expand: array of strings` and `file_link_data: object`).
-    Some(ArraySchema(items:, ..)) ->
-      multipart_field_array_item_supported(items, ctx)
-    Some(ObjectSchema(..)) -> True
-    _ -> False
-  }
-}
-
-fn multipart_field_array_item_supported(
-  schema_ref: SchemaRef,
-  ctx: Context,
-) -> Bool {
-  case context.resolve_schema_ref(schema_ref, ctx) |> option.from_result {
-    Some(StringSchema(..))
-    | Some(IntegerSchema(..))
-    | Some(NumberSchema(..))
-    | Some(BooleanSchema(..))
-    | Some(ObjectSchema(..)) -> True
-    _ -> False
+  let value =
+    option.unwrap(schema_utils.array_items(schema_ref, ctx), schema_ref)
+  case context.resolve_schema_ref(value, ctx) {
+    Ok(ObjectSchema(..)) -> True
+    _ -> schema_utils.resolves_to_primitive(value, ctx)
   }
 }
 
 /// Validate response schemas and content types.
 fn validate_responses(
   op_id: String,
-  responses: dict.Dict(openapi.HttpStatusCode, openapi.Response(Resolved)),
+  responses: Dict(
+    openapi.HttpStatusCode,
+    openapi.RefOr(openapi.Response(Resolved)),
+  ),
   ctx: Context,
 ) -> List(Diagnostic) {
-  let entries = dict.to_list(responses)
-  list.flat_map(entries, fn(entry) {
-    let #(status_code, response) = entry
-    let content_entries = dict.to_list(response.content)
-    let response_path =
-      op_id <> ".responses." <> http.status_code_to_string(status_code)
-    let header_errors = validate_response_headers(response_path, response)
-    let content_errors =
-      list.flat_map(content_entries, fn(ce) {
-        let #(media_type_name, media_type) = ce
-        let path = response_path
-        let content_type_errors = case
-          content_type.is_supported_response(content_type.from_string(
-            media_type_name,
-          ))
-        {
-          True -> []
-          False -> [
-            diagnostic.validation_error_both(
-              path: path,
-              detail: "Response content type '"
-                <> media_type_name
-                <> "' is not supported. Supported response content types: application/json (and +json suffix types), text/plain, application/x-ndjson, application/octet-stream, application/xml (and +xml suffix types), text/xml, */*.",
-              hint: Some(
-                "Use application/json (or a +json suffix type), text/plain, application/x-ndjson, application/octet-stream, application/xml (or a +xml suffix type), text/xml, or */*.",
-              ),
-            ),
-          ]
-        }
-        let schema_errors = case media_type.schema {
-          Some(schema_ref) ->
-            validate_schema_ref_recursive(path, schema_ref, ctx)
-          None -> []
-        }
-        list.append(content_type_errors, schema_errors)
-      })
-    list.append(header_errors, content_errors)
-  })
+  use #(status_code, response) <- list.flat_map(dict.to_list(responses))
+  let response = spec.unwrap_ref(response)
+  let path = op_id <> ".responses." <> http.status_code_to_string(status_code)
+  let content_errors = {
+    use #(name, media_type) <- list.flat_map(dict.to_list(response.content))
+    let content_type_errors = case
+      content_type.is_supported_response(content_type.from_string(name))
+    {
+      True -> []
+      False -> [
+        validation_error(
+          path,
+          "Response content type '"
+            <> name
+            <> "' is not supported. Supported response content types: application/json (and +json suffix types), text/plain, application/x-ndjson, application/octet-stream, application/xml (and +xml suffix types), text/xml, */*.",
+          "Use application/json (or a +json suffix type), text/plain, application/x-ndjson, application/octet-stream, application/xml (or a +xml suffix type), text/xml, or */*.",
+        ),
+      ]
+    }
+    list.append(
+      content_type_errors,
+      validate_media_type_schema(path, media_type, ctx),
+    )
+  }
+  list.append(validate_response_headers(path, response), content_errors)
 }
 
 // Codegen's response-header extractor (`classify_header_schema`
@@ -1183,75 +835,59 @@ fn validate_response_headers(
   response_path: String,
   response: openapi.Response(Resolved),
 ) -> List(Diagnostic) {
-  dict.to_list(response.headers)
-  |> list.flat_map(fn(entry) {
-    let #(header_name, header) = entry
-    let header_path = response_path <> ".headers." <> header_name
-    case unsupported_header_schema_kind(header.schema) {
-      None -> []
-      Some(kind) -> [
-        diagnostic.validation_error_both(
-          path: header_path,
-          detail: "Response header '"
-            <> header_name
-            <> "' has an unsupported schema for the client extractor: "
-            <> kind
-            <> ". oaspec can only emit typed extraction for inline String, Integer, Number, and Boolean schemas today.",
-          hint: Some(
-            "Replace the header schema with an inline { type: string }, { type: integer }, { type: number }, or { type: boolean }, or remove the header from the spec if it is not part of the typed contract.",
-          ),
-        ),
-      ]
-    }
-  })
-}
-
-fn unsupported_header_schema_kind(
-  schema_opt: Option(SchemaRef),
-) -> Option(String) {
-  case schema_opt {
-    None -> None
-    Some(Inline(StringSchema(..))) -> None
-    Some(Inline(IntegerSchema(..))) -> None
-    Some(Inline(NumberSchema(..))) -> None
-    Some(Inline(BooleanSchema(..))) -> None
-    Some(Reference(name:, ..)) ->
-      Some("$ref to component schema '" <> name <> "'")
-    Some(Inline(ObjectSchema(..))) -> Some("inline object schema")
-    Some(Inline(ArraySchema(..))) -> Some("inline array schema")
-    Some(Inline(AllOfSchema(..))) -> Some("allOf composition")
-    Some(Inline(OneOfSchema(..))) -> Some("oneOf composition")
-    Some(Inline(AnyOfSchema(..))) -> Some("anyOf composition")
+  use #(name, header) <- list.filter_map(dict.to_list(response.headers))
+  case option.then(header.schema, unsupported_header_schema_kind) {
+    None -> Error(Nil)
+    Some(kind) ->
+      Ok(validation_error(
+        response_path <> ".headers." <> name,
+        "Response header '"
+          <> name
+          <> "' has an unsupported schema for the client extractor: "
+          <> kind
+          <> ". oaspec can only emit typed extraction for inline String, Integer, Number, and Boolean schemas today.",
+        "Replace the header schema with an inline { type: string }, { type: integer }, { type: number }, or { type: boolean }, or remove the header from the spec if it is not part of the typed contract.",
+      ))
   }
 }
 
-/// Validate component schemas recursively.
+fn unsupported_header_schema_kind(schema_ref: SchemaRef) -> Option(String) {
+  case schema_ref {
+    Inline(StringSchema(..))
+    | Inline(IntegerSchema(..))
+    | Inline(NumberSchema(..))
+    | Inline(BooleanSchema(..)) -> None
+    Reference(name:, ..) -> Some("$ref to component schema '" <> name <> "'")
+    Inline(ObjectSchema(..)) -> Some("inline object schema")
+    Inline(ArraySchema(..)) -> Some("inline array schema")
+    Inline(AllOfSchema(..)) -> Some("allOf composition")
+    Inline(OneOfSchema(..)) -> Some("oneOf composition")
+    Inline(AnyOfSchema(..)) -> Some("anyOf composition")
+  }
+}
+
 /// Detect schema names that differ only in case and would collide when
 /// mapped to the same Gleam type name via `schema_to_type_name`.
 fn validate_unique_schema_names(ctx: Context) -> List(Diagnostic) {
-  let schemas = case context.spec(ctx).components {
+  let names = case context.spec(ctx).components {
     Some(components) -> dict.keys(components.schemas)
     None -> []
   }
-  // Group by the generated Gleam type name — collisions appear as groups of 2+.
-  let by_type_name =
-    list.fold(schemas, dict.new(), fn(acc, name) {
-      let key = naming.schema_to_type_name(name)
-      case dict.get(acc, key) {
-        Ok(existing) -> dict.insert(acc, key, [name, ..existing])
-        // nolint: thrown_away_error -- dict.get's Error signals absence; we start a new list for the first name
-        Error(_) -> dict.insert(acc, key, [name])
-      }
-    })
-  dict.to_list(by_type_name)
+  list.map(names, fn(name) { #(naming.schema_to_type_name(name), name) })
+  // The names have always been listed last to first.
+  |> list.reverse
+  |> group_values
+  |> dict.to_list
   |> list.filter_map(fn(entry) {
-    let #(type_name, names) = entry
-    case names {
-      [_, _, ..] ->
+    case entry {
+      #(type_name, [_, _, ..] as names) ->
         Ok(diagnostic.invalid_value(
           path: "components.schemas",
           detail: "Schema names "
-            <> string.join(list.map(names, fn(n) { "\"" <> n <> "\"" }), ", ")
+            <> string.join(
+            list.map(names, fn(name) { "\"" <> name <> "\"" }),
+            ", ",
+          )
             <> " all map to Gleam type `"
             <> type_name
             <> "` — rename one to avoid the collision",
@@ -1262,22 +898,66 @@ fn validate_unique_schema_names(ctx: Context) -> List(Diagnostic) {
   })
 }
 
+/// Validate component schemas recursively.
 fn validate_component_schemas(ctx: Context) -> List(Diagnostic) {
   let schemas = case context.spec(ctx).components {
     Some(components) -> dict.to_list(components.schemas)
     None -> []
   }
-  list.flat_map(schemas, fn(entry) {
-    let #(name, schema_ref) = entry
-    validate_schema_ref_recursive(
-      "components.schemas." <> name,
-      schema_ref,
-      ctx,
-    )
-  })
+  use #(name, schema_ref) <- list.flat_map(schemas)
+  validate_schema_ref_recursive("components.schemas." <> name, schema_ref, ctx)
 }
 
-/// Recursively validate a SchemaRef at any depth.
+/// Check the oneOf and anyOf members of every allOf. Their variants are read
+/// from the JSON object the allOf describes.
+fn validate_allof_unions(ctx: Context) -> List(Diagnostic) {
+  use #(name, schema_ref) <- list.flat_map(context.component_schemas(ctx))
+  let path = "components.schemas." <> name <> ".allOf"
+  case allof_union.merged(schema_ref, ctx) {
+    Error(Nil) -> []
+    Ok(merged) ->
+      list.map(allof_union.problems(merged, ctx), fn(problem) {
+        case problem {
+          allof_union.NotAnObject(union:, variant:) ->
+            validation_error(
+              path,
+              "'"
+                <> union
+                <> "' is a oneOf or anyOf in an allOf that describes an object, but its variant '"
+                <> variant
+                <> "' is not an object. No value can satisfy both.",
+              "Make every variant an object, or move the union to a property of its own.",
+            )
+          allof_union.NotChecked(union:) ->
+            diagnostic.validation_warning_both(
+              path:,
+              detail: "'"
+                <> union
+                <> "' is a oneOf or anyOf whose variants declare no properties. The generated code does not check it.",
+              hint: Some(
+                "Check the value in your own code if the restriction matters.",
+              ),
+            )
+          allof_union.ClosedVariant(variant:, properties:) ->
+            diagnostic.validation_warning_both(
+              path:,
+              detail: "Variant '"
+                <> variant
+                <> "' has additionalProperties: false but does not declare "
+                <> string.join(
+                list.map(properties, fn(name) { "'" <> name <> "'" }),
+                ", ",
+              )
+                <> " of the same allOf, so an object with them never matches it.",
+              hint: Some(
+                "Declare these properties in the variant, or remove additionalProperties: false.",
+              ),
+            )
+        }
+      })
+  }
+}
+
 /// Does this `$ref` value look like an absolute URL (http/https)? These
 /// are the shape that OpenAPI 3.1 `$id`-backed same-document refs take,
 /// and we surface them as a dedicated diagnostic separate from generic
@@ -1286,6 +966,7 @@ fn is_url_style_ref(ref: String) -> Bool {
   string.starts_with(ref, "http://") || string.starts_with(ref, "https://")
 }
 
+/// Recursively validate a SchemaRef at any depth.
 /// References are checked for resolvability against the spec's components.
 fn validate_schema_ref_recursive(
   path: String,
@@ -1293,51 +974,43 @@ fn validate_schema_ref_recursive(
   ctx: Context,
 ) -> List(Diagnostic) {
   case schema_ref {
+    Inline(schema_obj) -> validate_schema_recursive(path, schema_obj, ctx)
     Reference(ref:, ..) ->
       // Detect external refs (not starting with #/) before resolution
-      case string.starts_with(ref, "#/") {
-        False -> [
-          case is_url_style_ref(ref) {
-            True ->
-              diagnostic.validation_error_both(
-                path: path,
-                detail: "URL-style $ref '"
-                  <> ref
-                  <> "' is not supported. oaspec does not resolve OpenAPI 3.1 / JSON Schema `$id`-backed identifiers — those refs are an explicit boundary.",
-                hint: Some(
-                  "Rewrite the schema to a local $ref (`#/components/schemas/...`) and drop the `$id` URL, or inline the schema at the use site.",
-                ),
-              )
-            False ->
-              diagnostic.validation_error_both(
-                path: path,
-                detail: "External $ref '"
-                  <> ref
-                  <> "' is not supported. Only local references (#/components/...) are supported.",
-                hint: Some(
-                  "Inline the external schema or copy it into #/components/schemas/ and use a local $ref.",
-                ),
-              )
-          },
+      case string.starts_with(ref, "#/"), is_url_style_ref(ref) {
+        False, True -> [
+          validation_error(
+            path,
+            "URL-style $ref '"
+              <> ref
+              <> "' is not supported. oaspec does not resolve OpenAPI 3.1 / JSON Schema `$id`-backed identifiers — those refs are an explicit boundary.",
+            "Rewrite the schema to a local $ref (`#/components/schemas/...`) and drop the `$id` URL, or inline the schema at the use site.",
+          ),
         ]
-        True ->
+        False, False -> [
+          validation_error(
+            path,
+            "External $ref '"
+              <> ref
+              <> "' is not supported. Only local references (#/components/...) are supported.",
+            "Inline the external schema or copy it into #/components/schemas/ and use a local $ref.",
+          ),
+        ]
+        True, _ ->
           case context.resolve_schema_ref(schema_ref, ctx) {
             Ok(_) -> []
             // nolint: thrown_away_error -- resolver error is replaced with a user-facing diagnostic that conveys the same failure
             Error(_) -> [
-              diagnostic.validation_error_both(
-                path: path,
-                detail: "Unresolved schema reference: '"
+              validation_error(
+                path,
+                "Unresolved schema reference: '"
                   <> ref
                   <> "'. The referenced schema does not exist in components.",
-                hint: Some(
-                  "Verify the schema is defined in components.schemas and the $ref path is spelled correctly.",
-                ),
+                "Verify the schema is defined in components.schemas and the $ref path is spelled correctly.",
               ),
             ]
           }
       }
-    Inline(schema_obj) -> validate_schema_recursive(path, schema_obj, ctx)
   }
 }
 
@@ -1347,58 +1020,35 @@ fn validate_schema_recursive(
   schema_obj: SchemaObject,
   ctx: Context,
 ) -> List(Diagnostic) {
+  let validate_member = fn(name, schema_ref) {
+    validate_schema_ref_recursive(path <> "." <> name, schema_ref, ctx)
+  }
   case schema_obj {
-    ObjectSchema(properties:, additional_properties:, ..) -> {
-      // additionalProperties: true is supported via Dict(String, Dynamic)
-      let ap_errors = []
-      // Recurse into typed additionalProperties schema
-      let typed_ap_errors = case additional_properties {
-        Typed(ap_ref) ->
-          validate_schema_ref_recursive(
-            path <> ".additionalProperties",
-            ap_ref,
-            ctx,
-          )
-        Forbidden | Untyped | Unspecified -> []
-      }
-      // Recurse into properties
-      let prop_errors =
-        dict.to_list(properties)
-        |> list.flat_map(fn(entry) {
-          let #(prop_name, prop_ref) = entry
-          let prop_path = path <> "." <> prop_name
-          validate_schema_ref_recursive(prop_path, prop_ref, ctx)
-        })
-      list.flatten([
-        ap_errors,
-        typed_ap_errors,
-        prop_errors,
-      ])
-    }
-
-    ArraySchema(items:, ..) -> {
-      validate_schema_ref_recursive(path <> ".items", items, ctx)
-    }
-
+    ObjectSchema(properties:, additional_properties:, ..) ->
+      list.append(
+        case additional_properties {
+          Typed(schema_ref) ->
+            validate_member("additionalProperties", schema_ref)
+          Forbidden | Untyped | Unspecified -> []
+        },
+        list.flat_map(dict.to_list(properties), fn(property) {
+          validate_member(property.0, property.1)
+        }),
+      )
+    ArraySchema(items:, ..) -> validate_member("items", items)
     OneOfSchema(schemas:, ..) ->
-      list.flat_map(schemas, fn(s_ref) {
-        validate_schema_ref_recursive(path <> ".oneOf", s_ref, ctx)
-      })
+      list.flat_map(schemas, validate_member("oneOf", _))
     AnyOfSchema(schemas:, ..) ->
-      list.flat_map(schemas, fn(s_ref) {
-        validate_schema_ref_recursive(path <> ".anyOf", s_ref, ctx)
-      })
-
+      list.flat_map(schemas, validate_member("anyOf", _))
     AllOfSchema(schemas:, ..) ->
-      list.flat_map(schemas, fn(s_ref) {
-        validate_schema_ref_recursive(path <> ".allOf", s_ref, ctx)
-      })
-
+      list.flat_map(schemas, validate_member("allOf", _))
     // Guards check the pattern only of a string that is not an enum.
     StringSchema(pattern: Some(pattern), enum_values: [], ..) ->
       validate_pattern(path <> ".pattern", pattern)
-
-    _ -> []
+    StringSchema(..)
+    | IntegerSchema(..)
+    | NumberSchema(..)
+    | BooleanSchema(..) -> []
   }
 }
 
@@ -1435,51 +1085,31 @@ fn validate_security_schemes(
     Some(components) -> dict.keys(components.security_schemes)
     None -> []
   }
-
-  let global_errors =
-    list.flat_map(context.spec(ctx).security, fn(req) {
-      list.filter_map(req.schemes, fn(scheme_ref) {
-        case list.contains(scheme_names, scheme_ref.scheme_name) {
-          True -> Error(Nil)
-          False ->
-            Ok(diagnostic.validation_error_both(
-              path: "security." <> scheme_ref.scheme_name,
-              detail: "Security requirement references scheme '"
-                <> scheme_ref.scheme_name
-                <> "' which is not defined in components.securitySchemes.",
-              hint: Some(
-                "Add the security scheme definition to components.securitySchemes or fix the scheme name.",
-              ),
-            ))
-        }
-      })
+  let validate_requirements = fn(
+    path_prefix: String,
+    requirements: List(openapi.SecurityRequirement),
+  ) {
+    list.flat_map(requirements, fn(requirement) { requirement.schemes })
+    |> list.filter(fn(scheme) {
+      !list.contains(scheme_names, scheme.scheme_name)
     })
-
-  let operation_errors =
-    list.flat_map(operations, fn(op) {
-      let context.AnalyzedOperation(op_id, operation, _path, _method) = op
-      case operation.security {
-        Some(reqs) ->
-          list.flat_map(reqs, fn(req) {
-            list.filter_map(req.schemes, fn(scheme_ref) {
-              case list.contains(scheme_names, scheme_ref.scheme_name) {
-                True -> Error(Nil)
-                False ->
-                  Ok(diagnostic.validation_error_both(
-                    path: op_id <> ".security." <> scheme_ref.scheme_name,
-                    detail: "Security requirement references scheme '"
-                      <> scheme_ref.scheme_name
-                      <> "' which is not defined in components.securitySchemes.",
-                    hint: Some(
-                      "Add the security scheme definition to components.securitySchemes or fix the scheme name.",
-                    ),
-                  ))
-              }
-            })
-          })
-        None -> []
-      }
+    |> list.map(fn(scheme) {
+      validation_error(
+        path_prefix <> "security." <> scheme.scheme_name,
+        "Security requirement references scheme '"
+          <> scheme.scheme_name
+          <> "' which is not defined in components.securitySchemes.",
+        "Add the security scheme definition to components.securitySchemes or fix the scheme name.",
+      )
     })
-
-  list.append(global_errors, operation_errors)
+  }
+  list.append(
+    validate_requirements("", context.spec(ctx).security),
+    list.flat_map(operations, fn(entry) {
+      validate_requirements(
+        entry.operation_id <> ".",
+        option.unwrap(entry.operation.security, []),
+      )
+    }),
+  )
 }

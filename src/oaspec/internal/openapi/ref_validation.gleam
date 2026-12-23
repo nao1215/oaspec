@@ -6,7 +6,7 @@
 //// `SchemaRef.Reference` values stored inside schema trees — a response
 //// body whose `schema: { $ref: '#/components/schemas/Nonexistent' }`
 //// passes `resolve.resolve` unchanged. This module fills that gap so the
-//// new `parser.parse_string_resolved` entry point can surface the same
+//// `parser.resolve_spec` entry point can surface the same
 //// diagnostics that codegen-side validation would, without dragging in
 //// a `Config` / `Context`.
 

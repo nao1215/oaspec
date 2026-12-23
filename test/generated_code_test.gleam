@@ -6,10 +6,10 @@ import gleam/int
 import gleam/list
 import gleam/string
 import gleeunit/should
+import oaspec
 import oaspec/config
 import oaspec/internal/codegen/context
 import oaspec/internal/generate
-import oaspec/internal/openapi/parser
 
 fn generated(yaml: String, path: String) -> String {
   generated_for(yaml, config.Both, path)
@@ -20,7 +20,7 @@ fn generated_for(
   mode: config.GenerateMode,
   path: String,
 ) -> String {
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -451,7 +451,7 @@ fn nested_form_spec(depth: Int) -> String {
 }
 
 fn server_generation(yaml: String) -> Result(Nil, Nil) {
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -630,5 +630,345 @@ pub fn client_sends_a_deep_object_array_of_objects_as_json_test() {
   |> string.contains(
     "[#(\"filter[tags]\", json.to_string(json.array(v_inner, encode.encode_get_deep_param_filter_tags_item_json))), ..query]",
   )
+  |> should.be_true()
+}
+
+pub fn object_encoder_has_no_comma_after_the_last_field_test() {
+  generated(
+    spec(
+      no_paths,
+      "components:
+  schemas:
+    Pair:
+      type: object
+      required: [a, b]
+      properties:
+        a: { type: string }
+        b: { type: integer }
+",
+    ),
+    "encode.gleam",
+  )
+  |> string.contains(
+    "    #(\"a\", json.string(value.a)),\n    #(\"b\", json.int(value.b))\n  ])",
+  )
+  |> should.be_true()
+}
+
+const optional_constrained_fields =
+  "components:
+  schemas:
+    Name: { type: string, minLength: 1 }
+    Old: { type: string, minLength: 3, nullable: true }
+    User:
+      type: object
+      properties:
+        name: { $ref: '#/components/schemas/Name' }
+        nick: { type: string, nullable: true, minLength: 2 }
+        old: { $ref: '#/components/schemas/Old' }
+"
+
+pub fn guard_unwraps_an_optional_field_once_test() {
+  // Only a `$ref` to a nullable schema gives a field of type
+  // `Option(Option(_))`, which needs the constructor twice.
+  let code =
+    generated(spec(no_paths, optional_constrained_fields), "guards.gleam")
+  [
+    "option.Some(v) -> case validate_user_name_length(v) {",
+    "option.Some(v) -> case validate_user_nick_length(v) {",
+    "option.Some(option.Some(v)) -> case validate_user_old_length(v) {",
+  ]
+  |> list.filter(fn(line) { !string.contains(code, "    " <> line) })
+  |> should.equal([])
+}
+
+pub fn guard_checks_the_property_count_of_the_dict_itself_test() {
+  // `additional_properties` is a plain Dict, never an Option.
+  generated(
+    spec(
+      no_paths,
+      "components:
+  schemas:
+    Tags:
+      type: object
+      additionalProperties: { type: string }
+      minProperties: 1
+",
+    ),
+    "guards.gleam",
+  )
+  |> string.contains(
+    "case validate_tags_root_properties(value.additional_properties) {",
+  )
+  |> should.be_true()
+}
+
+pub fn client_validates_a_body_whose_schema_is_an_alias_test() {
+  let assert Ok(spec) =
+    oaspec.parse_string(spec(
+      "  /users:
+    post:
+      operationId: addUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Alias' }
+      responses:
+        '204':
+          description: ok
+",
+      "components:
+  schemas:
+    Alias: { $ref: '#/components/schemas/User' }
+    User:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, minLength: 2 }
+",
+    ))
+  let cfg =
+    config.Config(
+      input: "test.yaml",
+      output_server: "./unused/api",
+      output_client: "./unused/api",
+      package: "api",
+      mode: config.Client,
+      validate: True,
+      include: config.Include(tags: [], paths: []),
+      handler_layout: config.SingleFile,
+    )
+  let assert Ok(summary) = generate.generate(spec, cfg)
+  let assert Ok(client) =
+    list.find(summary.files, fn(file) { file.path == "client.gleam" })
+  string.contains(client.content, "guards.validate_alias(body)")
+  |> should.be_true()
+}
+
+pub fn router_names_the_request_values_an_operation_reads_test() {
+  // An argument no operation reads starts with an underscore.
+  let signature = fn(location) {
+    let code = generated(spec("  /items:
+    get:
+      operationId: listItems
+      parameters:
+        - { name: v, in: " <> location <> ", schema: { type: string } }
+      responses:
+        '204':
+          description: ok
+", ""), "router.gleam")
+    [" query: Dict(", " headers: Dict(", " body: String"]
+    |> list.filter(string.contains(code, _))
+  }
+  signature("query") |> should.equal([" query: Dict("])
+  signature("header") |> should.equal([" headers: Dict("])
+  signature("cookie") |> should.equal([" headers: Dict("])
+}
+
+pub fn router_trims_the_items_of_a_joined_boolean_array_test() {
+  generated(
+    spec(
+      "  /items:
+    get:
+      operationId: listItems
+      parameters:
+        - name: flags
+          in: query
+          explode: false
+          schema: { type: array, items: { type: boolean } }
+      responses:
+        '204':
+          description: ok
+",
+      "",
+    ),
+    "router.gleam",
+  )
+  |> string.contains(
+    "list.map(fn(item) { let v = string.trim(item) case string.lowercase(v) { \"true\" -> True _ -> False } })",
+  )
+  |> should.be_true()
+}
+
+pub fn union_that_lists_the_allof_itself_adds_no_field_test() {
+  // How documents write inheritance: the parent is a union of its children.
+  let schemas =
+    "components:
+  schemas:
+    Animal:
+      oneOf:
+        - $ref: '#/components/schemas/Cat'
+        - $ref: '#/components/schemas/Dog'
+    Cat:
+      allOf:
+        - $ref: '#/components/schemas/Animal'
+        - type: object
+          required: [lives]
+          properties:
+            lives: { type: integer }
+    Kitten:
+      allOf:
+        - $ref: '#/components/schemas/Cat'
+        - type: object
+          required: [weeks]
+          properties:
+            weeks: { type: integer }
+    Dog:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string }
+    Owned:
+      allOf:
+        - $ref: '#/components/schemas/Animal'
+        - $ref: '#/components/schemas/Animal'
+        - type: object
+          required: [owner]
+          properties:
+            owner: { type: string }
+"
+  let types = generated(spec(no_paths, schemas), "types.gleam")
+  [
+    "  Cat(lives: Int)",
+    "  Kitten(lives: Int, weeks: Int)",
+    "  Owned(owner: String, animal: Animal)",
+  ]
+  |> list.filter(fn(line) { !string.contains(types, line) })
+  |> should.equal([])
+}
+
+pub fn union_fields_have_names_of_their_own_test() {
+  // A property keeps its name, and a component called like an imported
+  // module gets an underscore.
+  generated(
+    spec(
+      no_paths,
+      "components:
+  schemas:
+    Option:
+      oneOf:
+        - $ref: '#/components/schemas/Item'
+    Item:
+      type: object
+      properties:
+        name: { type: string }
+    Choice:
+      allOf:
+        - type: object
+          required: [one_of]
+          properties:
+            one_of: { type: string }
+        - oneOf:
+            - $ref: '#/components/schemas/Item'
+        - oneOf:
+            - $ref: '#/components/schemas/Item'
+        - $ref: '#/components/schemas/Option'
+",
+    ),
+    "types.gleam",
+  )
+  |> string.contains(
+    "  Choice(one_of: String, one_of_2: ChoicePart1, one_of_3: ChoicePart2, option_: Option)",
+  )
+  |> should.be_true()
+}
+
+pub fn closed_allof_accepts_the_keys_of_its_union_test() {
+  generated(
+    spec(
+      no_paths,
+      "components:
+  schemas:
+    Closed:
+      allOf:
+        - type: object
+          required: [id]
+          additionalProperties: false
+          properties:
+            id: { type: string }
+        - oneOf:
+            - type: object
+              properties:
+                id: { type: string }
+                size: { type: integer }
+            - type: object
+              properties:
+                color: { type: string }
+",
+    ),
+    "decode.gleam",
+  )
+  |> string.contains(
+    "let extra_props = dict.drop(all_props, [\"id\", \"color\", \"size\"])",
+  )
+  |> should.be_true()
+}
+
+pub fn repeated_keys_are_dropped_only_when_two_parts_can_have_them_test() {
+  let object = fn(property, rest) {
+    "{type: object, properties: {"
+    <> property
+    <> ": {type: string}}"
+    <> rest
+    <> "}"
+  }
+  let open = ", additionalProperties: true"
+  let drops_repeated_keys = fn(members: List(String)) {
+    generated(
+      spec(
+        no_paths,
+        "components:\n  schemas:\n    Main: {allOf: ["
+          <> string.join(members, ", ")
+          <> "]}\n",
+      ),
+      "encode.gleam",
+    )
+    |> string.contains("|> dict.from_list |> dict.to_list")
+  }
+  let one_of = fn(variant) { "{oneOf: [" <> variant <> "]}" }
+  let any_of = fn(left, right) { "{anyOf: [" <> left <> ", " <> right <> "]}" }
+  let base = object("a", "")
+  [
+    [base, one_of(object("b", ""))],
+    [base, one_of(object("a", ""))],
+    // The keys of the allOf that an open variant copies are filtered out.
+    [base, one_of(object("b", open))],
+    [object("a", open), one_of(object("b", ""))],
+    [object("a", open), one_of(object("b", open))],
+    [base, one_of(object("b", "")), one_of(object("c", ""))],
+    [base, one_of(object("b", "")), one_of(object("b", ""))],
+    [base, one_of(object("b", open)), one_of(object("c", ""))],
+    [base, one_of(object("b", "")), one_of(object("c", open))],
+    [base, any_of(object("b", ""), object("c", ""))],
+    [base, any_of(object("b", ""), object("b", ""))],
+  ]
+  |> list.map(drops_repeated_keys)
+  |> should.equal([
+    False, True, False, False, True, False, True, True, True, False, True,
+  ])
+}
+
+pub fn union_with_a_variant_that_wraps_a_scalar_keeps_its_field_test() {
+  generated(
+    spec(
+      no_paths,
+      "components:
+  schemas:
+    Named:
+      allOf: [{ type: string }]
+    Main:
+      allOf:
+        - type: object
+          required: [id]
+          properties:
+            id: { type: string }
+        - oneOf:
+            - $ref: '#/components/schemas/Named'
+",
+    ),
+    "types.gleam",
+  )
+  |> string.contains("  Main(id: String, one_of: MainPart1)")
   |> should.be_true()
 }

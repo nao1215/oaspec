@@ -3515,4 +3515,350 @@ rm -rf "$GH_SUBSET_DIR"
 
 info "GitHub API subset integration test passed."
 
+# -------------------------------------------------------
+# oneOf and anyOf members of an allOf share the JSON object of the allOf.
+# Compile the server and the client for test/fixtures/allof_union.yaml and
+# decode and encode real documents with them, on both targets.
+# -------------------------------------------------------
+info "Testing unions inside an allOf..."
+
+ALLOF_UNION_DIR="$SCRIPT_DIR/allof_union_test"
+rm -rf "$ALLOF_UNION_DIR"
+mkdir -p "$ALLOF_UNION_DIR/src/api" "$ALLOF_UNION_DIR/test"
+
+cat > "$ALLOF_UNION_DIR/oaspec.yaml" << 'YAML_EOF'
+input: test/fixtures/allof_union.yaml
+output:
+  server: ./integration_test/allof_union_test/src/api
+  client: ./integration_test/allof_union_test/src/api
+package: api
+mode: both
+YAML_EOF
+
+cd "$PROJECT_ROOT"
+
+gleam run -- generate --config="$ALLOF_UNION_DIR/oaspec.yaml"
+
+cat > "$ALLOF_UNION_DIR/gleam.toml" << 'TOML_EOF'
+name = "allof_union_test"
+version = "0.1.0"
+
+[dependencies]
+gleam_stdlib = ">= 0.44.0 and < 2.0.0"
+gleam_json = ">= 3.0.0 and < 4.0.0"
+gleam_http = ">= 4.0.0 and < 5.0.0"
+oaspec = { path = "../.." }
+
+[dev-dependencies]
+gleeunit = ">= 1.0.0 and < 2.0.0"
+TOML_EOF
+
+cat > "$ALLOF_UNION_DIR/src/api/handlers.gleam" << 'GLEAM_EOF'
+import api/request_types
+import api/response_types
+import api/types
+import gleam/option.{None}
+
+pub type State {
+  State
+}
+
+pub fn receive_webhook(
+  _state: State,
+  request: request_types.ReceiveWebhookRequest,
+) -> response_types.ReceiveWebhookResponse {
+  response_types.ReceiveWebhookResponseOk(request.body)
+}
+
+pub fn list_shapes(_state: State) -> response_types.ListShapesResponse {
+  response_types.ListShapesResponseOk([
+    types.PlacedShape(
+      kind: "circle",
+      x: 1,
+      y: None,
+      shape: types.ShapeCircle(types.Circle(kind: "circle", radius: 1.5)),
+    ),
+  ])
+}
+
+pub fn add_shape(
+  _state: State,
+  request: request_types.AddShapeRequest,
+) -> response_types.AddShapeResponse {
+  let assert types.AddShapeRequestPart1Circle(_) = request.body.one_of
+  response_types.AddShapeResponseNoContent
+}
+GLEAM_EOF
+
+cat > "$ALLOF_UNION_DIR/test/allof_union_test_test.gleam" << 'GLEAM_EOF'
+import api/client
+import api/decode
+import api/encode
+import api/handlers
+import api/response_types
+import api/router
+import api/types
+import gleam/dict
+import gleam/dynamic.{type Dynamic}
+import gleam/dynamic/decode as dyn
+import gleam/http
+import gleam/json
+import gleam/list
+import gleam/option.{None, Some}
+import gleam/string
+import gleeunit
+import oaspec/transport
+
+pub fn main() {
+  gleeunit.main()
+}
+
+/// The JSON as a value that does not depend on the order of keys.
+fn tree(text: String) -> Dynamic {
+  let assert Ok(value) = json.parse(text, dyn.dynamic)
+  value
+}
+
+/// Decoding and encoding must give the same JSON, with each key once.
+fn round_trip(text, decode, encode) {
+  let assert Ok(value) = decode(text)
+  let encoded = encode(value)
+  assert tree(encoded) == tree(text)
+  assert string.length(encoded) == string.length(text)
+  value
+}
+
+const success =
+  "{\"action\":\"completed\",\"code_scanning_analysis\":{\"ref\":\"refs/heads/main\",\"sarif_id\":\"6c81cd8e\",\"tools\":[\"CodeQL\"],\"analyses_url\":\"https://api.github.com/x\",\"conclusion\":\"success\"}}"
+
+const failure =
+  "{\"action\":\"completed\",\"code_scanning_analysis\":{\"ref\":\"refs/heads/main\",\"sarif_id\":\"6c81cd8e\",\"conclusion\":\"failure\",\"failure\":{\"errors\":[\"bad file\"]}}}"
+
+pub fn github_webhook_test() {
+  let analysis = fn(text) {
+    round_trip(
+      text,
+      decode.decode_webhook_code_scanning_analysis_completed,
+      encode.encode_webhook_code_scanning_analysis_completed,
+    ).code_scanning_analysis
+  }
+  let ok = analysis(success)
+  assert ok.ref == "refs/heads/main"
+  // Declared by the allOf and by the variant, so both hold it.
+  assert ok.conclusion == types.WebhookCodeScanningAnalysisCompletedCodeScanningAnalysisConclusionSuccess
+  assert ok.tools == Some(["CodeQL"])
+  assert ok.one_of
+    == types.WebhookCodeScanningAnalysisCompletedCodeScanningAnalysisPart1WebhookCodeScanningAnalysisCompletedCodeScanningAnalysisPart1Variant0(
+      types.WebhookCodeScanningAnalysisCompletedCodeScanningAnalysisPart1Variant0(
+        analyses_url: "https://api.github.com/x",
+        conclusion: Some(
+          types.WebhookCodeScanningAnalysisCompletedCodeScanningAnalysisPart1Variant0ConclusionSuccess,
+        ),
+      ),
+    )
+  let assert types.WebhookCodeScanningAnalysisCompletedCodeScanningAnalysisPart1WebhookCodeScanningAnalysisCompletedCodeScanningAnalysisPart1Variant1(
+    failed,
+  ) = analysis(failure).one_of
+  assert failed.failure.errors == Some(["bad file"])
+}
+
+pub fn no_variant_is_rejected_test() {
+  let assert Error(_) =
+    decode.decode_webhook_code_scanning_analysis_completed(string.replace(
+      success,
+      "\"conclusion\":\"success\"",
+      "\"conclusion\":\"other\"",
+    ))
+  let assert Error(_) =
+    decode.decode_placed_shape("{\"kind\":\"hexagon\",\"x\":1,\"y\":null}")
+}
+
+pub fn discriminator_shared_with_the_base_test() {
+  let value =
+    round_trip(
+      "{\"kind\":\"sq\",\"x\":1,\"y\":null,\"label\":\"a\",\"side\":2.5}",
+      decode.decode_placed_shape,
+      encode.encode_placed_shape,
+    )
+  assert value.y == None
+  assert value.shape
+    == types.ShapeSquare(types.Square(kind: "sq", label: Some("a"), side: 2.5))
+  // The variant decides the discriminator, whatever the other fields hold.
+  let encoded =
+    encode.encode_placed_shape(types.PlacedShape(
+      kind: "wrong",
+      x: 1,
+      y: None,
+      shape: types.ShapeCircle(types.Circle(kind: "wrong", radius: 1.5)),
+    ))
+  assert tree(encoded)
+    == tree("{\"kind\":\"circle\",\"x\":1,\"y\":null,\"radius\":1.5}")
+}
+
+pub fn property_and_array_items_test() {
+  let value =
+    round_trip(
+      "{\"cover\":{\"kind\":\"circle\",\"x\":1,\"y\":2,\"radius\":0.5},\"shapes\":[{\"layer\":1,\"kind\":\"circle\",\"radius\":1.5},{\"layer\":2,\"kind\":\"sq\",\"side\":2.5}]}",
+      decode.decode_drawing,
+      encode.encode_drawing,
+    )
+  let assert [first, _] = value.shapes
+  assert first.shape
+    == types.ShapeCircle(types.Circle(kind: "circle", radius: 1.5))
+}
+
+pub fn wrapped_scalar_union_test() {
+  let decode = decode.decode_described_id
+  let encode = encode.encode_described_id
+  assert round_trip("\"a\"", decode, encode)
+    == types.DescribedId(id: types.IdIdVariant0("a"))
+  assert round_trip("7", decode, encode)
+    == types.DescribedId(id: types.IdIdVariant1(7))
+}
+
+pub fn any_of_keeps_every_variant_test() {
+  let value =
+    round_trip(
+      "{\"name\":\"n\",\"email\":\"e\",\"phone\":\"p\",\"locale\":\"ja\",\"extra\":\"x\"}",
+      decode.decode_contact,
+      encode.encode_contact,
+    )
+  assert value.additional_properties == dict.from_list([#("extra", "x")])
+  let value =
+    round_trip(
+      "{\"name\":\"n\",\"phone\":\"p\"}",
+      decode.decode_contact,
+      encode.encode_contact,
+    )
+  assert value.any_of.contact_part1_variant0 == None
+}
+
+pub fn open_variant_test() {
+  let value =
+    round_trip(
+      "{\"id\":\"i\",\"size\":3,\"more\":\"m\"}",
+      decode.decode_open_variant,
+      encode.encode_open_variant,
+    )
+  // The variant also saw `id`; the field of the record is what is written.
+  let encoded =
+    encode.encode_open_variant(types.OpenVariant(..value, id: "changed"))
+  assert tree(encoded) == tree("{\"id\":\"changed\",\"size\":3,\"more\":\"m\"}")
+}
+
+pub fn nested_unions_test() {
+  let decode = decode.decode_nested
+  let encode = encode.encode_nested
+  let _ =
+    round_trip(
+      "{\"top\":\"t\",\"kind\":\"circle\",\"radius\":1.5}",
+      decode,
+      encode,
+    )
+  let value =
+    round_trip("{\"top\":\"t\",\"tag\":\"g\",\"weight\":4}", decode, encode)
+  assert value.one_of
+    == types.NestedPart1Tagged(types.Tagged(tag: "g", weight: Some(4)))
+}
+
+pub fn restricting_union_adds_no_field_test() {
+  let value =
+    round_trip(
+      "{\"a\":\"1\"}",
+      decode.decode_restricted,
+      encode.encode_restricted,
+    )
+  assert value == types.Restricted(a: Some("1"), b: None)
+}
+
+pub fn request_body_test() {
+  let _ =
+    round_trip(
+      "{\"note\":\"n\",\"kind\":\"k\",\"radius\":1.5}",
+      decode.decode_add_shape_request,
+      encode.encode_add_shape_request,
+    )
+}
+
+/// A client that calls the generated router directly.
+fn send(
+  request: transport.Request,
+) -> Result(transport.Response, transport.TransportError) {
+  let body = case request.body {
+    transport.TextBody(text) -> text
+    _ -> ""
+  }
+  let response =
+    router.route(
+      handlers.State,
+      string.uppercase(http.method_to_string(request.method)),
+      list.filter(string.split(request.path, "/"), fn(part) { part != "" }),
+      dict.new(),
+      dict.new(),
+      body,
+    )
+  let body = case response.body {
+    router.TextBody(text) -> transport.TextBody(text)
+    router.BytesBody(bytes) -> transport.BytesBody(bytes)
+    router.EmptyBody -> transport.EmptyBody
+  }
+  Ok(transport.Response(
+    status: response.status,
+    headers: response.headers,
+    body:,
+  ))
+}
+
+pub fn client_and_server_test() {
+  let assert Ok(event) =
+    decode.decode_webhook_code_scanning_analysis_completed(failure)
+  // The handler sends back what it received.
+  assert client.receive_webhook(send, event)
+    == Ok(response_types.ReceiveWebhookResponseOk(event))
+  let circle = types.Circle(kind: "circle", radius: 1.5)
+  assert client.list_shapes(send)
+    == Ok(
+      response_types.ListShapesResponseOk([
+        types.PlacedShape(
+          kind: "circle",
+          x: 1,
+          y: None,
+          shape: types.ShapeCircle(circle),
+        ),
+      ]),
+    )
+  assert client.add_shape(
+      send,
+      types.AddShapeRequest(
+        note: "n",
+        one_of: types.AddShapeRequestPart1Circle(circle),
+      ),
+    )
+    == Ok(response_types.AddShapeResponseNoContent)
+}
+GLEAM_EOF
+
+cd "$ALLOF_UNION_DIR"
+gleam deps download
+
+verify_generated_format src/api
+if gleam build --warnings-as-errors 2>&1; then
+  info "PASS: Unions inside an allOf compile (warnings-as-errors)."
+else
+  fail "Generated code for unions inside an allOf failed to compile."
+fi
+
+for target in erlang javascript; do
+  if gleam test --target "$target"; then
+    info "PASS: Unions inside an allOf round-trip on $target."
+  else
+    fail "Unions inside an allOf do not round-trip on $target."
+  fi
+done
+
+cd "$PROJECT_ROOT"
+rm -rf "$ALLOF_UNION_DIR"
+
+info "Unions inside an allOf integration tests passed."
+
 info "All integration tests passed!"

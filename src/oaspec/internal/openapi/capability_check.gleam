@@ -1,4 +1,4 @@
-import gleam/dict
+import gleam/dict.{type Dict}
 import gleam/http.{type Method} as _
 import gleam/list
 import gleam/option.{None, Some}
@@ -14,10 +14,12 @@ import oaspec/internal/openapi/schema
 import oaspec/internal/openapi/spec
 import oaspec/internal/util/http
 import oaspec/openapi.{
-  type Diagnostic, type OpenApiSpec, type Resolved, type SchemaObject,
-  type SchemaRef, type SourceLoc, AllOfSchema, AnyOfSchema, ArraySchema, Inline,
-  ObjectSchema, OneOfSchema, Reference, SeverityError, SeverityWarning,
-  TargetBoth, TargetServer, Typed, Value,
+  type Diagnostic, type MediaType, type OpenApiSpec, type Resolved,
+  type SchemaObject, type SchemaRef, type SourceLoc, type Target, AllOfSchema,
+  AnyOfSchema, ArraySchema, BooleanSchema, Forbidden, Inline, IntegerSchema,
+  NumberSchema, ObjectSchema, OneOfSchema, Ref, Reference, SeverityError,
+  SeverityWarning, StringSchema, TargetBoth, TargetServer, Typed, Unspecified,
+  Untyped, Value,
 }
 
 /// Run capability checks on a resolved spec.
@@ -90,56 +92,44 @@ fn check_path_item_schemas(
 
 fn check_operation_schemas(
   base_path: String,
-  op: openapi.Operation(Resolved),
+  operation: openapi.Operation(Resolved),
   index: LocationIndex,
 ) -> List(Diagnostic) {
-  // Check request body schemas
-  let rb_errors = case op.request_body {
-    Some(Value(rb)) ->
-      dict.to_list(rb.content)
-      |> list.flat_map(fn(entry) {
-        let #(ct, mt) = entry
-        case mt.schema {
-          Some(sr) ->
-            check_schema_ref(
-              base_path <> ".requestBody.content." <> ct <> ".schema",
-              sr,
-              index,
-            )
-          None -> []
-        }
-      })
-    _ -> []
+  let body_errors = case operation.request_body {
+    Some(Value(body)) ->
+      check_content_schemas(base_path <> ".requestBody", body.content, index)
+    Some(Ref(_)) | None -> []
   }
-  // Check response schemas
-  let resp_errors =
-    dict.to_list(op.responses)
-    |> list.flat_map(fn(entry) {
-      let #(code, ref_or) = entry
-      case ref_or {
-        Value(resp) ->
-          dict.to_list(resp.content)
-          |> list.flat_map(fn(ct_entry) {
-            let #(ct, mt) = ct_entry
-            case mt.schema {
-              Some(sr) ->
-                check_schema_ref(
-                  base_path
-                    <> ".responses."
-                    <> http.status_code_to_string(code)
-                    <> ".content."
-                    <> ct
-                    <> ".schema",
-                  sr,
-                  index,
-                )
-              None -> []
-            }
-          })
-        _ -> []
-      }
-    })
-  list.append(rb_errors, resp_errors)
+  let response_errors = {
+    use #(code, ref_or) <- list.flat_map(dict.to_list(operation.responses))
+    case ref_or {
+      Value(response) ->
+        check_content_schemas(
+          base_path <> ".responses." <> http.status_code_to_string(code),
+          response.content,
+          index,
+        )
+      Ref(_) -> []
+    }
+  }
+  list.append(body_errors, response_errors)
+}
+
+fn check_content_schemas(
+  base_path: String,
+  content: Dict(String, MediaType),
+  index: LocationIndex,
+) -> List(Diagnostic) {
+  use #(name, media_type) <- list.flat_map(dict.to_list(content))
+  case media_type.schema {
+    Some(schema_ref) ->
+      check_schema_ref(
+        base_path <> ".content." <> name <> ".schema",
+        schema_ref,
+        index,
+      )
+    None -> []
+  }
 }
 
 /// Check a SchemaRef recursively for unsupported keywords.
@@ -160,78 +150,77 @@ fn check_schema(
   schema_obj: SchemaObject,
   index: LocationIndex,
 ) -> List(Diagnostic) {
-  let metadata = schema.get_metadata(schema_obj)
+  let check_member = fn(name, schema_ref) {
+    check_schema_ref(path <> "." <> name, schema_ref, index)
+  }
+  let child_errors = case schema_obj {
+    ObjectSchema(properties:, additional_properties:, ..) ->
+      list.append(
+        list.flat_map(dict.to_list(properties), fn(property) {
+          check_member("properties." <> property.0, property.1)
+        }),
+        case additional_properties {
+          Typed(schema_ref) -> check_member("additionalProperties", schema_ref)
+          Forbidden | Untyped | Unspecified -> []
+        },
+      )
+    ArraySchema(items:, ..) -> check_member("items", items)
+    AllOfSchema(schemas:, ..) ->
+      list.flat_map(schemas, check_member("allOf", _))
+    OneOfSchema(schemas:, ..) ->
+      list.flat_map(schemas, check_member("oneOf", _))
+    AnyOfSchema(schemas:, ..) ->
+      list.flat_map(schemas, check_member("anyOf", _))
+    StringSchema(..)
+    | IntegerSchema(..)
+    | NumberSchema(..)
+    | BooleanSchema(..) -> []
+  }
 
-  // Check unsupported keywords stored by lossless parser. Try the
-  // first offending keyword's exact YAML path (e.g.
-  // `...WithDefs.$defs`) before falling back to the schema-level loc;
-  // pointing at the keyword itself is more useful in editors than
-  // the surrounding schema header.
-  let keyword_errors = case metadata.unsupported_keywords {
+  list.append(
+    check_keywords(
+      path,
+      schema.get_metadata(schema_obj).unsupported_keywords,
+      index,
+    ),
+    child_errors,
+  )
+}
+
+/// Report the unsupported keywords the parser recorded on a schema. The
+/// location is the first keyword's own YAML path (e.g. `...WithDefs.$defs`)
+/// when the index has it, because pointing at the keyword is more useful in
+/// editors than the surrounding schema header.
+fn check_keywords(
+  path: String,
+  keywords: List(String),
+  index: LocationIndex,
+) -> List(Diagnostic) {
+  case keywords {
     [] -> []
-    keywords -> {
-      let keyword_list = string.join(keywords, "', '")
-      let loc = case keywords {
-        [first, ..] ->
-          location_index.lookup_with_ancestor(index, path <> "." <> first)
-        [] -> location_index.lookup_with_ancestor(index, path)
-      }
+    [first, ..] -> {
+      let notes =
+        list.filter_map(keywords, fn(keyword) {
+          list.find(capability.registry(), fn(entry) { entry.name == keyword })
+          |> result.map(fn(entry) { entry.note })
+        })
       [
         diagnostic.capability(
           severity: SeverityError,
           target: TargetBoth,
           path: path,
           detail: "Unsupported JSON Schema keyword '"
-            <> keyword_list
+            <> string.join(keywords, "', '")
             <> "' found. Remove or model differently. See: "
-            <> string.join(
-            list.filter_map(keywords, fn(k) {
-              list.find(capability.registry(), fn(c) { c.name == k })
-              |> result.map(fn(c) { c.note })
-            }),
-            "; ",
-          ),
+            <> string.join(notes, "; "),
           hint: Some(
             "Remove the keyword or restructure the schema using supported constructs.",
           ),
-          loc: loc,
+          loc: location_index.lookup_with_ancestor(index, path <> "." <> first),
         ),
       ]
     }
   }
-
-  // Recurse into children
-  let child_errors = case schema_obj {
-    ObjectSchema(properties:, additional_properties:, ..) -> {
-      let prop_errors =
-        dict.to_list(properties)
-        |> list.flat_map(fn(e) {
-          check_schema_ref(path <> ".properties." <> e.0, e.1, index)
-        })
-      let ap_errors = case additional_properties {
-        Typed(ap) ->
-          check_schema_ref(path <> ".additionalProperties", ap, index)
-        _ -> []
-      }
-      list.append(prop_errors, ap_errors)
-    }
-    ArraySchema(items:, ..) -> check_schema_ref(path <> ".items", items, index)
-    AllOfSchema(schemas:, ..) ->
-      list.flat_map(schemas, fn(s) {
-        check_schema_ref(path <> ".allOf", s, index)
-      })
-    OneOfSchema(schemas:, ..) ->
-      list.flat_map(schemas, fn(s) {
-        check_schema_ref(path <> ".oneOf", s, index)
-      })
-    AnyOfSchema(schemas:, ..) ->
-      list.flat_map(schemas, fn(s) {
-        check_schema_ref(path <> ".anyOf", s, index)
-      })
-    _ -> []
-  }
-
-  list.append(keyword_errors, child_errors)
 }
 
 /// Reject `UnsupportedScheme` entries: OAS 3.1 `mutualTLS` from the
@@ -274,7 +263,7 @@ fn check_security_schemes(
 /// needed; method names are folded to lowercase to match the YAML
 /// document.
 fn operation_yaml_prefix(url: String, method: Method) -> String {
-  "paths." <> url <> "." <> string.lowercase(spec.method_to_string(method))
+  "paths." <> url <> "." <> spec.method_to_lower(method)
 }
 
 /// Translate a capability-check `op_id`-rooted path into a YAML pointer
@@ -320,281 +309,219 @@ fn lookup_loc(ctx: Context, index: LocationIndex, path: String) -> SourceLoc {
 /// This is the single source of truth for "parsed but not generated" diagnostics.
 /// Requires Context because some checks iterate over resolved operations.
 pub fn check_preserved(ctx: Context, index: LocationIndex) -> List(Diagnostic) {
-  let webhook_warnings = case dict.is_empty(context.spec(ctx).webhooks) {
-    True -> []
-    False -> [
-      diagnostic.capability(
-        severity: SeverityWarning,
-        target: TargetBoth,
-        path: "webhooks",
-        detail: "Webhooks are parsed but not used by code generation.",
-        hint: Some(
-          "Webhooks will not appear in generated code. No action needed unless you expected them.",
+  let spec = context.spec(ctx)
+  let operations = context.operations(ctx)
+  let warn_when = fn(condition, path, detail, hint) {
+    case condition {
+      True -> [
+        preserved_warning(
+          TargetBoth,
+          path,
+          detail,
+          hint,
+          location_index.lookup_with_ancestor(index, path),
         ),
-        loc: location_index.lookup_with_ancestor(index, "webhooks"),
-      ),
-    ]
-  }
-  let ops = context.operations(ctx)
-  let response_warnings =
-    list.flat_map(ops, fn(op) {
-      let context.AnalyzedOperation(op_id, operation, _path, _method) = op
-      let entries = dict.to_list(operation.responses)
-      list.flat_map(entries, fn(entry) {
-        let #(status_code, ref_or) = entry
-        case ref_or {
-          Value(response) -> {
-            let base_path =
-              op_id <> ".responses." <> http.status_code_to_string(status_code)
-            let multi_content_warnings = case
-              context.config(ctx).mode,
-              list.length(dict.to_list(response.content))
-            {
-              config.Client, _ -> []
-              _, n if n > 1 -> {
-                let path = base_path <> ".content"
-                [
-                  diagnostic.capability(
-                    severity: SeverityWarning,
-                    target: TargetServer,
-                    path: path,
-                    detail: "Multiple response content types are not fully supported for server code generation. Generated server responses lose the content-type header.",
-                    hint: Some(
-                      "Use a single content type per response for full server code generation support.",
-                    ),
-                    loc: lookup_loc(ctx, index, path),
-                  ),
-                ]
-              }
-              _, _ -> []
-            }
-            let header_warnings = []
-            let link_warnings = case dict.is_empty(response.links) {
-              True -> []
-              False -> {
-                let path = base_path <> ".links"
-                [
-                  diagnostic.capability(
-                    severity: SeverityWarning,
-                    target: TargetBoth,
-                    path: path,
-                    detail: "Response links are parsed but not used by code generation.",
-                    hint: Some(
-                      "Response links will not appear in generated code. No action needed.",
-                    ),
-                    loc: lookup_loc(ctx, index, path),
-                  ),
-                ]
-              }
-            }
-            let content_entries = dict.to_list(response.content)
-            let encoding_warnings =
-              list.flat_map(content_entries, fn(ce) {
-                let #(media_type_name, media_type) = ce
-                case dict.is_empty(media_type.encoding) {
-                  True -> []
-                  False -> {
-                    let path =
-                      base_path <> ".content." <> media_type_name <> ".encoding"
-                    [
-                      diagnostic.capability(
-                        severity: SeverityWarning,
-                        target: TargetBoth,
-                        path: path,
-                        detail: "MediaType encoding is parsed but not used by code generation.",
-                        hint: Some(
-                          "Encoding settings will not affect generated code. No action needed.",
-                        ),
-                        loc: lookup_loc(ctx, index, path),
-                      ),
-                    ]
-                  }
-                }
-              })
-            list.flatten([
-              multi_content_warnings,
-              header_warnings,
-              link_warnings,
-              encoding_warnings,
-            ])
-          }
-          _ -> []
-        }
-      })
-    })
-  let request_body_encoding_warnings =
-    list.flat_map(ops, fn(op) {
-      let context.AnalyzedOperation(op_id, operation, _path, _method) = op
-      case operation.request_body {
-        Some(Value(rb)) -> {
-          let base_path = op_id <> ".requestBody"
-          let content_entries = dict.to_list(rb.content)
-          list.flat_map(content_entries, fn(ce) {
-            let #(media_type_name, media_type) = ce
-            case dict.is_empty(media_type.encoding) {
-              True -> []
-              False -> {
-                let path =
-                  base_path <> ".content." <> media_type_name <> ".encoding"
-                [
-                  diagnostic.capability(
-                    severity: SeverityWarning,
-                    target: TargetBoth,
-                    path: path,
-                    detail: "Request-body encoding is parsed but not used by code generation.",
-                    hint: Some(
-                      "Encoding settings (contentType, style, explode) will not affect generated code. No action needed.",
-                    ),
-                    loc: lookup_loc(ctx, index, path),
-                  ),
-                ]
-              }
-            }
-          })
-        }
-        _ -> []
-      }
-    })
-  let external_docs_warnings = case context.spec(ctx).external_docs {
-    Some(_) -> [
-      diagnostic.capability(
-        severity: SeverityWarning,
-        target: TargetBoth,
-        path: "externalDocs",
-        detail: "External docs are parsed but not used by code generation.",
-        hint: Some(
-          "External docs will not appear in generated code. Include documentation in descriptions instead.",
-        ),
-        loc: location_index.lookup_with_ancestor(index, "externalDocs"),
-      ),
-    ]
-    None -> []
-  }
-  let tag_warnings = case list.is_empty(context.spec(ctx).tags) {
-    True -> []
-    False -> [
-      diagnostic.capability(
-        severity: SeverityWarning,
-        target: TargetBoth,
-        path: "tags",
-        detail: "Top-level tags are parsed but not used by code generation.",
-        hint: Some("Tags will not appear in generated code. No action needed."),
-        loc: location_index.lookup_with_ancestor(index, "tags"),
-      ),
-    ]
-  }
-  // Operation-level and path-level server overrides are now supported in client
-  // code generation (server precedence: operation > path > top-level).
-  let operation_server_warnings = []
-  let path_server_warnings = []
-  let component_warnings = case context.spec(ctx).components {
-    Some(components) -> {
-      let header_w = case dict.is_empty(components.headers) {
-        True -> []
-        False -> [
-          diagnostic.capability(
-            severity: SeverityWarning,
-            target: TargetBoth,
-            path: "components.headers",
-            // Component headers `$ref`'d from a response.headers entry
-            // reach the wire through the generated router. Standalone
-            // component header definitions that aren't referenced by
-            // any response are still dropped on the floor.
-            detail: "Component headers are wired into generated code only when referenced from a response.headers entry; standalone definitions are not surfaced.",
-            hint: Some(
-              "If a component header should reach a client, reference it from the relevant response.headers entry.",
-            ),
-            loc: location_index.lookup_with_ancestor(
-              index,
-              "components.headers",
-            ),
-          ),
-        ]
-      }
-      let example_w = case dict.is_empty(components.examples) {
-        True -> []
-        False -> [
-          diagnostic.capability(
-            severity: SeverityWarning,
-            target: TargetBoth,
-            path: "components.examples",
-            detail: "Component examples are parsed but not used by code generation.",
-            hint: Some(
-              "Component examples will not appear in generated code. Include examples in descriptions instead.",
-            ),
-            loc: location_index.lookup_with_ancestor(
-              index,
-              "components.examples",
-            ),
-          ),
-        ]
-      }
-      let link_w = case dict.is_empty(components.links) {
-        True -> []
-        False -> [
-          diagnostic.capability(
-            severity: SeverityWarning,
-            target: TargetBoth,
-            path: "components.links",
-            detail: "Component links are parsed but not used by code generation.",
-            hint: Some(
-              "Component links will not appear in generated code. No action needed.",
-            ),
-            loc: location_index.lookup_with_ancestor(index, "components.links"),
-          ),
-        ]
-      }
-      let callback_w = case dict.is_empty(components.callbacks) {
-        True -> []
-        False -> [
-          diagnostic.capability(
-            severity: SeverityWarning,
-            target: TargetBoth,
-            path: "components.callbacks",
-            detail: "Component callbacks are parsed and preserved but not used by code generation.",
-            hint: Some(
-              "Callback endpoints will not appear in generated code. No action needed unless you expected handler stubs for them.",
-            ),
-            loc: location_index.lookup_with_ancestor(
-              index,
-              "components.callbacks",
-            ),
-          ),
-        ]
-      }
-      list.flatten([header_w, example_w, link_w, callback_w])
+      ]
+      False -> []
     }
-    None -> []
   }
-  let operation_callback_warnings =
-    list.filter_map(ops, fn(op) {
-      let context.AnalyzedOperation(op_id, operation, _path, _method) = op
-      case dict.is_empty(operation.callbacks) {
-        True -> Error(Nil)
-        False -> {
-          let path = op_id <> ".callbacks"
-          Ok(diagnostic.capability(
-            severity: SeverityWarning,
-            target: TargetBoth,
-            path: path,
-            detail: "Operation-level callbacks are parsed and preserved but not used by code generation.",
-            hint: Some(
-              "The callback endpoints listed here will not appear in generated server/client code. No action needed unless you expected handler stubs.",
+  let component_warnings = case spec.components {
+    None -> []
+    Some(components) ->
+      list.flatten([
+        // Component headers `$ref`'d from a response.headers entry
+        // reach the wire through the generated router. Standalone
+        // component header definitions that aren't referenced by
+        // any response are still dropped on the floor.
+        warn_when(
+          !dict.is_empty(components.headers),
+          "components.headers",
+          "Component headers are wired into generated code only when referenced from a response.headers entry; standalone definitions are not surfaced.",
+          "If a component header should reach a client, reference it from the relevant response.headers entry.",
+        ),
+        warn_when(
+          !dict.is_empty(components.examples),
+          "components.examples",
+          "Component examples are parsed but not used by code generation.",
+          "Component examples will not appear in generated code. Include examples in descriptions instead.",
+        ),
+        warn_when(
+          !dict.is_empty(components.links),
+          "components.links",
+          "Component links are parsed but not used by code generation.",
+          "Component links will not appear in generated code. No action needed.",
+        ),
+        warn_when(
+          !dict.is_empty(components.callbacks),
+          "components.callbacks",
+          "Component callbacks are parsed and preserved but not used by code generation.",
+          "Callback endpoints will not appear in generated code. No action needed unless you expected handler stubs for them.",
+        ),
+      ])
+  }
+  list.flatten([
+    warn_when(
+      !dict.is_empty(spec.webhooks),
+      "webhooks",
+      "Webhooks are parsed but not used by code generation.",
+      "Webhooks will not appear in generated code. No action needed unless you expected them.",
+    ),
+    list.flat_map(operations, preserved_in_responses(_, ctx, index)),
+    list.flat_map(operations, preserved_in_request_body(_, ctx, index)),
+    warn_when(
+      option.is_some(spec.external_docs),
+      "externalDocs",
+      "External docs are parsed but not used by code generation.",
+      "External docs will not appear in generated code. Include documentation in descriptions instead.",
+    ),
+    warn_when(
+      spec.tags != [],
+      "tags",
+      "Top-level tags are parsed but not used by code generation.",
+      "Tags will not appear in generated code. No action needed.",
+    ),
+    component_warnings,
+    list.flat_map(operations, preserved_callbacks(_, ctx, index)),
+  ])
+}
+
+fn preserved_warning(
+  target: Target,
+  path: String,
+  detail: String,
+  hint: String,
+  loc: SourceLoc,
+) -> Diagnostic {
+  diagnostic.capability(
+    severity: SeverityWarning,
+    target:,
+    path:,
+    detail:,
+    hint: Some(hint),
+    loc:,
+  )
+}
+
+fn preserved_in_responses(
+  operation: context.AnalyzedOperation,
+  ctx: Context,
+  index: LocationIndex,
+) -> List(Diagnostic) {
+  let context.AnalyzedOperation(op_id, operation, _path, _method) = operation
+  use #(status_code, ref_or) <- list.flat_map(dict.to_list(operation.responses))
+  case ref_or {
+    Ref(_) -> []
+    Value(response) -> {
+      let base_path =
+        op_id <> ".responses." <> http.status_code_to_string(status_code)
+      let multi_content_warnings = case
+        context.config(ctx).mode,
+        dict.size(response.content) > 1
+      {
+        config.Server, True | config.Both, True -> {
+          let path = base_path <> ".content"
+          [
+            preserved_warning(
+              TargetServer,
+              path,
+              "Multiple response content types are not fully supported for server code generation. Generated server responses lose the content-type header.",
+              "Use a single content type per response for full server code generation support.",
+              lookup_loc(ctx, index, path),
             ),
-            loc: lookup_loc(ctx, index, path),
-          ))
+          ]
+        }
+        config.Server, False | config.Both, False | config.Client, _ -> []
+      }
+      let link_warnings = case dict.is_empty(response.links) {
+        True -> []
+        False -> {
+          let path = base_path <> ".links"
+          [
+            preserved_warning(
+              TargetBoth,
+              path,
+              "Response links are parsed but not used by code generation.",
+              "Response links will not appear in generated code. No action needed.",
+              lookup_loc(ctx, index, path),
+            ),
+          ]
         }
       }
-    })
-  list.flatten([
-    webhook_warnings,
-    response_warnings,
-    request_body_encoding_warnings,
-    external_docs_warnings,
-    tag_warnings,
-    operation_server_warnings,
-    path_server_warnings,
-    component_warnings,
-    operation_callback_warnings,
-  ])
+      list.flatten([
+        multi_content_warnings,
+        link_warnings,
+        preserved_encodings(
+          base_path,
+          response.content,
+          "MediaType encoding is parsed but not used by code generation.",
+          "Encoding settings will not affect generated code. No action needed.",
+          ctx,
+          index,
+        ),
+      ])
+    }
+  }
+}
+
+fn preserved_in_request_body(
+  operation: context.AnalyzedOperation,
+  ctx: Context,
+  index: LocationIndex,
+) -> List(Diagnostic) {
+  let context.AnalyzedOperation(op_id, operation, _path, _method) = operation
+  case operation.request_body {
+    Some(Value(body)) ->
+      preserved_encodings(
+        op_id <> ".requestBody",
+        body.content,
+        "Request-body encoding is parsed but not used by code generation.",
+        "Encoding settings (contentType, style, explode) will not affect generated code. No action needed.",
+        ctx,
+        index,
+      )
+    Some(Ref(_)) | None -> []
+  }
+}
+
+/// Warn about every media type under `base_path` that has an `encoding`.
+fn preserved_encodings(
+  base_path: String,
+  content: Dict(String, MediaType),
+  detail: String,
+  hint: String,
+  ctx: Context,
+  index: LocationIndex,
+) -> List(Diagnostic) {
+  use #(name, media_type) <- list.filter_map(dict.to_list(content))
+  case dict.is_empty(media_type.encoding) {
+    True -> Error(Nil)
+    False -> {
+      let path = base_path <> ".content." <> name <> ".encoding"
+      let loc = lookup_loc(ctx, index, path)
+      Ok(preserved_warning(TargetBoth, path, detail, hint, loc))
+    }
+  }
+}
+
+fn preserved_callbacks(
+  operation: context.AnalyzedOperation,
+  ctx: Context,
+  index: LocationIndex,
+) -> List(Diagnostic) {
+  let context.AnalyzedOperation(op_id, operation, _path, _method) = operation
+  case dict.is_empty(operation.callbacks) {
+    True -> []
+    False -> {
+      let path = op_id <> ".callbacks"
+      [
+        preserved_warning(
+          TargetBoth,
+          path,
+          "Operation-level callbacks are parsed and preserved but not used by code generation.",
+          "The callback endpoints listed here will not appear in generated server/client code. No action needed unless you expected handler stubs.",
+          lookup_loc(ctx, index, path),
+        ),
+      ]
+    }
+  }
 }

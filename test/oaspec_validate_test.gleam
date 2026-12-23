@@ -1,10 +1,10 @@
 import gleam/list
 import gleam/string
 import gleeunit/should
+import oaspec
 import oaspec/config
 import oaspec/internal/codegen/validate
 import oaspec/internal/generate
-import oaspec/internal/openapi/parser
 import oaspec/openapi
 import oaspec_support as support
 import test_helpers
@@ -130,7 +130,7 @@ fn pattern_spec(pattern: String) -> String {
 }
 
 pub fn validate_warns_about_invalid_pattern_test() {
-  let assert Ok(spec) = parser.parse_string(pattern_spec("[a-"))
+  let assert Ok(spec) = oaspec.parse_string(pattern_spec("[a-"))
   let errors = validate.validate(test_helpers.make_ctx_from_spec(spec))
   let assert Ok(d) =
     list.find(errors, fn(d) { string.contains(d.pointer, "pattern") })
@@ -144,7 +144,7 @@ pub fn validate_warns_about_invalid_pattern_test() {
 /// the BEAM regex engine rejects them. Generation must still succeed.
 pub fn generate_succeeds_with_ecma_unicode_escape_pattern_test() {
   let assert Ok(spec) =
-    parser.parse_string(pattern_spec("^[\\u0020-\\u007E]*$"))
+    oaspec.parse_string(pattern_spec("^[\\u0020-\\u007E]*$"))
   let assert Ok(summary) =
     generate.generate(
       spec,
@@ -167,13 +167,13 @@ pub fn generate_succeeds_with_ecma_unicode_escape_pattern_test() {
 pub fn validate_skips_pattern_of_string_enum_test() {
   let yaml =
     pattern_spec("[a-") <> "          enum:\n            - a\n            - b\n"
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   validate.validate(test_helpers.make_ctx_from_spec(spec))
   |> should.equal([])
 }
 
 pub fn validate_accepts_valid_pattern_test() {
-  let assert Ok(spec) = parser.parse_string(pattern_spec("^[a-z]+$"))
+  let assert Ok(spec) = oaspec.parse_string(pattern_spec("^[a-z]+$"))
   validate.validate(test_helpers.make_ctx_from_spec(spec))
   |> should.equal([])
 }

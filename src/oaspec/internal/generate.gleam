@@ -11,7 +11,6 @@ import oaspec/internal/codegen/types
 import oaspec/internal/codegen/validate
 import oaspec/internal/config_check
 import oaspec/internal/openapi/capability_check
-import oaspec/internal/openapi/dedup
 import oaspec/internal/openapi/diagnostic
 import oaspec/internal/openapi/filter
 import oaspec/internal/openapi/hoist
@@ -44,148 +43,134 @@ pub type GenerateError {
 /// Intermediate result from the shared pipeline.
 /// Contains the validated context and accumulated warnings.
 type PreparedContext {
-  PreparedContext(ctx: Context, spec_title: String, warnings: List(Diagnostic))
+  PreparedContext(
+    context: Context,
+    spec_title: String,
+    warnings: List(Diagnostic),
+  )
 }
 
-/// Shared pipeline: normalize → resolve → capability_check → hoist → dedup → validate.
+/// Shared pipeline: normalize → resolve → capability_check → hoist → validate.
 /// Returns a validated context with accumulated warnings, or errors.
 ///
-/// Each stage is wrapped with `progress.timed` so `reporter` sees a
-/// "stage: X took Yms" line per phase. The GitHub REST OpenAPI is
+/// Each stage goes through `report_stage` so `reporter` sees a
+/// "X (took Yms)" line per phase. The GitHub REST OpenAPI is
 /// large enough that without these lines callers can't tell whether
 /// the process is hung or working.
 fn prepare_context(
   spec: OpenApiSpec(Unresolved),
-  cfg: Config,
+  config: Config,
   reporter: Reporter,
   index: LocationIndex,
 ) -> Result(PreparedContext, GenerateError) {
   let spec_title = spec.info.title <> " v" <> spec.info.version
 
   // Normalize OAS 3.1 patterns to 3.0-compatible form
-  let #(elapsed, spec) = progress.timed(fn() { normalize.normalize(spec) })
-  progress.report(
-    reporter,
-    "normalize OAS 3.1 → 3.0 patterns (took "
-      <> progress.format_ms(elapsed)
-      <> ")",
-  )
+  let spec =
+    report_stage(reporter, "normalize OAS 3.1 → 3.0 patterns", fn() {
+      normalize.normalize(spec)
+    })
 
   // Resolve component entry aliases ($ref within components)
-  let #(elapsed, resolved) = progress.timed(fn() { resolve.resolve(spec) })
-  progress.report(
-    reporter,
-    "resolve component $ref aliases (took "
-      <> progress.format_ms(elapsed)
-      <> ")",
-  )
   use spec <- result.try(
-    resolved
-    |> result.map_error(fn(errors) { ValidationErrors(errors:) }),
+    report_stage(reporter, "resolve component $ref aliases", fn() {
+      resolve.resolve(spec)
+    })
+    |> result.map_error(ValidationErrors),
   )
 
   // Apply the include filter (if any) before capability
   // check / hoist / validate so every downstream stage sees only the
   // operations the user asked for. Empty filter is a no-op.
-  let #(elapsed, spec) =
-    progress.timed(fn() { filter.apply(spec, cfg.include) })
-  progress.report(
-    reporter,
-    "apply include filter (took " <> progress.format_ms(elapsed) <> ")",
-  )
+  let spec =
+    report_stage(reporter, "apply include filter", fn() {
+      filter.apply(spec, config.include)
+    })
 
   // Check for unsupported features using capability registry
-  let #(elapsed, capability_issues) =
-    progress.timed(fn() {
+  use capability_warnings <- result.try(
+    report_stage(reporter, "capability check", fn() {
       capability_check.check(spec, index)
-      |> diagnostic.filter_by_mode(cfg.mode)
+      |> diagnostic.filter_by_mode(config.mode)
     })
-  progress.report(
-    reporter,
-    "capability check (took " <> progress.format_ms(elapsed) <> ")",
+    |> reject_errors,
   )
-  let capability_errors = diagnostic.errors_only(capability_issues)
-  let capability_warnings = diagnostic.warnings_only(capability_issues)
-  use _ <- result.try(case list.is_empty(capability_errors) {
-    False -> Error(ValidationErrors(errors: capability_errors))
-    True -> Ok(Nil)
-  })
 
   // Hoist inline complex schemas into components.schemas
-  let #(elapsed, spec) = progress.timed(fn() { hoist.hoist(spec) })
-  progress.report(
-    reporter,
-    "hoist inline complex schemas (took " <> progress.format_ms(elapsed) <> ")",
-  )
+  let spec =
+    report_stage(reporter, "hoist inline complex schemas", fn() {
+      hoist.hoist(spec)
+    })
 
   // When an include filter is active, drop component
   // schemas no surviving operation transitively references. Runs
-  // after hoist (so synthetic schemas hoisting introduces are still
-  // considered) and before dedup (so dedup operates on the smaller
-  // surviving set). Skipped when no filter is configured: the user
+  // after hoist, so synthetic schemas hoisting introduces are still
+  // considered. Skipped when no filter is configured: the user
   // didn't ask to subset the API, so we present the spec as-authored
   // — dead component schemas left in the spec stay in the output.
-  let include_active = !config_check.include_is_empty(cfg.include)
-  let #(elapsed, spec) =
-    progress.timed(fn() {
-      case include_active {
-        True -> reachability.prune(spec)
-        False -> spec
+  let spec =
+    report_stage(reporter, "prune unreachable component schemas", fn() {
+      case config_check.include_is_empty(config.include) {
+        True -> spec
+        False -> reachability.prune(spec)
       }
     })
-  progress.report(
-    reporter,
-    "prune unreachable component schemas (took "
-      <> progress.format_ms(elapsed)
-      <> ")",
-  )
 
-  // Deduplicate names to avoid collisions in generated code
-  let #(elapsed, spec) = progress.timed(fn() { dedup.dedup(spec) })
-  progress.report(
-    reporter,
-    "deduplicate generated names (took " <> progress.format_ms(elapsed) <> ")",
-  )
+  // The generators rename colliding names themselves (see `dedup`), so there
+  // is no pass to run here; the line keeps the CLI's progress output as it was.
+  let spec =
+    report_stage(reporter, "deduplicate generated names", fn() { spec })
 
-  // Create generation context
-  let ctx = context.new(spec, cfg)
+  let context = context.new(spec, config)
 
   // Check for parsed-but-unused features (capability warnings)
-  let #(elapsed, preserved_warnings) =
-    progress.timed(fn() {
-      capability_check.check_preserved(ctx, index)
-      |> diagnostic.filter_by_mode(cfg.mode)
+  let preserved_warnings =
+    report_stage(reporter, "preserved-feature warnings", fn() {
+      capability_check.check_preserved(context, index)
+      |> diagnostic.filter_by_mode(config.mode)
     })
-  progress.report(
-    reporter,
-    "preserved-feature warnings (took " <> progress.format_ms(elapsed) <> ")",
-  )
 
   // Validate spec for unsupported features
-  let #(elapsed, validation_issues) =
-    progress.timed(fn() {
-      validate.validate(ctx)
-      |> diagnostic.filter_by_mode(cfg.mode)
+  use validation_warnings <- result.map(
+    report_stage(reporter, "validate spec for unsupported features", fn() {
+      validate.validate(context)
+      |> diagnostic.filter_by_mode(config.mode)
     })
-  progress.report(
-    reporter,
-    "validate spec for unsupported features (took "
-      <> progress.format_ms(elapsed)
-      <> ")",
+    |> reject_errors,
   )
-  let blocking_errors = diagnostic.errors_only(validation_issues)
-  let validation_warnings = diagnostic.warnings_only(validation_issues)
-  use _ <- result.try(case list.is_empty(blocking_errors) {
-    False -> Error(ValidationErrors(errors: blocking_errors))
-    True -> Ok(Nil)
-  })
 
-  let warnings =
-    list.flatten([capability_warnings, preserved_warnings, validation_warnings])
-  Ok(PreparedContext(ctx:, spec_title:, warnings:))
+  PreparedContext(
+    context:,
+    spec_title:,
+    warnings: list.flatten([
+      capability_warnings,
+      preserved_warnings,
+      validation_warnings,
+    ]),
+  )
 }
 
-/// Pure generation pipeline: parse → normalize → resolve → capability_check → hoist → dedup → validate → codegen.
+/// Run one stage and report how long it took.
+fn report_stage(reporter: Reporter, label: String, body: fn() -> a) -> a {
+  let #(elapsed, value) = progress.timed(body)
+  progress.report(
+    reporter,
+    label <> " (took " <> progress.format_ms(elapsed) <> ")",
+  )
+  value
+}
+
+/// Fail with the error diagnostics, or return the warnings.
+fn reject_errors(
+  issues: List(Diagnostic),
+) -> Result(List(Diagnostic), GenerateError) {
+  case diagnostic.errors_only(issues) {
+    [] -> Ok(diagnostic.warnings_only(issues))
+    errors -> Error(ValidationErrors(errors:))
+  }
+}
+
+/// Pure generation pipeline: parse → normalize → resolve → capability_check → hoist → validate → codegen.
 /// Takes an already-parsed spec and config; returns generated files or errors.
 /// Does not perform IO — callers handle writing files and printing output.
 ///
@@ -218,7 +203,7 @@ pub fn generate_with_progress_and_locations(
   reporter: Reporter,
 ) -> Result(GenerationSummary, GenerateError) {
   use prepared <- result.try(prepare_context(spec, cfg, reporter, index))
-  let files = generate_all_files_with_progress(prepared.ctx, reporter)
+  let files = generate_all_files(prepared.context, reporter)
   Ok(GenerationSummary(
     files:,
     spec_title: prepared.spec_title,
@@ -226,7 +211,7 @@ pub fn generate_with_progress_and_locations(
   ))
 }
 
-/// Validation-only pipeline: parse → normalize → resolve → capability_check → hoist → dedup → validate.
+/// Validation-only pipeline: parse → normalize → resolve → capability_check → hoist → validate.
 /// Runs the same checks as generate() but skips code generation and file writing.
 pub fn validate_only(
   spec: OpenApiSpec(Unresolved),
@@ -255,78 +240,25 @@ pub fn validate_only_with_progress_and_locations(
   ))
 }
 
-/// Pure file generation: produce all GeneratedFile values without any IO.
-///
-/// The `Reporter` plumbing lives in `generate_all_files_with_progress`;
-/// callers that want progress events (the CLI) go through the
-/// progress-aware wrapper. Library callers that need the values
-/// without progress noise pay nothing — `progress.noop()` is cheap.
-pub fn generate_all_files(ctx: Context) -> List(GeneratedFile) {
-  generate_all_files_with_progress(ctx, progress.noop())
-}
-
 /// Pure file generation with per-substage progress events.
 ///
 /// Each substage emits its own `<phase> (took ...)` line via
 /// `progress.timed_stage` so a slow phase surfaces against a specific
 /// stage rather than the opaque outer render wrapper.
-///
-/// No `middleware.gleam` is emitted: its `Handler` shape does not compose
-/// with the generated client or server APIs. The internal `middleware`
-/// module is a library-level helper for consumers who want to assemble
-/// their own middleware chain.
-fn generate_all_files_with_progress(
-  ctx: Context,
-  reporter: Reporter,
-) -> List(GeneratedFile) {
-  let type_files =
-    progress.timed_stage(
-      reporter: reporter,
-      label: "generate types",
-      body: fn() { types.generate(ctx) },
-    )
-  let decoder_files =
-    progress.timed_stage(
-      reporter: reporter,
-      label: "generate decoders",
-      body: fn() { decoders.generate(ctx) },
-    )
-  let encoder_files =
-    progress.timed_stage(
-      reporter: reporter,
-      label: "generate encoders",
-      body: fn() { encoders.generate(ctx) },
-    )
-  let guard_files =
-    progress.timed_stage(
-      reporter: reporter,
-      label: "generate guards",
-      body: fn() { guards.generate(ctx) },
-    )
-  let server_files = case context.config(ctx).mode {
-    Server | Both ->
-      progress.timed_stage(
-        reporter: reporter,
-        label: "generate server",
-        body: fn() { server.generate(ctx) },
-      )
-    Client -> []
+fn generate_all_files(ctx: Context, reporter: Reporter) -> List(GeneratedFile) {
+  let common = [
+    #("generate types", types.generate),
+    #("generate decoders", decoders.generate),
+    #("generate encoders", encoders.generate),
+    #("generate guards", guards.generate),
+  ]
+  let server = #("generate server", server.generate)
+  let client = #("generate client", client.generate)
+  let stages = case context.config(ctx).mode {
+    Server -> [server]
+    Client -> [client]
+    Both -> [server, client]
   }
-  let client_files = case context.config(ctx).mode {
-    Client | Both ->
-      progress.timed_stage(
-        reporter: reporter,
-        label: "generate client",
-        body: fn() { client.generate(ctx) },
-      )
-    Server -> []
-  }
-  list.flatten([
-    type_files,
-    decoder_files,
-    encoder_files,
-    guard_files,
-    server_files,
-    client_files,
-  ])
+  use #(label, generate_files) <- list.flat_map(list.append(common, stages))
+  progress.timed_stage(reporter:, label:, body: fn() { generate_files(ctx) })
 }

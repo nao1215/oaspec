@@ -1,100 +1,18 @@
+//// Gleam names for properties, parameters and enum values whose converted
+//// names would collide. Only the Gleam side is renamed; the wire names stay
+//// as the document has them.
+////
+//// operationId / function-name collisions are not handled here:
+//// `oaspec/internal/codegen/validate.gleam` reports them as errors, because a
+//// silent rename would change the generated public API without telling the
+//// user.
+
 import gleam/bool
 import gleam/dict.{type Dict}
 import gleam/int
 import gleam/list
-import gleam/option.{None, Some}
 import oaspec/internal/util/naming
-import oaspec/openapi.{
-  type OpenApiSpec, type SchemaObject, type SchemaRef, AnyOfSchema, Components,
-  Forbidden, Inline, ObjectSchema, OneOfSchema, OpenApiSpec, Reference, Typed,
-  Unspecified, Untyped,
-}
-
-/// Deduplicate names within schemas to avoid collisions in generated code.
-/// This is a pre-processing pass that runs after hoisting and before validation.
-///
-/// Scope is intentionally limited: operationId / function-name uniqueness is
-/// enforced by `oaspec/internal/codegen/validate.gleam` with a hard error, not by a
-/// silent rename, because renaming mutates the generated public API surface
-/// without telling the user. Property name and enum variant
-/// deduplication is done at codegen time via dedup_property_names/1 and
-/// dedup_enum_variants/1 to preserve JSON wire names.
-pub fn dedup(spec: OpenApiSpec(stage)) -> OpenApiSpec(stage) {
-  spec
-  |> dedup_schemas
-}
-
-/// Recurse into nested schemas within components (e.g. oneOf children).
-fn dedup_schemas(spec: OpenApiSpec(stage)) -> OpenApiSpec(stage) {
-  case spec.components {
-    None -> spec
-    Some(components) -> {
-      let new_schemas =
-        dict.to_list(components.schemas)
-        |> list.map(fn(entry) {
-          let #(name, schema_ref) = entry
-          #(name, dedup_schema_ref(schema_ref))
-        })
-        |> dict.from_list()
-      OpenApiSpec(
-        ..spec,
-        components: Some(Components(..components, schemas: new_schemas)),
-      )
-    }
-  }
-}
-
-fn dedup_schema_ref(schema_ref: SchemaRef) -> SchemaRef {
-  case schema_ref {
-    Reference(..) -> schema_ref
-    Inline(schema_obj) -> Inline(dedup_schema_object(schema_obj))
-  }
-}
-
-fn dedup_schema_object(schema_obj: SchemaObject) -> SchemaObject {
-  case schema_obj {
-    ObjectSchema(properties:, additional_properties:, ..) as obj -> {
-      // Only recurse into child schemas — do NOT rename property keys.
-      let new_props =
-        dict.to_list(properties)
-        |> list.map(fn(entry) {
-          let #(name, prop_ref) = entry
-          #(name, dedup_schema_ref(prop_ref))
-        })
-        |> dict.from_list()
-
-      ObjectSchema(
-        ..obj,
-        properties: new_props,
-        additional_properties: case additional_properties {
-          Typed(ap) -> Typed(dedup_schema_ref(ap))
-          Forbidden -> Forbidden
-          Untyped -> Untyped
-          Unspecified -> Unspecified
-        },
-      )
-    }
-
-    // Do NOT rename enum values — they are JSON wire values.
-    // Gleam variant deduplication is handled at codegen time via
-    // dedup_enum_variants/1.
-    OneOfSchema(metadata:, schemas:, discriminator:) ->
-      OneOfSchema(
-        metadata:,
-        schemas: list.map(schemas, dedup_schema_ref),
-        discriminator:,
-      )
-
-    AnyOfSchema(metadata:, schemas:, discriminator:) ->
-      AnyOfSchema(
-        metadata:,
-        schemas: list.map(schemas, dedup_schema_ref),
-        discriminator:,
-      )
-
-    _ -> schema_obj
-  }
-}
+import oaspec/openapi
 
 /// Given a list of original property names (JSON wire names), return a list
 /// of deduped snake_case Gleam field names. The returned list is parallel
@@ -144,7 +62,8 @@ const generated_module_aliases = [
   "string", "transport", "types", "uri",
 ]
 
-fn avoid_module_alias(name: String) -> String {
+/// `name`, with an underscore when it is one of those modules.
+pub fn avoid_module_alias(name: String) -> String {
   use <- bool.guard(!list.contains(generated_module_aliases, name), name)
   name <> "_"
 }

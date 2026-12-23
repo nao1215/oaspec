@@ -18,6 +18,7 @@ import oaspec/internal/openapi/diagnostic
 import oaspec/internal/openapi/location_index.{type LocationIndex}
 import oaspec/internal/openapi/parser
 import oaspec/internal/progress
+import oaspec/internal/util/string_extra
 import oaspec/openapi.{type OpenApiSpec, type Unresolved}
 import simplifile
 
@@ -46,6 +47,8 @@ fn maybe_pretty_help(glint: glint.Glint(a)) -> glint.Glint(a) {
 /// space-separated form will fail with `invalid flag '<name>'`.
 pub const value_flag_names = ["config", "mode", "output"]
 
+const default_config_path = "./oaspec.yaml"
+
 /// Set up the CLI application.
 pub fn app() -> glint.Glint(Nil) {
   glint.new()
@@ -69,29 +72,42 @@ fn version_command() -> glint.Command(Nil) {
   })
 }
 
+/// `--config`, shared by `generate` and `validate`.
+fn config_flag() -> glint.Flag(String) {
+  glint.string_flag("config")
+  |> glint.flag_default(default_config_path)
+  |> glint.flag_help("Path to config file")
+}
+
+/// `--mode`, shared by `generate` and `validate`.
+fn mode_flag() -> glint.Flag(String) {
+  glint.string_flag("mode")
+  |> glint.flag_default("")
+  |> glint.flag_help(
+    "Generation mode: server, client, or both (overrides config)",
+  )
+}
+
+/// The value of a flag whose default, the empty string, means "not given".
+fn optional_flag(value: Result(String, error)) -> Option(String) {
+  case value {
+    Ok("") -> None
+    Ok(value) -> Some(value)
+    // nolint: thrown_away_error -- every flag has a default, so a lookup cannot fail; treat it as not given
+    Error(_) -> None
+  }
+}
+
 /// The generate command definition.
 fn generate_command() -> glint.Command(Nil) {
   {
-    use config_path <- glint.flag(
-      glint.string_flag("config")
-      |> glint.flag_default("./oaspec.yaml")
-      |> glint.flag_help("Path to config file"),
-    )
-
-    use mode <- glint.flag(
-      glint.string_flag("mode")
-      |> glint.flag_default("")
-      |> glint.flag_help(
-        "Generation mode: server, client, or both (overrides config)",
-      ),
-    )
-
+    use config_path <- glint.flag(config_flag())
+    use mode <- glint.flag(mode_flag())
     use output <- glint.flag(
       glint.string_flag("output")
       |> glint.flag_default("")
       |> glint.flag_help("Output directory override"),
     )
-
     use check <- glint.flag(
       glint.bool_flag("check")
       |> glint.flag_default(False)
@@ -99,13 +115,11 @@ fn generate_command() -> glint.Command(Nil) {
         "Check that generated code matches existing files without writing",
       ),
     )
-
     use fail_on_warnings <- glint.flag(
       glint.bool_flag("fail-on-warnings")
       |> glint.flag_default(False)
       |> glint.flag_help("Treat warnings as errors"),
     )
-
     use validate <- glint.flag(
       glint.bool_flag("validate")
       |> glint.flag_default(False)
@@ -114,34 +128,17 @@ fn generate_command() -> glint.Command(Nil) {
       ),
     )
 
-    glint.command_help(
+    use <- glint.command_help(
       "Generate Gleam code from an OpenAPI specification",
-      fn() {
-        glint.command(fn(_named_args, _args, flags) {
-          let config_path = config_path(flags) |> result.unwrap("./oaspec.yaml")
-          let mode_opt = case mode(flags) |> result.unwrap("") {
-            "" -> None
-            s -> Some(s)
-          }
-          let output_opt = case output(flags) |> result.unwrap("") {
-            "" -> None
-            s -> Some(s)
-          }
-          let check_mode = check(flags) |> result.unwrap(False)
-          let fail_on_warnings_mode =
-            fail_on_warnings(flags) |> result.unwrap(False)
-          let validate_mode = validate(flags) |> result.unwrap(False)
-
-          run_generate(
-            config_path,
-            mode_opt,
-            output_opt,
-            check_mode,
-            fail_on_warnings_mode,
-            validate_mode,
-          )
-        })
-      },
+    )
+    use _named_args, _args, flags <- glint.command
+    run_generate(
+      config_path(flags) |> result.unwrap(default_config_path),
+      optional_flag(mode(flags)),
+      optional_flag(output(flags)),
+      check(flags) |> result.unwrap(False),
+      fail_on_warnings(flags) |> result.unwrap(False),
+      validate(flags) |> result.unwrap(False),
     )
   }
 }
@@ -149,33 +146,15 @@ fn generate_command() -> glint.Command(Nil) {
 /// The validate command definition.
 fn validate_command() -> glint.Command(Nil) {
   {
-    use config_path <- glint.flag(
-      glint.string_flag("config")
-      |> glint.flag_default("./oaspec.yaml")
-      |> glint.flag_help("Path to config file"),
-    )
-
-    use mode <- glint.flag(
-      glint.string_flag("mode")
-      |> glint.flag_default("")
-      |> glint.flag_help(
-        "Generation mode: server, client, or both (overrides config)",
-      ),
-    )
-
-    glint.command_help(
+    use config_path <- glint.flag(config_flag())
+    use mode <- glint.flag(mode_flag())
+    use <- glint.command_help(
       "Validate an OpenAPI specification without generating code",
-      fn() {
-        glint.command(fn(_named_args, _args, flags) {
-          let config_path = config_path(flags) |> result.unwrap("./oaspec.yaml")
-          let mode_opt = case mode(flags) |> result.unwrap("") {
-            "" -> None
-            s -> Some(s)
-          }
-
-          run_validate(config_path, mode_opt)
-        })
-      },
+    )
+    use _named_args, _args, flags <- glint.command
+    run_validate(
+      config_path(flags) |> result.unwrap(default_config_path),
+      optional_flag(mode(flags)),
     )
   }
 }
@@ -185,13 +164,13 @@ fn init_command() -> glint.Command(Nil) {
   {
     use output_path <- glint.flag(
       glint.string_flag("output")
-      |> glint.flag_default("./oaspec.yaml")
+      |> glint.flag_default(default_config_path)
       |> glint.flag_help("Output path for the config file"),
     )
 
     glint.command_help("Create a oaspec.yaml config file", fn() {
       glint.command(fn(_named_args, _args, flags) {
-        let path = output_path(flags) |> result.unwrap("./oaspec.yaml")
+        let path = output_path(flags) |> result.unwrap(default_config_path)
         run_init(path)
       })
     })
@@ -335,10 +314,10 @@ fn run_generate(
     load_config_error_to_string,
   )
 
-  print_resolved_paths_for_all(config_path, targets)
+  print_resolved_paths(config_path, targets)
 
-  // `generate_with_progress` re-runs every per-target stage (filter /
-  // hoist / dedup / validate / codegen) so each target sees only the
+  // `generate` re-runs every per-target stage (filter /
+  // hoist / validate / codegen) so each target sees only the
   // operations its filter keeps.
   use cfg, input <- for_each_target(targets)
   use summary <- require(
@@ -348,7 +327,7 @@ fn run_generate(
       cfg,
       input.reporter,
     ),
-    format_generate_error_for(input.path),
+    format_generate_error(_, input.path),
   )
   io.println("Spec loaded: " <> summary.spec_title)
   print_warnings_for(input.path, summary.warnings)
@@ -398,7 +377,7 @@ fn for_each_target(
       let reporter = progress.stdout_with_elapsed()
       use parsed <- require(
         parser.parse_file_with_progress_and_locations(path, reporter),
-        fn(e) { "Error: " <> parser.parse_error_to_string(e) },
+        fn(e) { "Error: " <> diagnostic.to_short_string(e) },
       )
       let #(spec, locations) = parsed
       let input = ParsedInput(path:, spec:, locations:, reporter:)
@@ -416,69 +395,40 @@ fn for_each_target(
   }
 }
 
-fn print_resolved_paths_for_all(
-  config_path: String,
-  cfgs: List(config.Config),
-) -> Nil {
-  case cfgs {
-    [single] -> print_resolved_paths(config_path, single)
-    multiple -> {
-      case simplifile.current_directory() {
-        Ok(cwd) -> {
-          io.println("Resolved paths:")
-          io.println("  config: " <> resolve_path_from_cwd(config_path, cwd))
-          let inputs =
-            multiple
-            |> list.map(fn(c) { c.input })
-            |> list.unique
-          list.each(inputs, fn(p) {
-            io.println("  input: " <> resolve_path_from_cwd(p, cwd))
-          })
-          list.each(multiple, fn(cfg) {
-            io.println("  target [" <> cfg.package <> "]:")
-            print_target_outputs(cfg, cwd, "    ")
-          })
-        }
-        // nolint: thrown_away_error -- path printing is best-effort.
-        Error(_) -> Nil
-      }
+/// Path printing is best-effort: if the cwd cannot be read nothing is
+/// printed, rather than aborting the generation.
+fn print_resolved_paths(config_path: String, cfgs: List(config.Config)) -> Nil {
+  case simplifile.current_directory(), cfgs {
+    Ok(cwd), [single] -> {
+      io.println("Resolved paths:")
+      print_paths(resolved_path_entries(config_path, single, cwd), "  ")
     }
+    Ok(cwd), _ -> {
+      let inputs = list.unique(list.map(cfgs, fn(cfg) { cfg.input }))
+      io.println("Resolved paths:")
+      print_paths(
+        [
+          #("config", resolve_path_from_cwd(config_path, cwd)),
+          ..list.map(inputs, fn(input) {
+            #("input", resolve_path_from_cwd(input, cwd))
+          })
+        ],
+        "  ",
+      )
+      list.each(cfgs, fn(cfg) {
+        io.println("  target [" <> cfg.package <> "]:")
+        print_paths(output_path_entries(cfg, cwd), "    ")
+      })
+    }
+    // nolint: thrown_away_error -- see above
+    Error(_), _ -> Nil
   }
 }
 
-fn print_target_outputs(
-  cfg: config.Config,
-  cwd: String,
-  prefix: String,
-) -> Nil {
-  case cfg.mode {
-    config.Server -> {
-      io.println(
-        prefix
-        <> "output.server: "
-        <> resolve_path_from_cwd(cfg.output_server, cwd),
-      )
-    }
-    config.Client -> {
-      io.println(
-        prefix
-        <> "output.client: "
-        <> resolve_path_from_cwd(cfg.output_client, cwd),
-      )
-    }
-    config.Both -> {
-      io.println(
-        prefix
-        <> "output.server: "
-        <> resolve_path_from_cwd(cfg.output_server, cwd),
-      )
-      io.println(
-        prefix
-        <> "output.client: "
-        <> resolve_path_from_cwd(cfg.output_client, cwd),
-      )
-    }
-  }
+fn print_paths(entries: List(#(String, String)), indent: String) -> Nil {
+  list.each(entries, fn(entry) {
+    io.println(indent <> entry.0 <> ": " <> entry.1)
+  })
 }
 
 /// Every active output path across every target must be
@@ -491,9 +441,9 @@ fn validate_no_target_overlap(
   let paths =
     cfgs
     |> list.flat_map(fn(cfg) { active_output_paths(cfg) })
-  case first_duplicate(paths, []) {
-    None -> Ok(Nil)
-    Some(path) ->
+  case string_extra.first_duplicate(paths) {
+    Error(Nil) -> Ok(Nil)
+    Ok(path) ->
       Error(config.InvalidValue(
         field: "targets",
         detail: "two targets resolve to the same output directory '"
@@ -504,57 +454,27 @@ fn validate_no_target_overlap(
 }
 
 fn active_output_paths(cfg: config.Config) -> List(String) {
+  // For a single config with `mode: both`, `output.server` and
+  // `output.client` may legitimately resolve to the same directory.
+  // The codegen writes shared files (types/decode/encode/guards/
+  // request_types/response_types) with identical content for both
+  // modes, plus server-only files (router/handlers/handlers_generated)
+  // and one client-only file (client.gleam) that have unique names —
+  // so a shared output directory does not clobber anything. Dedupe
+  // intra-config to allow this case while still letting
+  // `validate_no_target_overlap` reject cross-config (multi-target)
+  // collisions.
+  output_paths(cfg) |> list.map(fn(entry) { entry.1 }) |> list.unique
+}
+
+/// The output directories the config's mode writes to, by config key.
+fn output_paths(cfg: config.Config) -> List(#(String, String)) {
+  let server = #("output.server", cfg.output_server)
+  let client = #("output.client", cfg.output_client)
   case cfg.mode {
-    config.Server -> [cfg.output_server]
-    config.Client -> [cfg.output_client]
-    // For a single config with `mode: both`, `output.server` and
-    // `output.client` may legitimately resolve to the same directory.
-    // The codegen writes shared files (types/decode/encode/guards/
-    // request_types/response_types) with identical content for both
-    // modes, plus server-only files (router/handlers/handlers_generated)
-    // and one client-only file (client.gleam) that have unique names —
-    // so a shared output directory does not clobber anything. Dedupe
-    // intra-config to allow this case while still letting
-    // `validate_no_target_overlap` reject cross-config (multi-target)
-    // collisions.
-    config.Both -> {
-      let server_path = cfg.output_server
-      let client_path = cfg.output_client
-      case server_path == client_path {
-        True -> [server_path]
-        False -> [server_path, client_path]
-      }
-    }
-  }
-}
-
-/// The first path that appears twice, if any.
-fn first_duplicate(
-  remaining: List(String),
-  seen: List(String),
-) -> Option(String) {
-  case remaining {
-    [] -> None
-    [path, ..rest] ->
-      case list.contains(seen, path) {
-        True -> Some(path)
-        False -> first_duplicate(rest, [path, ..seen])
-      }
-  }
-}
-
-fn print_resolved_paths(config_path: String, cfg: config.Config) -> Nil {
-  case simplifile.current_directory() {
-    Ok(cwd) -> {
-      io.println("Resolved paths:")
-      resolved_path_entries(config_path, cfg, cwd)
-      |> list.each(fn(entry) {
-        let #(label, path) = entry
-        io.println("  " <> label <> ": " <> path)
-      })
-    }
-    // nolint: thrown_away_error -- path printing is best-effort; if the cwd cannot be read we silently skip rather than abort generation.
-    Error(_) -> Nil
+    config.Server -> [server]
+    config.Client -> [client]
+    config.Both -> [server, client]
   }
 }
 
@@ -563,23 +483,19 @@ pub fn resolved_path_entries(
   cfg: config.Config,
   cwd: String,
 ) -> List(#(String, String)) {
-  let base_entries = [
+  [
     #("config", resolve_path_from_cwd(config_path, cwd)),
     #("input", resolve_path_from_cwd(cfg.input, cwd)),
+    ..output_path_entries(cfg, cwd)
   ]
-  let output_entries = case cfg.mode {
-    config.Server -> [
-      #("output.server", resolve_path_from_cwd(cfg.output_server, cwd)),
-    ]
-    config.Client -> [
-      #("output.client", resolve_path_from_cwd(cfg.output_client, cwd)),
-    ]
-    config.Both -> [
-      #("output.server", resolve_path_from_cwd(cfg.output_server, cwd)),
-      #("output.client", resolve_path_from_cwd(cfg.output_client, cwd)),
-    ]
-  }
-  list.append(base_entries, output_entries)
+}
+
+fn output_path_entries(
+  cfg: config.Config,
+  cwd: String,
+) -> List(#(String, String)) {
+  use #(label, path) <- list.map(output_paths(cfg))
+  #(label, resolve_path_from_cwd(path, cwd))
 }
 
 pub fn resolve_path_from_cwd(path: String, cwd: String) -> String {
@@ -606,36 +522,8 @@ fn is_windows_drive_absolute(path: String) -> Bool {
   }
 }
 
-fn is_ascii_letter(value: String) -> Bool {
-  case string.lowercase(value) {
-    "a"
-    | "b"
-    | "c"
-    | "d"
-    | "e"
-    | "f"
-    | "g"
-    | "h"
-    | "i"
-    | "j"
-    | "k"
-    | "l"
-    | "m"
-    | "n"
-    | "o"
-    | "p"
-    | "q"
-    | "r"
-    | "s"
-    | "t"
-    | "u"
-    | "v"
-    | "w"
-    | "x"
-    | "y"
-    | "z" -> True
-    _ -> False
-  }
+fn is_ascii_letter(grapheme: String) -> Bool {
+  string.contains("abcdefghijklmnopqrstuvwxyz", string.lowercase(grapheme))
 }
 
 /// Write generated files to disk, format them, and print summary.
@@ -944,7 +832,7 @@ fn run_validate(config_path: String, mode_opt: Option(String)) -> Nil {
         cfg,
         input.reporter,
       ),
-      format_generate_error_for(input.path),
+      format_generate_error(_, input.path),
     )
     io.println("Spec loaded: " <> summary.spec_title)
     print_warnings_for(input.path, summary.warnings)
@@ -1026,59 +914,41 @@ fn require(
   }
 }
 
-/// Format a GenerateError into a printable error message.
-///
-/// Each diagnostic is rendered with an editor-clickable
-/// `path:line:column:` prefix when the spec file path and a `SourceLoc`
-/// are both known. Diagnostics without a `SourceLoc` use the short-string
-/// format.
-fn format_generate_error_for(
-  file_path: String,
-) -> fn(generate.GenerateError) -> String {
-  fn(err: generate.GenerateError) -> String {
-    let generate.ValidationErrors(errors:) = err
-    let file_opt = case file_path {
-      "" -> None
-      _ -> Some(file_path)
-    }
-    "Error: OpenAPI spec contains unsupported features:\n"
-    <> string.join(
-      list.map(errors, fn(validation_error) {
-        "  - "
-        <> case validation_error.source_loc {
-          openapi.SourceLoc(..) -> diagnostic.render(validation_error, file_opt)
-          openapi.NoSourceLoc -> diagnostic.to_short_string(validation_error)
-        }
-      }),
-      "\n",
-    )
+/// Render a diagnostic with an editor-clickable `path:line:column:` prefix
+/// when the spec file path and a `SourceLoc` are both known. Diagnostics
+/// without a `SourceLoc` use the short-string format.
+fn render_diagnostic(issue: openapi.Diagnostic, file_path: String) -> String {
+  case issue.source_loc, file_path {
+    openapi.SourceLoc(..), "" -> diagnostic.render(issue, None)
+    openapi.SourceLoc(..), _ -> diagnostic.render(issue, Some(file_path))
+    openapi.NoSourceLoc, _ -> diagnostic.to_short_string(issue)
   }
 }
 
+/// Format a GenerateError into a printable error message.
+fn format_generate_error(
+  error: generate.GenerateError,
+  file_path: String,
+) -> String {
+  let generate.ValidationErrors(errors:) = error
+  "Error: OpenAPI spec contains unsupported features:\n"
+  <> string.join(
+    list.map(errors, fn(issue) { "  - " <> render_diagnostic(issue, file_path) }),
+    "\n",
+  )
+}
+
 /// Print warnings if any exist. Warnings are diagnostics, so they go to stderr
-/// to keep stdout reserved for requested output. See
-/// `format_generate_error_for` for the rendering contract.
+/// to keep stdout reserved for requested output.
 fn print_warnings_for(
   file_path: String,
   warnings: List(openapi.Diagnostic),
 ) -> Nil {
-  let file_opt = case file_path {
-    "" -> None
-    _ -> Some(file_path)
-  }
-  case warnings {
-    [] -> Nil
-    _ -> {
-      io.println_error("Warnings:")
-      list.each(warnings, fn(w) {
-        let rendered = case w.source_loc {
-          openapi.SourceLoc(..) -> diagnostic.render(w, file_opt)
-          openapi.NoSourceLoc -> diagnostic.to_short_string(w)
-        }
-        io.println_error("  - " <> rendered)
-      })
-    }
-  }
+  use <- bool.guard(warnings == [], Nil)
+  io.println_error("Warnings:")
+  list.each(warnings, fn(warning) {
+    io.println_error("  - " <> render_diagnostic(warning, file_path))
+  })
 }
 
 /// Exit the process with a status code.

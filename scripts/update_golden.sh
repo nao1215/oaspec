@@ -24,9 +24,13 @@ gleam run -- generate --config=golden/complex_supported.oaspec.yaml
 rm -rf golden/per_operation_handlers/api
 gleam run -- generate --config=golden/per_operation_handlers.oaspec.yaml
 
+# oneOf and anyOf members of an allOf
+rm -rf golden/allof_union/api
+gleam run -- generate --config=golden/allof_union.oaspec.yaml
+
 # Verify formatting compliance
 echo "Verifying format compliance..."
-gleam format --check golden/petstore/api/ golden/complex_supported/api/ golden/per_operation_handlers/api/
+gleam format --check golden/petstore/api/ golden/complex_supported/api/ golden/per_operation_handlers/api/ golden/allof_union/api/
 
 echo "Done. Golden files updated."
 echo "Review changes with: git diff golden/"

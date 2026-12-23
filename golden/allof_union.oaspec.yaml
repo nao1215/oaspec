@@ -1,0 +1,6 @@
+input: test/fixtures/allof_union.yaml
+output:
+  server: ./golden/allof_union/api
+  client: ./golden/allof_union/api
+package: api
+mode: both

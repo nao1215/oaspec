@@ -26,9 +26,9 @@ import gleam/result
 import gleam/string
 import metamon
 import metamon/generator
+import oaspec
 import oaspec/config
 import oaspec/internal/generate
-import oaspec/internal/openapi/parser
 import simplifile
 import yay
 
@@ -71,11 +71,11 @@ fn generate_files(spec) -> Result(List(#(String, String)), Nil) {
 }
 
 fn from_yaml(text: String) -> Result(List(#(String, String)), Nil) {
-  generated(parser.parse_string(text), generate_files)
+  generated(oaspec.parse_string(text), generate_files)
 }
 
 fn from_json(text: String) -> Result(List(#(String, String)), Nil) {
-  generated(parser.parse_json_string(text), generate_files)
+  generated(oaspec.parse_string(text), generate_files)
 }
 
 fn load_cases() -> List(Case) {

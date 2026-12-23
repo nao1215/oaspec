@@ -40,9 +40,7 @@ pub fn local_schema_names(entries: List(#(String, SchemaRef))) -> List(String) {
 pub fn extract_external_component_ref(
   ref_str: String,
 ) -> Option(#(String, String, String)) {
-  let is_relative =
-    string.starts_with(ref_str, "./") || string.starts_with(ref_str, "../")
-  use <- bool.guard(!is_relative, None)
+  use <- bool.guard(!is_relative_ref(ref_str), None)
   case string.split_once(ref_str, "#") {
     Ok(#(file_path, fragment)) ->
       try_component_prefix(file_path, fragment, [
@@ -65,17 +63,26 @@ fn try_component_prefix(
     [] -> None
     [prefix, ..rest] ->
       case string.starts_with(fragment, prefix) {
-        True -> {
-          let name = string.replace(fragment, prefix, "")
-          case string.contains(name, "/"), name {
-            False, "" -> None
-            False, _ -> Some(#(file_path, prefix, name))
-            True, _ -> None
-          }
-        }
+        True ->
+          component_name(fragment, prefix)
+          |> option.map(fn(name) { #(file_path, prefix, name) })
         False -> try_component_prefix(file_path, fragment, rest)
       }
   }
+}
+
+/// The component name after `prefix`, or None when `ref` does not start with
+/// it, names nothing or points below the component.
+fn component_name(ref: String, prefix: String) -> Option(String) {
+  use <- bool.guard(!string.starts_with(ref, prefix), None)
+  case string.replace(ref, prefix, "") {
+    "" -> None
+    name -> bool.guard(string.contains(name, "/"), None, fn() { Some(name) })
+  }
+}
+
+fn is_relative_ref(ref: String) -> Bool {
+  string.starts_with(ref, "./") || string.starts_with(ref, "../")
 }
 
 /// Look up a parameter by name in an external file's components.
@@ -154,15 +161,7 @@ fn find_external_component(
   entries entries: fn(openapi.Components(Unresolved)) ->
     dict.Dict(String, openapi.RefOr(a)),
 ) -> Result(a, Diagnostic) {
-  let error = fn(detail, hint) {
-    Error(diagnostic.validation(
-      severity: openapi.SeverityError,
-      target: openapi.TargetBoth,
-      path: source_path,
-      detail:,
-      hint: Some(hint),
-    ))
-  }
+  let error = fn(detail, hint) { Error(blocked(source_path, detail, hint)) }
   case loaded.components {
     Some(components) ->
       case dict.get(entries(components), name) {
@@ -210,22 +209,33 @@ pub fn check_nested_local_collision(
   source_path: String,
   original_local_names: List(String),
 ) -> Result(Nil, Diagnostic) {
+  check_name_is_free(
+    "Nested property $ref",
+    fragment_name,
+    source_path,
+    original_local_names,
+  )
+}
+
+fn check_name_is_free(
+  importer: String,
+  fragment_name: String,
+  source_path: String,
+  original_local_names: List(String),
+) -> Result(Nil, Diagnostic) {
   use <- bool.guard(
     !list.contains(original_local_names, fragment_name),
     Ok(Nil),
   )
-  Error(diagnostic.validation(
-    severity: openapi.SeverityError,
-    target: openapi.TargetBoth,
-    path: source_path,
-    detail: "Nested property $ref imports schema '"
+  Error(blocked(
+    source_path,
+    importer
+      <> " imports schema '"
       <> fragment_name
       <> "' from '"
       <> source_path
       <> "', but a local schema with the same name is already defined.",
-    hint: Some(
-      "Rename one of the colliding schemas, or point the external ref at a file whose fragment name is unique.",
-    ),
+    "Rename one of the colliding schemas, or point the external ref at a file whose fragment name is unique.",
   ))
 }
 
@@ -238,29 +248,36 @@ pub fn check_nested_cross_file_collision(
   imports: dict.Dict(String, #(String, SchemaRef)),
 ) -> Result(Nil, Diagnostic) {
   case dict.get(imports, fragment_name) {
-    // nolint: thrown_away_error -- dict.get Error only signals absent key; no diagnostic to propagate
-    Error(_) -> Ok(Nil)
-    Ok(#(prev_path, _)) ->
-      case prev_path == resolved_path {
-        True -> Ok(Nil)
-        False ->
-          Error(diagnostic.validation(
-            severity: openapi.SeverityError,
-            target: openapi.TargetBoth,
-            path: resolved_path,
-            detail: "Nested property $ref imports schema '"
-              <> fragment_name
-              <> "' from '"
-              <> resolved_path
-              <> "', but the same name was already imported from '"
-              <> prev_path
-              <> "'.",
-            hint: Some(
-              "Rename one of the schemas in the source files so imports do not collide.",
-            ),
-          ))
-      }
+    Ok(#(previous_path, _)) ->
+      check_same_source(
+        "Nested property $ref",
+        fragment_name,
+        resolved_path,
+        previous_path,
+      )
+    Error(Nil) -> Ok(Nil)
   }
+}
+
+fn check_same_source(
+  importer: String,
+  fragment_name: String,
+  resolved_path: String,
+  previous_path: String,
+) -> Result(Nil, Diagnostic) {
+  use <- bool.guard(previous_path == resolved_path, Ok(Nil))
+  Error(blocked(
+    resolved_path,
+    importer
+      <> " imports schema '"
+      <> fragment_name
+      <> "' from '"
+      <> resolved_path
+      <> "', but the same name was already imported from '"
+      <> previous_path
+      <> "'.",
+    "Rename one of the schemas in the source files so imports do not collide.",
+  ))
 }
 
 /// Reject an external ref whose fragment name would collide with a schema
@@ -275,23 +292,12 @@ pub fn check_local_collision(
   original_local_names: List(String),
 ) -> Result(Nil, Diagnostic) {
   use <- bool.guard(entry_name == fragment_name, Ok(Nil))
-  use <- bool.guard(
-    !list.contains(original_local_names, fragment_name),
-    Ok(Nil),
+  check_name_is_free(
+    "External $ref",
+    fragment_name,
+    source_path,
+    original_local_names,
   )
-  Error(diagnostic.validation(
-    severity: openapi.SeverityError,
-    target: openapi.TargetBoth,
-    path: source_path,
-    detail: "External $ref imports schema '"
-      <> fragment_name
-      <> "' from '"
-      <> source_path
-      <> "', but a local schema with the same name is already defined.",
-    hint: Some(
-      "Rename one of the colliding schemas, or point the external ref at a file whose fragment name is unique.",
-    ),
-  ))
 }
 
 /// Reject two external refs that both pull the same fragment name from
@@ -303,28 +309,14 @@ pub fn check_cross_file_collision(
   imported: dict.Dict(String, String),
 ) -> Result(Nil, Diagnostic) {
   case dict.get(imported, fragment_name) {
-    // nolint: thrown_away_error -- dict.get Error only signals absent key; no diagnostic to propagate
-    Error(_) -> Ok(Nil)
-    Ok(prev_path) ->
-      case prev_path == resolved_path {
-        True -> Ok(Nil)
-        False ->
-          Error(diagnostic.validation(
-            severity: openapi.SeverityError,
-            target: openapi.TargetBoth,
-            path: resolved_path,
-            detail: "External $ref imports schema '"
-              <> fragment_name
-              <> "' from '"
-              <> resolved_path
-              <> "', but the same name was already imported from '"
-              <> prev_path
-              <> "'.",
-            hint: Some(
-              "Rename one of the schemas in the source files so imports do not collide.",
-            ),
-          ))
-      }
+    Ok(previous_path) ->
+      check_same_source(
+        "External $ref",
+        fragment_name,
+        resolved_path,
+        previous_path,
+      )
+    Error(Nil) -> Ok(Nil)
   }
 }
 
@@ -335,28 +327,16 @@ pub fn extract_external_ref(
   schema_ref: SchemaRef,
 ) -> Option(#(String, String)) {
   case schema_ref {
-    Reference(ref:, ..) ->
-      case string.starts_with(ref, "./") || string.starts_with(ref, "../") {
-        True ->
-          case string.split_once(ref, "#") {
-            Ok(#(file_path, fragment)) ->
-              case string.starts_with(fragment, "/components/schemas/") {
-                True -> {
-                  let name =
-                    string.replace(fragment, "/components/schemas/", "")
-                  case string.contains(name, "/"), name {
-                    False, "" -> None
-                    False, _ -> Some(#(file_path, name))
-                    True, _ -> None
-                  }
-                }
-                False -> None
-              }
-            _ -> None
-          }
-        False -> None
+    Reference(ref:, ..) -> {
+      use <- bool.guard(!is_relative_ref(ref), None)
+      case string.split_once(ref, "#") {
+        Ok(#(file_path, fragment)) ->
+          component_name(fragment, "/components/schemas/")
+          |> option.map(fn(name) { #(file_path, name) })
+        Error(Nil) -> None
       }
-    _ -> None
+    }
+    Inline(_) -> None
   }
 }
 
@@ -372,14 +352,10 @@ pub fn find_external_schema(
   case loaded.components {
     Some(components) -> find_schema_follow_alias(components, name, source_path)
     None ->
-      Error(diagnostic.validation(
-        severity: openapi.SeverityError,
-        target: openapi.TargetBoth,
-        path: source_path,
-        detail: "External file '" <> source_path <> "' has no components block.",
-        hint: Some(
-          "Add a components.schemas section to the referenced file or inline the schema.",
-        ),
+      Error(blocked(
+        source_path,
+        "External file '" <> source_path <> "' has no components block.",
+        "Add a components.schemas section to the referenced file or inline the schema.",
       ))
   }
 }
@@ -389,82 +365,52 @@ pub fn find_external_schema(
 /// (`#/components/schemas/Other`) pointing at another schema *in the
 /// same file*, follow the alias one level. Cross-file chained refs and
 /// longer alias chains still surface a diagnostic.
-pub fn find_schema_follow_alias(
+fn find_schema_follow_alias(
   components: Components(Unresolved),
   name: String,
   source_path: String,
 ) -> Result(SchemaRef, Diagnostic) {
+  let external_schema = "External schema '" <> name <> "' in '" <> source_path
   case dict.get(components.schemas, name) {
-    Ok(Inline(_) as s) -> Ok(s)
+    Ok(Inline(_) as schema) -> Ok(schema)
     Ok(Reference(ref:, ..)) ->
-      case local_schema_name_from_ref(ref) {
+      case component_name(ref, "#/components/schemas/") {
         Some(aliased) ->
           case dict.get(components.schemas, aliased) {
-            Ok(Inline(_) as s) -> Ok(s)
-            _ ->
-              Error(diagnostic.validation(
-                severity: openapi.SeverityError,
-                target: openapi.TargetBoth,
-                path: source_path,
-                detail: "External schema '"
-                  <> name
-                  <> "' in '"
-                  <> source_path
+            Ok(Inline(_) as schema) -> Ok(schema)
+            Ok(Reference(..)) | Error(Nil) ->
+              Error(blocked(
+                source_path,
+                external_schema
                   <> "' aliases '"
                   <> aliased
                   <> "', but the target is itself a $ref or missing; only a single level of aliasing inside the same file is supported.",
-                hint: Some(
-                  "Flatten the alias chain in the external file so the target resolves to an inline schema.",
-                ),
+                "Flatten the alias chain in the external file so the target resolves to an inline schema.",
               ))
           }
         None ->
-          Error(diagnostic.validation(
-            severity: openapi.SeverityError,
-            target: openapi.TargetBoth,
-            path: source_path,
-            detail: "External schema '"
-              <> name
-              <> "' in '"
-              <> source_path
+          Error(blocked(
+            source_path,
+            external_schema
               <> "' is itself a $ref pointing outside this file; chained external refs are not supported yet.",
-            hint: Some(
-              "Inline the external schema or flatten the ref to live inside the same file.",
-            ),
+            "Inline the external schema or flatten the ref to live inside the same file.",
           ))
       }
     Error(Nil) ->
-      Error(diagnostic.validation(
-        severity: openapi.SeverityError,
-        target: openapi.TargetBoth,
-        path: source_path,
-        detail: "External file '"
+      Error(blocked(
+        source_path,
+        "External file '"
           <> source_path
           <> "' has no components.schemas."
           <> name,
-        hint: Some(
-          "Verify the ref path and that the referenced file defines the schema.",
-        ),
+        "Verify the ref path and that the referenced file defines the schema.",
       ))
   }
 }
 
-/// If `ref` is a local component-schemas ref inside the same file (no
-/// leading file part), return the schema name. Otherwise return None
-/// so the caller can surface a cross-file diagnostic.
-pub fn local_schema_name_from_ref(ref: String) -> Option(String) {
-  let prefix = "#/components/schemas/"
-  case string.starts_with(ref, prefix) {
-    True -> {
-      let name = string.replace(ref, prefix, "")
-      case string.contains(name, "/"), name {
-        False, "" -> None
-        False, _ -> Some(name)
-        True, _ -> None
-      }
-    }
-    False -> None
-  }
+/// The diagnostic for an external ref that cannot be imported.
+fn blocked(source_path: String, detail: String, hint: String) -> Diagnostic {
+  diagnostic.validation_error_both(path: source_path, detail:, hint: Some(hint))
 }
 
 /// Helper used by `parser.parse_file` to compute a spec's base directory.

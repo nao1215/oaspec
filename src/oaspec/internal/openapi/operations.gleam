@@ -64,15 +64,8 @@ pub fn collect_operations(
           servers: effective_servers,
         )
 
-      let op_id = case operation.operation_id {
-        Some(id) -> id
-        None ->
-          spec.method_to_lower(method)
-          <> "_"
-          <> string.replace(path, "/", "_")
-          |> string.replace("{", "")
-          |> string.replace("}", "")
-      }
+      let op_id =
+        spec.operation_id(operation, spec.method_to_lower(method), path)
       #(op_id, operation, path, method)
     })
   })

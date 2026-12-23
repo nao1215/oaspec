@@ -48,12 +48,9 @@ fn schema_ref_type(ref: SchemaRef) -> String {
   }
 }
 
-/// Map a schema ref to a qualified Gleam type (with types. prefix for refs).
-pub fn schema_ref_qualified_type(ref: SchemaRef) -> String {
-  case ref {
-    Inline(schema) -> schema_base_type(schema)
-    Reference(name:, ..) -> "types." <> naming.schema_to_type_name(name)
-  }
+/// The Gleam type of a component schema, as seen from outside `types.gleam`.
+pub fn component_type(name: String) -> String {
+  "types." <> naming.schema_to_type_name(name)
 }
 
 /// Like `schema_type`, but recurses into composites so any
@@ -65,7 +62,7 @@ pub fn schema_ref_qualified_type(ref: SchemaRef) -> String {
 pub fn schema_type_qualified(schema: SchemaObject) -> String {
   let base = case schema {
     ArraySchema(items:, ..) ->
-      "List(" <> schema_ref_qualified_type_recursive(items) <> ")"
+      "List(" <> schema_ref_qualified_type(items) <> ")"
     _ -> schema_base_type(schema)
   }
   case schema.is_nullable(schema) {
@@ -74,16 +71,16 @@ pub fn schema_type_qualified(schema: SchemaObject) -> String {
   }
 }
 
-fn schema_ref_qualified_type_recursive(ref: SchemaRef) -> String {
+fn schema_ref_qualified_type(ref: SchemaRef) -> String {
   case ref {
     Inline(s) -> schema_type_qualified(s)
-    Reference(name:, ..) -> "types." <> naming.schema_to_type_name(name)
+    Reference(name:, ..) -> component_type(name)
   }
 }
 
 /// Map a primitive schema to its to_string expression.
 /// Returns the expression that converts a value to String for URL encoding.
-pub fn to_string_expr(schema: SchemaObject, value: String) -> String {
+fn to_string_expr(schema: SchemaObject, value: String) -> String {
   case schema {
     IntegerSchema(..) -> "int.to_string(" <> value <> ")"
     NumberSchema(..) -> "float.to_string(" <> value <> ")"
@@ -188,6 +185,15 @@ pub fn json_encoder_expr(ref: SchemaRef, value: String) -> String {
   }
 }
 
+/// `json_encoder_expr` for a module that imports the generated encoders as
+/// `encode`.
+pub fn imported_json_encoder_expr(ref: SchemaRef, value: String) -> String {
+  case ref {
+    Reference(..) -> "encode." <> json_encoder_expr(ref, value)
+    Inline(_) -> json_encoder_expr(ref, value)
+  }
+}
+
 /// Map a schema ref to its JSON encoder function reference (for
 /// higher-order use). Inline composites fall back to a `fn(_) {
 /// json.null() }` lambda — the codegen still emits valid Gleam, and
@@ -201,6 +207,15 @@ pub fn json_encoder_fn(ref: SchemaRef) -> String {
     Inline(BooleanSchema(..)) -> "json.bool"
     Reference(name:, ..) -> "encode_" <> naming.to_snake_case(name) <> "_json"
     Inline(_) -> "fn(_) { json.null() }"
+  }
+}
+
+/// `json_encoder_fn` for a module that imports the generated encoders as
+/// `encode`.
+pub fn imported_json_encoder_fn(ref: SchemaRef) -> String {
+  case ref {
+    Reference(..) -> "encode." <> json_encoder_fn(ref)
+    Inline(_) -> json_encoder_fn(ref)
   }
 }
 
@@ -233,13 +248,13 @@ pub fn resolve_param_type(
 ) -> String {
   case schema_ref {
     Some(Inline(ArraySchema(items:, ..))) ->
-      "List(" <> schema_ref_qualified_type_recursive(items) <> ")"
+      "List(" <> schema_ref_qualified_type(items) <> ")"
     Some(Inline(schema)) -> schema_base_type(schema)
     Some(Reference(name:, ..) as ref) -> {
       case context.resolve_schema_ref(ref, ctx) {
         Ok(ArraySchema(items:, ..)) ->
-          "List(" <> schema_ref_qualified_type_recursive(items) <> ")"
-        _ -> "types." <> naming.schema_to_type_name(name)
+          "List(" <> schema_ref_qualified_type(items) <> ")"
+        _ -> component_type(name)
       }
     }
     None -> "String"

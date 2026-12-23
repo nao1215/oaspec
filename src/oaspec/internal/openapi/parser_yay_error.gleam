@@ -7,41 +7,47 @@
 //// carries the BEAM coupling.
 
 import gleam/int
+import gleam/result
+import oaspec/internal/openapi/location_index.{type LocationIndex}
 import oaspec/internal/openapi/parser_error
-import oaspec/openapi.{type Diagnostic, type SourceLoc}
+import oaspec/openapi.{type Diagnostic}
 import yay
 
-/// Build a `missing_field` diagnostic from a `yay.ExtractionError`,
-/// folding the extractor-internal detail into the diagnostic's hint so
-/// nothing is silently dropped.
-pub fn missing_field_from_extraction(
-  err: yay.ExtractionError,
-  path path: String,
-  field field: String,
-  location location: SourceLoc,
-) -> Diagnostic {
+/// Extract the required string `field` of the object at `path`.
+pub fn require_string(
+  node: yay.Node,
+  path: String,
+  field: String,
+  index: LocationIndex,
+) -> Result(String, Diagnostic) {
+  use error <- result.map_error(yay.extract_string(node, field))
   parser_error.missing_field_with_hint(
-    detail: yay.extraction_error_to_string(err),
+    detail: yay.extraction_error_to_string(error),
     path:,
     field:,
-    location:,
+    location: location_index.lookup_field(index, path, field),
   )
 }
 
-/// Build a `missing_field` diagnostic from a `yay.SelectorError`. The
-/// selector error is collapsed to its constructor name since the
-/// detail isn't meaningful to users, but we still thread it through
-/// rather than discarding it outright.
-pub fn missing_field_from_selector(
-  err: yay.SelectorError,
-  path path: String,
-  field field: String,
-  location location: SourceLoc,
-) -> Diagnostic {
-  let detail = case err {
+/// Select the required child `field` of the object at `path`. The
+/// selector error isn't meaningful to users, but we still thread it into
+/// the diagnostic's hint rather than discarding it outright.
+pub fn require_node(
+  node: yay.Node,
+  path: String,
+  field: String,
+  index: LocationIndex,
+) -> Result(yay.Node, Diagnostic) {
+  use error <- result.map_error(yay.select_sugar(from: node, selector: field))
+  let detail = case error {
     yay.NodeNotFound(at:) ->
       "selector resolved up to segment " <> int.to_string(at)
     yay.SelectorParseError -> "selector parse error"
   }
-  parser_error.missing_field_with_hint(detail:, path:, field:, location:)
+  parser_error.missing_field_with_hint(
+    detail:,
+    path:,
+    field:,
+    location: location_index.lookup_field(index, path, field),
+  )
 }

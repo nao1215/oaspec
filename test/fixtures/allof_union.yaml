@@ -1,0 +1,255 @@
+# oneOf and anyOf members of an allOf. The JSON of each schema is one object
+# with the properties of the base and of a variant.
+openapi: 3.0.3
+info:
+  title: Unions inside allOf
+  version: 1.0.0
+paths:
+  /webhooks:
+    post:
+      operationId: receiveWebhook
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WebhookCodeScanningAnalysisCompleted'
+      responses:
+        '200':
+          description: The stored analysis
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookCodeScanningAnalysisCompleted'
+  /shapes:
+    get:
+      operationId: listShapes
+      responses:
+        '200':
+          description: Shapes
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/PlacedShape'
+    post:
+      operationId: addShape
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              description: An allOf written in the operation
+              allOf:
+                - type: object
+                  required: [note]
+                  properties:
+                    note:
+                      type: string
+                - oneOf:
+                    - $ref: '#/components/schemas/Circle'
+                    - $ref: '#/components/schemas/Square'
+      responses:
+        '204':
+          description: Added
+components:
+  schemas:
+    # The shape GitHub publishes for this event, with fewer properties.
+    WebhookCodeScanningAnalysisCompleted:
+      type: object
+      required: [action, code_scanning_analysis]
+      properties:
+        action:
+          type: string
+          enum: [completed]
+        code_scanning_analysis:
+          description: The completed analysis
+          allOf:
+            - type: object
+              required: [conclusion, ref, sarif_id]
+              properties:
+                conclusion:
+                  type: string
+                  enum: [success, failure]
+                ref:
+                  type: string
+                sarif_id:
+                  type: string
+                tools:
+                  type: array
+                  items:
+                    type: string
+            - oneOf:
+                - title: Successful SARIF processing
+                  type: object
+                  required: [analyses_url]
+                  properties:
+                    analyses_url:
+                      type: string
+                      format: uri
+                    conclusion:
+                      type: string
+                      enum: [success]
+                - title: Failed SARIF processing
+                  type: object
+                  required: [failure]
+                  properties:
+                    conclusion:
+                      type: string
+                      enum: [failure]
+                    failure:
+                      type: object
+                      properties:
+                        errors:
+                          type: array
+                          items:
+                            type: string
+    Circle:
+      type: object
+      required: [kind, radius]
+      properties:
+        kind:
+          type: string
+        radius:
+          type: number
+    Square:
+      type: object
+      required: [kind, side]
+      properties:
+        kind:
+          type: string
+        label:
+          type: string
+        side:
+          type: number
+    Shape:
+      oneOf:
+        - $ref: '#/components/schemas/Circle'
+        - $ref: '#/components/schemas/Square'
+      discriminator:
+        propertyName: kind
+        mapping:
+          circle: '#/components/schemas/Circle'
+          sq: '#/components/schemas/Square'
+    # A named union with a discriminator, which the base declares as well.
+    PlacedShape:
+      allOf:
+        - type: object
+          required: [kind, x]
+          properties:
+            kind:
+              type: string
+            x:
+              type: integer
+            y:
+              type: integer
+              nullable: true
+        - $ref: '#/components/schemas/Shape'
+    Drawing:
+      type: object
+      required: [shapes]
+      properties:
+        cover:
+          $ref: '#/components/schemas/PlacedShape'
+        shapes:
+          type: array
+          items:
+            allOf:
+              - type: object
+                required: [layer]
+                properties:
+                  layer:
+                    type: integer
+              - $ref: '#/components/schemas/Shape'
+    # An allOf that only adds a description to a union of scalars.
+    Id:
+      oneOf:
+        - type: string
+        - type: integer
+    DescribedId:
+      description: An identifier
+      allOf:
+        - $ref: '#/components/schemas/Id'
+    # Every variant that matches is kept.
+    Contact:
+      allOf:
+        - type: object
+          required: [name]
+          properties:
+            name:
+              type: string
+          additionalProperties:
+            type: string
+        - anyOf:
+            - type: object
+              required: [email]
+              properties:
+                email:
+                  type: string
+                locale:
+                  type: string
+            - type: object
+              required: [phone]
+              properties:
+                locale:
+                  type: string
+                phone:
+                  type: string
+    # The variant keeps undeclared keys, so it also holds `id`.
+    OpenVariant:
+      allOf:
+        - type: object
+          required: [id]
+          properties:
+            id:
+              type: string
+        - oneOf:
+            - type: object
+              required: [size]
+              properties:
+                size:
+                  type: integer
+              additionalProperties: true
+            - type: object
+              required: [weight]
+              properties:
+                weight:
+                  type: integer
+    # A union of allOfs, one of which has a union of its own.
+    Nested:
+      allOf:
+        - type: object
+          required: [top]
+          properties:
+            top:
+              type: string
+        - oneOf:
+            - $ref: '#/components/schemas/DescribedShape'
+            - $ref: '#/components/schemas/Tagged'
+    DescribedShape:
+      allOf:
+        - $ref: '#/components/schemas/Shape'
+    Tagged:
+      allOf:
+        - type: object
+          required: [tag]
+          properties:
+            tag:
+              type: string
+        - type: object
+          properties:
+            weight:
+              type: integer
+    # The anyOf only restricts the object: there is nothing to read from it.
+    Restricted:
+      allOf:
+        - type: object
+          properties:
+            a:
+              type: string
+            b:
+              type: string
+        - anyOf:
+            - required: [a]
+            - required: [b]

@@ -19,6 +19,7 @@ import oaspec/internal/openapi/ref_validation
 import oaspec/internal/openapi/resolve
 import oaspec/internal/progress.{type Reporter}
 import oaspec/internal/util/http
+import oaspec/internal/util/string_extra
 import oaspec/openapi.{
   type Callback, type Components, type Contact, type Diagnostic, type Encoding,
   type ExternalDoc, type Header, type Info, type License, type Link,
@@ -36,7 +37,7 @@ import yay
 /// Parse an OpenAPI spec from a file path.
 /// Supports both YAML (.yaml, .yml) and JSON (.json) files. Every file read
 /// (the root document and each external `$ref` target) is held to
-/// `default_limits().max_input_bytes`.
+/// `max_input_bytes`.
 /// After parsing, resolves relative-file `$ref` values across schemas,
 /// parameters, request bodies, responses, and path items — including
 /// nested object/array properties and composition branches — by loading
@@ -96,7 +97,7 @@ fn parse_file_internal(
       )
     }),
   )
-  use _ <- result.try(enforce_input_byte_limit(content, default_limits()))
+  use _ <- result.try(enforce_input_byte_limit(content))
   progress.report(
     reporter,
     "read "
@@ -190,108 +191,13 @@ fn cyclic_external_ref_diagnostic(
   )
 }
 
-/// Configuration for `parse_string_with_limits`.
+/// Parse a YAML document and build the `LocationIndex` of its nodes.
 ///
-/// Each field caps a parser-side resource that an attacker-controlled
-/// or accidentally-pathological spec could exhaust. The defaults
-/// returned by `default_limits` are sized for real-world specs
-/// (Stripe / GitHub / AsyncAPI all fit comfortably) and are tight
-/// enough that a CI runner targeting an attacker-supplied spec is
-/// not a denial-of-service surface.
-///
-/// Currently enforced:
-///
-/// - `max_input_bytes`: the size of `content` in bytes. Checked
-///   before any parser work begins, so a 100 MB pathological input
-///   is rejected before yamerl or `json:decode/3` allocates a tree.
-///
-/// Documented but **not yet enforced** (future work
-/// tracks the rest):
-///
-/// - `max_schema_depth`, `max_allof_chain`, `max_external_ref_hops`,
-///   `max_paths`, `max_parameters_per_op`. These are carried in the
-///   type but not enforced.
-pub type ParseLimits {
-  ParseLimits(
-    max_input_bytes: Int,
-    max_schema_depth: Int,
-    max_allof_chain: Int,
-    max_external_ref_hops: Int,
-    max_paths: Int,
-    max_parameters_per_op: Int,
-  )
-}
-
-/// Project-default limits sized for real-world specs.
-///
-/// - `max_input_bytes`: 16 MiB — Stripe's full OpenAPI is ~6 MB,
-///   GitHub's REST API is ~12 MB; 16 MiB clears both with headroom.
-/// - `max_schema_depth`: 100. Real specs rarely nest beyond ~12.
-/// - `max_allof_chain`: 32.
-/// - `max_external_ref_hops`: 16.
-/// - `max_paths`: 4096. Stripe (~1k operations), GitHub (~1k), and
-///   AsyncAPI (~50) all fit comfortably.
-/// - `max_parameters_per_op`: 64. The largest real-world operation
-///   the audit found has ~20 parameters.
-pub fn default_limits() -> ParseLimits {
-  ParseLimits(
-    max_input_bytes: 16 * 1024 * 1024,
-    max_schema_depth: 100,
-    max_allof_chain: 32,
-    max_external_ref_hops: 16,
-    max_paths: 4096,
-    max_parameters_per_op: 64,
-  )
-}
-
-/// Parse an OpenAPI spec from a YAML/JSON string. The default path
-/// runs the input through yamerl, which preserves YAML semantics and
-/// source locations but is too slow on large JSON specs (the GitHub
-/// REST OpenAPI is ~12 MB and yamerl effectively hangs). Use `parse_json_string` directly when the content is known
-/// to be JSON.
-///
-/// `parse_string` does **not** apply the DoS limits documented in
-/// `ParseLimits`; the public `oaspec.parse_string` and `oaspec.parse_file`
-/// go through `parse_string_or_json_with_locations` and
-/// `parse_file_internal`, which apply `default_limits()`.
-///
-/// **YAML 1.1 type coercion: parse_string vs parse_json_string.**
-/// yamerl applies YAML 1.1 implicit-type rules to scalars before they
-/// reach metamon's tree walker. The OTP `json:decode/3` frontend used
-/// by `parse_json_string` does not. The two parsers therefore diverge
-/// on the same JSON bytes whenever a value matches a YAML 1.1
-/// implicit-type pattern:
-///
-/// | JSON literal | `parse_string` (yamerl, YAML 1.1) | `parse_json_string` (OTP) |
-/// | --- | --- | --- |
-/// | `"version": "Yes"` | bool `True` | string `"Yes"` |
-/// | `"role": "No"` | bool `False` | string `"No"` |
-/// | `"flag": "On"` / `"Off"` | bool `True` / `False` | string `"On"` / `"Off"` |
-/// | `"version": 1.10` | float `1.1` (trailing zero lost) | float `1.10` |
-/// | `"hex": 0x10` | int `16` (yamerl extension) | parse error (not valid JSON) |
-///
-/// For JSON OpenAPI documents — Stripe, GitHub, AsyncAPI, etc. — prefer
-/// `parse_json_string` (or `parse_string_or_json_with_locations`,
-/// which auto-routes by inspecting the first non-whitespace byte).
-/// `parse_string` remains correct for YAML input and for JSON inputs
-/// whose values do not collide with YAML 1.1 implicit-type patterns.
-///
-/// `parse_string` is intentionally **structural only**: it returns an
-/// `OpenApiSpec(Unresolved)` and does not verify that every `$ref`
-/// points at an existing component or that schema-level reference
-/// chains terminate. Reach for `parse_string_resolved` when the caller
-/// also wants missing-target and circular-reference detection.
-pub fn parse_string(
-  content: String,
-) -> Result(OpenApiSpec(Unresolved), Diagnostic) {
-  parse_string_with_locations(content)
-  |> result.map(fn(pair) { pair.0 })
-}
-
-/// Same as `parse_string` but also returns the YAML `LocationIndex`
-/// built from the input. Caller-side companion to
-/// `parse_file_with_progress_and_locations`.
-pub fn parse_string_with_locations(
+/// yamerl applies YAML 1.1 implicit-type rules (`Yes` is a bool, `1.10` a
+/// float), and it is too slow on large documents: it effectively hangs on
+/// the ~12 MB GitHub REST OpenAPI. JSON goes through
+/// `parse_json_string_with_locations`, which has neither problem.
+fn parse_string_with_locations(
   content: String,
 ) -> Result(#(OpenApiSpec(Unresolved), LocationIndex), Diagnostic) {
   use #(root, index) <- result.try(parse_to_node(content))
@@ -299,62 +205,23 @@ pub fn parse_string_with_locations(
   #(spec, index)
 }
 
-/// Parse an OpenAPI spec from a YAML/JSON string AND validate every
-/// `$ref` it contains.
-///
-/// `parse_string` is **structural only** — it accepts any spec whose
-/// YAML/JSON layout parses into the OpenAPI shape, even when a
-/// `$ref` points at a component that does not exist or forms a cycle.
-/// `parse_string_resolved` adds the missing validation layer on top:
-///
-///   1. parse the document (`parse_string`),
-///   2. normalise OAS 3.1 → 3.0 patterns,
-///   3. resolve component-level `RefOr` aliases (rejecting missing /
-///      cyclic component aliases),
-///   4. walk every `SchemaRef` reachable from the spec and verify it
-///      resolves (rejecting missing schema targets and circular schema
-///      reference chains).
-///
-/// Returns an `OpenApiSpec(Resolved)` on success — the phantom stage
-/// flips from `Unresolved` to `Resolved` so callers can pass the value
-/// straight into the resolved-spec APIs (`resolver.resolve_schema_ref`,
-/// codegen contexts, ...) without re-running resolve themselves.
-///
-/// Use `parse_string_resolved` when the caller wants a `$ref`-clean
-/// spec for downstream traversal (validators, doc generators, ad-hoc
-/// inspection). Reach for plain `parse_string` only when the structural
-/// shape is enough — for example, when the caller intends to mutate
-/// the spec before resolving it.
-pub fn parse_string_resolved(
-  content: String,
-) -> Result(OpenApiSpec(Resolved), Diagnostic) {
-  use spec <- result.try(parse_string(content))
-  resolve_spec(spec)
-}
-
 /// Normalise OAS 3.1 patterns, resolve component aliases and check that
-/// every schema `$ref` resolves — everything `parse_string_resolved` does
-/// after parsing. Returns the first diagnostic on failure.
+/// every schema `$ref` resolves. Returns the first diagnostic on failure.
 pub fn resolve_spec(
   spec: OpenApiSpec(Unresolved),
 ) -> Result(OpenApiSpec(Resolved), Diagnostic) {
-  let normalised = normalize.normalize(spec)
   use resolved <- result.try(
-    resolve.resolve(normalised)
+    normalize.normalize(spec)
+    |> resolve.resolve
     |> result.map_error(first_diagnostic),
   )
-  use _ <- result.try(
-    ref_validation.validate_schema_refs(resolved)
-    |> result.map_error(first_diagnostic),
-  )
-  Ok(resolved)
+  ref_validation.validate_schema_refs(resolved)
+  |> result.replace(resolved)
+  |> result.map_error(first_diagnostic)
 }
 
-/// Surface the first diagnostic from a list of resolve / validation
-/// errors. `parse_string_resolved` matches `parse_string`'s
-/// `Result(_, Diagnostic)` shape, so internal multi-diagnostic
-/// pipelines collapse to the first reported failure (closely matching
-/// the behaviour callers already get from the structural parser).
+/// Resolve and ref validation report every problem; callers of
+/// `resolve_spec` get the first one.
 fn first_diagnostic(errors: List(Diagnostic)) -> Diagnostic {
   case errors {
     [first, ..] -> first
@@ -367,104 +234,50 @@ fn first_diagnostic(errors: List(Diagnostic)) -> Diagnostic {
   }
 }
 
-/// Parse an OpenAPI spec with DoS-aware resource limits. Currently
-/// enforces `limits.max_input_bytes` before parsing begins; the other
-/// fields on `ParseLimits` are not enforced.
-///
-/// The byte cap is checked via `string.byte_size` so the function
-/// returns immediately on oversized input rather than handing it to
-/// yamerl / `json:decode/3` (both of which allocate proportional
-/// tree memory before the size could be discovered downstream).
-///
-/// Returns the same `Diagnostic`-bearing `Result` as `parse_string`
-/// when the limit is satisfied; returns a structured
-/// `parse_limit_exceeded` diagnostic when the limit is exceeded.
-pub fn parse_string_with_limits(
-  content: String,
-  limits: ParseLimits,
-) -> Result(OpenApiSpec(Unresolved), Diagnostic) {
-  case enforce_input_byte_limit(content, limits) {
-    Error(d) -> Error(d)
-    Ok(_) -> parse_string(content)
-  }
-}
+/// 16 MiB. Stripe's full OpenAPI is ~6 MB and GitHub's REST API is ~12 MB,
+/// so both clear it with headroom.
+const max_input_bytes = 16_777_216
 
-fn enforce_input_byte_limit(
-  content: String,
-  limits: ParseLimits,
-) -> Result(Nil, Diagnostic) {
+/// The cap is checked before any parser work begins, so an oversized
+/// input is refused rather than handed to yamerl / `json:decode/3`, both of
+/// which allocate a tree proportional to the input.
+fn enforce_input_byte_limit(content: String) -> Result(Nil, Diagnostic) {
   let actual = string.byte_size(content)
-  case actual > limits.max_input_bytes {
-    False -> Ok(Nil)
-    True ->
-      Error(diagnostic.parse_limit_exceeded(
-        limit: "max_input_bytes",
-        configured: limits.max_input_bytes,
-        actual: actual,
-      ))
-  }
+  use <- bool.guard(actual <= max_input_bytes, Ok(Nil))
+  Error(diagnostic.parse_limit_exceeded(
+    limit: "max_input_bytes",
+    configured: max_input_bytes,
+    actual:,
+  ))
 }
 
-/// Parse an OpenAPI spec from a JSON string using OTP's native JSON
-/// decoder instead of yamerl. Roughly two orders of magnitude faster
-/// than `parse_string` on large specs because the YAML pre-processing
-/// and constructor passes are skipped. Behaves like
-/// `parse_string` once the tree is built — same `OpenApiSpec` shape,
-/// same downstream pipeline. Diagnostics from this path do not carry
-/// source line/column info because OTP `json:decode/3` does not
-/// expose decoder positions; the caller still gets the path-prefixed
-/// error message that downstream tooling relies on.
-pub fn parse_json_string(
-  content: String,
-) -> Result(OpenApiSpec(Unresolved), Diagnostic) {
-  parse_json_string_with_locations(content)
-  |> result.map(fn(pair) { pair.0 })
-}
-
-/// JSON variant of `parse_string_with_locations`.
+/// Parse a JSON document using OTP's native JSON decoder instead of
+/// yamerl. Roughly two orders of magnitude faster on large specs because
+/// the YAML pre-processing and constructor passes are skipped.
 ///
-/// OTP's `json:decode/3` does not expose token positions, so the
-/// returned `LocationIndex` is **always empty** (`location_index.empty()`).
-/// Capability-check diagnostics from a JSON-only spec therefore carry
-/// `NoSourceLoc`, while diagnostics from the YAML path can carry
-/// line/column info via the index. Downstream tooling that wants to
-/// dispatch over both formats with one signature should reach for
-/// `parse_string_or_json_with_locations`, which inspects the first
-/// non-whitespace byte to pick between the two parsers.
-///
-/// Returning the empty index instead of an `Option(LocationIndex)` keeps
-/// the type identical to `parse_string_with_locations`, so callers do
-/// not need a separate code path — they only lose location-aware
-/// diagnostics on the JSON branch.
-pub fn parse_json_string_with_locations(
+/// OTP's `json:decode/3` does not expose token positions, so the returned
+/// `LocationIndex` is always empty and diagnostics carry `NoSourceLoc`.
+fn parse_json_string_with_locations(
   content: String,
 ) -> Result(#(OpenApiSpec(Unresolved), LocationIndex), Diagnostic) {
+  let index = location_index.empty()
   use root <- result.try(decode_json_to_node(content))
-  use spec <- result.map(parse_root(root, location_index.empty()))
-  #(spec, location_index.empty())
+  use spec <- result.map(parse_root(root, index))
+  #(spec, index)
 }
 
-/// Auto-dispatch over `parse_string_with_locations` (YAML) and
-/// `parse_json_string_with_locations` (JSON) based on the first
-/// non-whitespace byte of `content`. Content larger than
-/// `default_limits().max_input_bytes` is refused before parsing.
+/// Parse a document from a string and build the `LocationIndex` of its
+/// nodes. Content larger than `max_input_bytes` is refused before parsing.
 ///
-/// `{` and `[` route to the JSON parser (orders of magnitude faster on
-/// large specs — see `parse_json_string`); anything else routes to
-/// the YAML parser. The dispatch covers the conventional OpenAPI
-/// document shapes (object root for full specs, array root for the
-/// rare top-level component lists). Whitespace prefixes (BOM, leading
-/// spaces, blank lines) are skipped before the discriminator byte
-/// is inspected.
+/// Content whose first non-whitespace byte is `{` or `[` goes to the JSON
+/// parser, anything else to the YAML parser.
 ///
-/// Use this when downstream tooling needs a single entry point for
-/// both formats — LSP-style features, error-hint generators,
-/// source-map producers — without writing the dispatch wrapper at
-/// every call site.
+/// This step is structural only: it does not verify that every `$ref`
+/// points at an existing component. `resolve_spec` does.
 pub fn parse_string_or_json_with_locations(
   content: String,
 ) -> Result(#(OpenApiSpec(Unresolved), LocationIndex), Diagnostic) {
-  use _ <- result.try(enforce_input_byte_limit(content, default_limits()))
+  use _ <- result.try(enforce_input_byte_limit(content))
   case looks_like_json(content) {
     True -> parse_json_string_with_locations(content)
     False -> parse_string_with_locations(content)
@@ -490,20 +303,20 @@ fn ffi_parse_yaml_safe(
 fn parse_to_node(
   content: String,
 ) -> Result(#(yay.Node, LocationIndex), Diagnostic) {
-  use docs <- result.try(
-    // `oaspec_yaml_safe_ffi.parse_string` is a thin adapter over
-    // `yay:parse_string/1` that normalises yay v2.0.x's raw
-    // `{yaml_error, Msg, {Line, Col}}` FFI tuple into the Gleam
-    // encoding `yay.YamlError` is documented to carry. Calling
-    // `yay.parse_string` directly here would crash the BEAM with a
-    // `case_clause` for any input that triggers the alias /
-    // anchor resolution path — a one-line malformed
-    // YAML payload can DoS a server-side spec validator. The
-    // adapter is local to this module; the rest of the parser
-    // keeps consuming the documented `yay.YamlError` surface.
+  // `oaspec_yaml_safe_ffi.parse_string` is a thin adapter over
+  // `yay:parse_string/1` that normalises yay v2.0.x's raw
+  // `{yaml_error, Msg, {Line, Col}}` FFI tuple into the Gleam
+  // encoding `yay.YamlError` is documented to carry. Calling
+  // `yay.parse_string` directly here would crash the BEAM with a
+  // `case_clause` for any input that triggers the alias /
+  // anchor resolution path — a one-line malformed
+  // YAML payload can DoS a server-side spec validator. The
+  // adapter is local to this module; the rest of the parser
+  // keeps consuming the documented `yay.YamlError` surface.
+  use documents <- result.try(
     ffi_parse_yaml_safe(content)
-    |> result.map_error(fn(e) {
-      case e {
+    |> result.map_error(fn(error) {
+      case error {
         yay.ParsingError(msg:, loc:) ->
           diagnostic.yaml_error(
             detail: msg,
@@ -517,16 +330,18 @@ fn parse_to_node(
       }
     }),
   )
+  use root <- result.map(first_document_root(documents))
+  #(root, location_index.build(content))
+}
 
-  use doc <- result.try(case docs {
-    [first, ..] -> Ok(first)
+fn first_document_root(
+  documents: List(yay.Document),
+) -> Result(yay.Node, Diagnostic) {
+  case documents {
+    [first, ..] -> Ok(yay.document_root(first))
     [] ->
       Error(diagnostic.yaml_error(detail: "Empty document", loc: NoSourceLoc))
-  })
-
-  let root = yay.document_root(doc)
-  let index = location_index.build(content)
-  Ok(#(root, index))
+  }
 }
 
 @external(erlang, "oaspec_json_ffi", "parse_string")
@@ -536,29 +351,22 @@ fn ffi_parse_json(content: String) -> Result(List(yay.Document), yay.YamlError)
 /// Wraps the FFI's `Result(List(Document), YamlError)` shape into a
 /// `Diagnostic` so it lines up with `parse_to_node`'s contract.
 fn decode_json_to_node(content: String) -> Result(yay.Node, Diagnostic) {
-  use docs <- result.try(
-    ffi_parse_json(content)
-    |> result.map_error(fn(e) {
-      case e {
-        yay.ParsingError(msg:, loc:) ->
-          diagnostic.yaml_error(detail: msg, loc: case loc.line, loc.column {
-            0, 0 -> NoSourceLoc
-            _, _ -> SourceLoc(line: loc.line, column: loc.column)
-          })
-        yay.UnexpectedParsingError ->
-          diagnostic.yaml_error(
-            detail: "Unexpected JSON parsing error",
-            loc: NoSourceLoc,
-          )
-      }
-    }),
-  )
-
-  case docs {
-    [first, ..] -> Ok(yay.document_root(first))
-    [] ->
-      Error(diagnostic.yaml_error(detail: "Empty document", loc: NoSourceLoc))
-  }
+  ffi_parse_json(content)
+  |> result.map_error(fn(error) {
+    case error {
+      yay.ParsingError(msg:, loc:) ->
+        diagnostic.yaml_error(detail: msg, loc: case loc.line, loc.column {
+          0, 0 -> NoSourceLoc
+          _, _ -> SourceLoc(line: loc.line, column: loc.column)
+        })
+      yay.UnexpectedParsingError ->
+        diagnostic.yaml_error(
+          detail: "Unexpected JSON parsing error",
+          loc: NoSourceLoc,
+        )
+    }
+  })
+  |> result.try(first_document_root)
 }
 
 fn looks_like_json_path(path: String) -> Bool {
@@ -592,9 +400,11 @@ fn parse_root(
     False -> Ok(Nil)
   })
 
-  // Parse components FIRST so we can resolve $ref during path parsing.
-  // Components section is optional, but if present it must parse correctly.
-  use components <- result.try(parse_optional_components(node, index))
+  // Components come before paths, so their errors are reported first. The
+  // section is optional, but if present it must parse correctly.
+  use components <- result.try(
+    parser_value.try_optional(node, "components", parse_components(_, index)),
+  )
   // OAS 3.0 §4.7.7.1: component map keys MUST match `^[a-zA-Z0-9._-]+$`.
   // Walking the parsed Components dicts is enough — invalid keys would
   // already be there. Validate-after-parse keeps the per-map parsers
@@ -617,7 +427,7 @@ fn parse_root(
     None -> Ok(Nil)
   })
 
-  use paths <- result.try(parse_paths(node, components, index))
+  use paths <- result.try(parse_paths(node, index))
   // OAS 3.0 §4.7.10.1: operationId MUST be unique across all operations
   // in the API. Collect from every Value(PathItem) — Ref entries skipped
   // since the resolved operationId is not visible at parse time.
@@ -635,7 +445,7 @@ fn parse_root(
   use _ <- result.try(validate_unique_path_templates(paths, index))
   use servers <- result.try(parse_servers(node, index))
   use security <- result.try(parse_security_requirements(node, "", index))
-  use webhooks <- result.try(parse_webhooks(node, components, index))
+  use webhooks <- result.try(parse_webhooks(node, index))
   let tags = parse_tags(node)
   let external_docs = parse_optional_external_docs(node)
   let json_schema_dialect =
@@ -699,14 +509,7 @@ fn extract_openapi_field(
   node: yay.Node,
   index: LocationIndex,
 ) -> Result(String, Diagnostic) {
-  let loc = location_index.lookup_field(index, "", "openapi")
-  yay.extract_string(node, "openapi")
-  |> result.map_error(parser_yay_error.missing_field_from_extraction(
-    _,
-    path: "",
-    field: "openapi",
-    location: loc,
-  ))
+  parser_yay_error.require_string(node, "", "openapi", index)
 }
 
 /// Mirror of yay's private `node_type_name` for the diagnostic
@@ -763,65 +566,39 @@ fn validate_component_keys(
   components: Components(Unresolved),
   index: LocationIndex,
 ) -> Result(Nil, Diagnostic) {
-  use _ <- result.try(check_component_keys(components.schemas, "schemas", index))
-  use _ <- result.try(check_component_keys(
-    components.responses,
-    "responses",
-    index,
-  ))
-  use _ <- result.try(check_component_keys(
-    components.parameters,
-    "parameters",
-    index,
-  ))
-  use _ <- result.try(check_component_keys(
-    components.examples,
-    "examples",
-    index,
-  ))
-  use _ <- result.try(check_component_keys(
-    components.request_bodies,
-    "requestBodies",
-    index,
-  ))
-  use _ <- result.try(check_component_keys(components.headers, "headers", index))
-  use _ <- result.try(check_component_keys(
-    components.security_schemes,
-    "securitySchemes",
-    index,
-  ))
-  use _ <- result.try(check_component_keys(components.links, "links", index))
-  use _ <- result.try(check_component_keys(
-    components.callbacks,
-    "callbacks",
-    index,
-  ))
-  Ok(Nil)
+  [
+    #("schemas", dict.keys(components.schemas)),
+    #("responses", dict.keys(components.responses)),
+    #("parameters", dict.keys(components.parameters)),
+    #("examples", dict.keys(components.examples)),
+    #("requestBodies", dict.keys(components.request_bodies)),
+    #("headers", dict.keys(components.headers)),
+    #("securitySchemes", dict.keys(components.security_schemes)),
+    #("links", dict.keys(components.links)),
+    #("callbacks", dict.keys(components.callbacks)),
+  ]
+  |> list.try_each(fn(section) {
+    check_component_keys(section.1, section.0, index)
+  })
 }
 
 fn check_component_keys(
-  m: Dict(String, a),
+  keys: List(String),
   category: String,
   index: LocationIndex,
 ) -> Result(Nil, Diagnostic) {
   // nolint: assert_ok_pattern -- the component-key regex is a fixed, known-valid literal
-  let assert Ok(re) = regexp.from_string("^[a-zA-Z0-9._-]+$")
+  let assert Ok(key_pattern) = regexp.from_string("^[a-zA-Z0-9._-]+$")
     as "the component key regex literal compiles"
-  dict.keys(m)
-  |> list.try_fold(Nil, fn(_, key) {
-    case regexp.check(with: re, content: key) {
-      True -> Ok(Nil)
-      False ->
-        Error(diagnostic.invalid_value(
-          path: "components." <> category,
-          detail: "Component key '"
-            <> key
-            <> "' must match the OAS regex '^[a-zA-Z0-9._-]+$'.",
-          loc: location_index.lookup_field(index, "components", category),
-        ))
-    }
-  })
-  |> result.map(fn(_) { Nil })
+  use key <- list.try_each(keys)
+  use <- bool.guard(regexp.check(with: key_pattern, content: key), Ok(Nil))
+  Error(diagnostic.invalid_value(
+    path: "components." <> category,
+    detail: "Component key '"
+      <> key
+      <> "' must match the OAS regex '^[a-zA-Z0-9._-]+$'.",
+    loc: location_index.lookup_field(index, "components", category),
+  ))
 }
 
 /// OAS 3.0 §4.7.27.1 and OAS 3.1 §4.8.27.1: a Security Scheme's `type`
@@ -876,19 +653,19 @@ fn validate_unique_operation_ids(
 ) -> Result(Nil, Diagnostic) {
   let ids =
     dict.values(paths)
-    |> list.flat_map(fn(p) {
-      case p {
-        Value(pi) -> path_item_operation_ids(pi)
+    |> list.flat_map(fn(ref_or_path_item) {
+      case ref_or_path_item {
+        Value(path_item) -> path_item_operation_ids(path_item)
         Ref(_) -> []
       }
     })
-  case find_first_duplicate(ids, []) {
-    None -> Ok(Nil)
-    Some(dup) ->
+  case string_extra.first_duplicate(ids) {
+    Error(Nil) -> Ok(Nil)
+    Ok(duplicate) ->
       Error(diagnostic.invalid_value(
         path: "paths",
         detail: "Duplicate operationId '"
-          <> dup
+          <> duplicate
           <> "'. OAS 3.0 §4.7.10.1 requires operationId to be unique across all operations in the API.",
         loc: location_index.lookup(index, "paths"),
       ))
@@ -911,58 +688,41 @@ fn validate_path_template_params(
   paths: Dict(String, RefOr(PathItem(Unresolved))),
   index: LocationIndex,
 ) -> Result(Nil, Diagnostic) {
-  dict.to_list(paths)
-  |> list.try_fold(Nil, fn(_, entry) {
-    let #(path, ref_or_pi) = entry
-    case ref_or_pi {
-      Ref(_) -> Ok(Nil)
-      Value(pi) ->
-        // The path-template walker rejected malformed paths
-        // already, so reaching this point implies the path parses;
-        // any extractor error is treated as "no placeholders" rather
-        // than re-emitted.
-        case extract_placeholder_names(path, "", False, []) {
-          // nolint: thrown_away_error -- the path-template walker already surfaced any extractor error upstream
-          Error(_) -> Ok(Nil)
-          Ok(path_vars) -> validate_path_item_params(path, path_vars, pi, index)
-        }
-    }
-  })
-  |> result.map(fn(_) { Nil })
+  use #(path, ref_or_path_item) <- list.try_each(dict.to_list(paths))
+  // The path-template walker rejected malformed paths already, so
+  // reaching this point implies the path parses; any extractor error is
+  // treated as "no placeholders" rather than re-emitted.
+  case ref_or_path_item, extract_placeholder_names(path, "", False, []) {
+    Value(path_item), Ok(path_vars) ->
+      validate_path_item_params(path, path_vars, path_item, index)
+    // nolint: thrown_away_error -- the path-template walker already surfaced any extractor error upstream
+    Value(_), Error(_) | Ref(_), _ -> Ok(Nil)
+  }
 }
 
 fn validate_path_item_params(
   path: String,
   path_vars: List(String),
-  pi: PathItem(Unresolved),
+  path_item: PathItem(Unresolved),
   index: LocationIndex,
 ) -> Result(Nil, Diagnostic) {
-  let path_level_path_names = inline_path_param_names(pi.parameters)
-  let path_level_has_ref = has_parameter_ref(pi.parameters)
   // Operations inherit path-level parameters per OAS, so the
   // effective set for each operation is the union of both lists.
-  let operations =
-    operations.path_item_operations(pi) |> list.map(fn(entry) { entry.1 })
-  case operations {
-    [] ->
-      cross_check_path_vs_params(
-        path,
-        path_vars,
-        path_level_path_names,
-        path_level_has_ref,
-        index,
-      )
-    ops ->
-      list.try_fold(ops, Nil, fn(_, op) {
-        let op_path_names = inline_path_param_names(op.parameters)
-        let effective =
-          list.append(path_level_path_names, op_path_names)
-          |> deduplicate_strings([])
-        let has_ref = path_level_has_ref || has_parameter_ref(op.parameters)
-        cross_check_path_vs_params(path, path_vars, effective, has_ref, index)
+  let parameter_lists = case operations.path_item_operations(path_item) {
+    [] -> [path_item.parameters]
+    operations ->
+      list.map(operations, fn(entry) {
+        list.append(path_item.parameters, entry.1.parameters)
       })
-      |> result.map(fn(_) { Nil })
   }
+  use parameters <- list.try_each(parameter_lists)
+  cross_check_path_vs_params(
+    path,
+    path_vars,
+    list.unique(inline_path_param_names(parameters)),
+    has_parameter_ref(parameters),
+    index,
+  )
 }
 
 fn has_parameter_ref(params: List(RefOr(Parameter(Unresolved)))) -> Bool {
@@ -987,17 +747,6 @@ fn inline_path_param_names(
       Ref(_) -> Error(Nil)
     }
   })
-}
-
-fn deduplicate_strings(items: List(String), acc: List(String)) -> List(String) {
-  case items {
-    [] -> list.reverse(acc)
-    [head, ..rest] ->
-      case list.contains(acc, head) {
-        True -> deduplicate_strings(rest, acc)
-        False -> deduplicate_strings(rest, [head, ..acc])
-      }
-  }
 }
 
 fn cross_check_path_vs_params(
@@ -1057,80 +806,38 @@ fn validate_unique_path_templates(
   paths: Dict(String, RefOr(PathItem(Unresolved))),
   index: LocationIndex,
 ) -> Result(Nil, Diagnostic) {
-  let template_pairs =
-    dict.keys(paths)
-    |> list.map(fn(p) { #(normalise_path_template(p), p) })
-  case find_first_template_collision(template_pairs, []) {
-    None -> Ok(Nil)
-    Some(#(template, original_a, original_b)) ->
-      Error(diagnostic.invalid_value(
-        path: "paths",
-        detail: "Paths '"
-          <> original_a
-          <> "' and '"
-          <> original_b
-          <> "' share the same routing template '"
-          <> template
-          <> "' (OAS 3.0 §4.7.9.1: templated paths with the same hierarchy but different placeholder names are identical).",
-        loc: location_index.lookup(index, "paths"),
-      ))
-  }
+  list.try_fold(dict.keys(paths), dict.new(), fn(seen, path) {
+    let template = erase_placeholder_names(path)
+    case dict.get(seen, template) {
+      Error(Nil) -> Ok(dict.insert(seen, template, path))
+      Ok(earlier_path) ->
+        Error(diagnostic.invalid_value(
+          path: "paths",
+          detail: "Paths '"
+            <> earlier_path
+            <> "' and '"
+            <> path
+            <> "' share the same routing template '"
+            <> template
+            <> "' (OAS 3.0 §4.7.9.1: templated paths with the same hierarchy but different placeholder names are identical).",
+          loc: location_index.lookup(index, "paths"),
+        ))
+    }
+  })
+  |> result.replace(Nil)
 }
 
-fn normalise_path_template(path: String) -> String {
-  case normalise_path_template_loop(path, "", False) {
-    Ok(s) -> s
-    // The placeholder walker already rejected malformed paths,
-    // so reaching this branch means the input was either well-formed
-    // (handled above) or already-unparseable (in which case returning
-    // the raw path is enough — it cannot collide with another well-
-    // formed path on the normalised key anyway).
-    Error(Nil) -> path
-  }
-}
-
-fn normalise_path_template_loop(
-  remaining: String,
-  acc: String,
-  inside: Bool,
-) -> Result(String, Nil) {
-  case string.pop_grapheme(remaining) {
-    Error(Nil) ->
-      case inside {
-        True -> Error(Nil)
-        False -> Ok(acc)
-      }
-    Ok(#("{", rest)) ->
-      case inside {
-        True -> Error(Nil)
-        False -> normalise_path_template_loop(rest, acc <> "{}", True)
-      }
-    Ok(#("}", rest)) ->
-      case inside {
-        True -> normalise_path_template_loop(rest, acc, False)
-        False -> Error(Nil)
-      }
-    Ok(#(ch, rest)) ->
-      case inside {
-        True -> normalise_path_template_loop(rest, acc, True)
-        False -> normalise_path_template_loop(rest, acc <> ch, False)
-      }
-  }
-}
-
-fn find_first_template_collision(
-  pairs: List(#(String, String)),
-  seen: List(#(String, String)),
-) -> Option(#(String, String, String)) {
-  case pairs {
-    [] -> None
-    [#(template, original), ..rest] ->
-      case list.find(seen, fn(s) { s.0 == template }) {
-        Ok(#(_, prior_original)) -> Some(#(template, prior_original, original))
-        Error(Nil) ->
-          find_first_template_collision(rest, [#(template, original), ..seen])
-      }
-  }
+/// Turn `/users/{id}` into `/users/{}`. The path has already passed
+/// `validate_path_template_key`, so its braces are balanced.
+fn erase_placeholder_names(path: String) -> String {
+  string.split(path, "{")
+  |> list.map(fn(part) {
+    case string.split_once(part, "}") {
+      Ok(#(_name, literal)) -> "}" <> literal
+      Error(Nil) -> part
+    }
+  })
+  |> string.join("{")
 }
 
 fn path_item_operation_ids(pi: PathItem(Unresolved)) -> List(String) {
@@ -1138,73 +845,33 @@ fn path_item_operation_ids(pi: PathItem(Unresolved)) -> List(String) {
   |> list.filter_map(fn(entry) { option.to_result(entry.1.operation_id, Nil) })
 }
 
-/// Parse optional components section.
-/// Returns Ok(None) if not present, Ok(Some(..)) if valid, Error if malformed.
-fn parse_optional_components(
-  root: yay.Node,
-  index: LocationIndex,
-) -> Result(Option(Components(Unresolved)), Diagnostic) {
-  let present =
-    result.is_ok(yay.select_sugar(from: root, selector: "components"))
-  use <- bool.guard(!present, Ok(None))
-  use comps <- result.try(parse_components(root, index))
-  Ok(Some(comps))
-}
-
 /// Parse the info object.
 fn parse_info(
   root: yay.Node,
   index: LocationIndex,
 ) -> Result(Info, Diagnostic) {
-  use info_node <- result.try(
-    yay.select_sugar(from: root, selector: "info")
-    |> result.map_error(parser_yay_error.missing_field_from_selector(
-      _,
-      path: "",
-      field: "info",
-      location: location_index.lookup_field(index, "", "info"),
-    )),
-  )
-
-  use title <- result.try(
-    yay.extract_string(info_node, "title")
-    |> result.map_error(parser_yay_error.missing_field_from_extraction(
-      _,
-      path: "info",
-      field: "title",
-      location: location_index.lookup_field(index, "info", "title"),
-    )),
-  )
-
-  use version <- result.try(
-    yay.extract_string(info_node, "version")
-    |> result.map_error(parser_yay_error.missing_field_from_extraction(
-      _,
-      path: "info",
-      field: "version",
-      location: location_index.lookup_field(index, "info", "version"),
-    )),
-  )
-
-  let description = parser_value.optional_string(info_node, "description")
-
-  let summary = parser_value.optional_string(info_node, "summary")
-
-  let terms_of_service =
-    parser_value.optional_string(info_node, "termsOfService")
-
-  let contact = parse_optional_contact(info_node)
-  let license = parse_optional_license(info_node)
-
-  Ok(Info(
-    title:,
-    description:,
-    version:,
-    summary:,
-    terms_of_service:,
-    contact:,
-    license:,
+  use node <- result.try(parser_yay_error.require_node(root, "", "info", index))
+  use title <- result.try(parser_yay_error.require_string(
+    node,
+    "info",
+    "title",
+    index,
   ))
+  use version <- result.map(parser_yay_error.require_string(
+    node,
+    "info",
+    "version",
+    index,
+  ))
+  Info(
+    title:,
+    description: parser_value.optional_string(node, "description"),
+    version:,
+    summary: parser_value.optional_string(node, "summary"),
+    terms_of_service: parser_value.optional_string(node, "termsOfService"),
+    contact: parse_optional_contact(node),
+    license: parse_optional_license(node),
+  )
 }
 
 /// Parse servers array.
@@ -1224,27 +891,22 @@ fn parse_server(
   node: yay.Node,
   index: LocationIndex,
 ) -> Result(Server, Diagnostic) {
-  use url <- result.try(
-    yay.extract_string(node, "url")
-    |> result.map_error(parser_yay_error.missing_field_from_extraction(
-      _,
-      path: "servers",
-      field: "url",
-      location: location_index.lookup_field(index, "servers", "url"),
-    )),
+  use url <- result.map(parser_yay_error.require_string(
+    node,
+    "servers",
+    "url",
+    index,
+  ))
+  Server(
+    url:,
+    description: parser_value.optional_string(node, "description"),
+    variables: parse_server_variables(node),
   )
-
-  let description = parser_value.optional_string(node, "description")
-
-  let variables = parse_server_variables(node)
-
-  Ok(Server(url:, description:, variables:))
 }
 
 /// Parse the paths object.
 fn parse_paths(
   root: yay.Node,
-  components: Option(Components(Unresolved)),
   index: LocationIndex,
 ) -> Result(Dict(String, RefOr(PathItem(Unresolved))), Diagnostic) {
   case yay.select_sugar(from: root, selector: "paths") {
@@ -1258,34 +920,11 @@ fn parse_paths(
         path: "paths",
         index: index,
       ))
-      list.try_fold(entries, dict.new(), fn(acc, entry) {
-        let #(key_node, value_node) = entry
-        case key_node {
-          yay.NodeStr(path) ->
-            case string.starts_with(path, "x-") {
-              True -> Ok(acc)
-              False -> {
-                use _ <- result.try(validate_path_template_key(path, index))
-                // Check for $ref first — resolve from components.pathItems
-                use ref_or_path_item <- result.try(
-                  case parser_value.optional_string(value_node, "$ref") {
-                    Some(ref_str) -> Ok(Ref(ref_str))
-                    None -> {
-                      use pi <- result.try(parse_path_item(
-                        value_node,
-                        path,
-                        components,
-                        index,
-                      ))
-                      Ok(Value(pi))
-                    }
-                  },
-                )
-                Ok(dict.insert(acc, path, ref_or_path_item))
-              }
-            }
-          _ -> Ok(acc)
-        }
+      parser_value.string_entries(entries)
+      |> list.filter(fn(entry) { !string.starts_with(entry.0, "x-") })
+      |> parser_value.try_dict(fn(path, node) {
+        use _ <- result.try(validate_path_template_key(path, index))
+        parse_ref_or(node, parse_path_item(_, path, index))
       })
     }
     // `paths` is present but not a map. The OAS 3.0 / 3.1 schema
@@ -1304,6 +943,18 @@ fn parse_paths(
     // enforced earlier in `parse_root` via `require_paths_present`,
     // and 3.1 documents may legitimately omit `paths`.
     _ -> Ok(dict.new())
+  }
+}
+
+/// Parse an object that may be a `$ref` instead. The `$ref` is kept as
+/// `Ref` for the resolve phase.
+fn parse_ref_or(
+  node: yay.Node,
+  parse: fn(yay.Node) -> Result(a, Diagnostic),
+) -> Result(RefOr(a), Diagnostic) {
+  case parser_value.optional_string(node, "$ref") {
+    Some(ref) -> Ok(Ref(ref))
+    None -> result.map(parse(node), Value)
   }
 }
 
@@ -1379,12 +1030,12 @@ fn validate_path_placeholders(
   reject: fn(String) -> Result(Nil, Diagnostic),
 ) -> Result(Nil, Diagnostic) {
   case extract_placeholder_names(path, "", False, []) {
-    Error(err) -> reject(placeholder_error_detail(err))
+    Error(error) -> reject(placeholder_error_detail(error))
     Ok(names) ->
-      case has_duplicate_name(names, []) {
-        Some(dup) ->
-          reject("placeholder '{" <> dup <> "}' appears more than once")
-        None -> Ok(Nil)
+      case string_extra.first_duplicate(names) {
+        Ok(name) ->
+          reject("placeholder '{" <> name <> "}' appears more than once")
+        Error(Nil) -> Ok(Nil)
       }
   }
 }
@@ -1448,95 +1099,33 @@ fn is_valid_placeholder_name(name: String) -> Bool {
   })
 }
 
-fn has_duplicate_name(
-  names: List(String),
-  seen: List(String),
-) -> Option(String) {
-  case names {
-    [] -> None
-    [head, ..rest] ->
-      case list.contains(seen, head) {
-        True -> Some(head)
-        False -> has_duplicate_name(rest, [head, ..seen])
-      }
-  }
-}
-
 /// Parse a single path item.
 fn parse_path_item(
   node: yay.Node,
   path: String,
-  components: Option(Components(Unresolved)),
   index: LocationIndex,
 ) -> Result(PathItem(Unresolved), Diagnostic) {
-  let summary = parser_value.optional_string(node, "summary")
-
-  let description = parser_value.optional_string(node, "description")
-
   // Operations are optional, but if present must parse correctly.
-  use get <- result.try(parse_optional_operation(
-    node,
-    "get",
-    path,
-    components,
-    index,
-  ))
-  use post <- result.try(parse_optional_operation(
-    node,
-    "post",
-    path,
-    components,
-    index,
-  ))
-  use put <- result.try(parse_optional_operation(
-    node,
-    "put",
-    path,
-    components,
-    index,
-  ))
-  use delete <- result.try(parse_optional_operation(
-    node,
-    "delete",
-    path,
-    components,
-    index,
-  ))
-  use patch <- result.try(parse_optional_operation(
-    node,
-    "patch",
-    path,
-    components,
-    index,
-  ))
-  use head <- result.try(parse_optional_operation(
-    node,
-    "head",
-    path,
-    components,
-    index,
-  ))
-  use options <- result.try(parse_optional_operation(
-    node,
-    "options",
-    path,
-    components,
-    index,
-  ))
-  use trace <- result.try(parse_optional_operation(
-    node,
-    "trace",
-    path,
-    components,
-    index,
-  ))
-
+  let parse_method = fn(method) {
+    parser_value.try_optional(node, method, parse_operation(
+      _,
+      path <> "." <> method,
+      index,
+    ))
+  }
+  use get <- result.try(parse_method("get"))
+  use post <- result.try(parse_method("post"))
+  use put <- result.try(parse_method("put"))
+  use delete <- result.try(parse_method("delete"))
+  use patch <- result.try(parse_method("patch"))
+  use head <- result.try(parse_method("head"))
+  use options <- result.try(parse_method("options"))
+  use trace <- result.try(parse_method("trace"))
   use parameters <- result.try(parse_parameters_list(node, index))
-  use servers <- result.try(parse_servers(node, index))
-
-  Ok(PathItem(
-    summary:,
-    description:,
+  use servers <- result.map(parse_servers(node, index))
+  PathItem(
+    summary: parser_value.optional_string(node, "summary"),
+    description: parser_value.optional_string(node, "description"),
     get:,
     post:,
     put:,
@@ -1547,134 +1136,48 @@ fn parse_path_item(
     trace:,
     parameters:,
     servers:,
-  ))
-}
-
-/// Parse an optional operation: Ok(None) if key absent, Ok(Some(..)) if valid,
-/// Error if present but malformed.
-fn parse_optional_operation(
-  node: yay.Node,
-  method_key: String,
-  path: String,
-  components: Option(Components(Unresolved)),
-  index: LocationIndex,
-) -> Result(Option(Operation(Unresolved)), Diagnostic) {
-  let present = result.is_ok(yay.select_sugar(from: node, selector: method_key))
-  use <- bool.guard(!present, Ok(None))
-  use op <- result.try(parse_operation_at(
-    node,
-    method_key,
-    path,
-    components,
-    index,
-  ))
-  Ok(Some(op))
-}
-
-/// Parse an operation at a specific HTTP method key.
-fn parse_operation_at(
-  node: yay.Node,
-  method_key: String,
-  path: String,
-  components: Option(Components(Unresolved)),
-  index: LocationIndex,
-) -> Result(Operation(Unresolved), Diagnostic) {
-  use op_node <- result.try(
-    yay.select_sugar(from: node, selector: method_key)
-    |> result.map_error(parser_yay_error.missing_field_from_selector(
-      _,
-      path:,
-      field: method_key,
-      location: location_index.lookup_field(index, path, method_key),
-    )),
   )
-
-  parse_operation(op_node, path <> "." <> method_key, components, index)
 }
 
 /// Parse a single operation.
 fn parse_operation(
   node: yay.Node,
   context: String,
-  components: Option(Components(Unresolved)),
   index: LocationIndex,
 ) -> Result(Operation(Unresolved), Diagnostic) {
-  let operation_id = parser_value.optional_string(node, "operationId")
-
-  let summary = parser_value.optional_string(node, "summary")
-
-  let description = parser_value.optional_string(node, "description")
-
-  let tags = case yay.extract_string_list(node, "tags") {
-    Ok(t) -> t
-    _ -> []
-  }
-
-  let deprecated = parser_value.bool_default(node, "deprecated", False)
-
   use parameters <- result.try(parse_parameters_list(node, index))
-
   // requestBody is optional; absent is Ok(None), present-but-broken is Error.
-  use request_body <- result.try(parse_optional_request_body(
-    node,
-    context,
-    index,
-  ))
-
-  // responses is REQUIRED per OpenAPI 3.x
-  use responses <- result.try(parse_responses_required(node, index))
-
+  use request_body <- result.try(
+    parser_value.try_optional(
+      node,
+      "requestBody",
+      parse_ref_or(_, parse_request_body(_, context, index)),
+    ),
+  )
+  // OpenAPI 3.x requires responses, but webhook operations in the wild
+  // often omit them, so a missing field is left to validation.
+  use responses <- result.try(parse_responses(node, index))
   use security <- result.try(parse_optional_security_requirements(
     node,
     context,
     index,
   ))
-
-  use callbacks <- result.try(parse_callbacks(node, context, components, index))
-  use op_servers <- result.try(parse_servers(node, index))
-  let external_docs = parse_optional_external_docs(node)
-
-  Ok(Operation(
-    operation_id:,
-    summary:,
-    description:,
-    tags:,
+  use callbacks <- result.try(parse_callbacks(node, context, index))
+  use servers <- result.map(parse_servers(node, index))
+  Operation(
+    operation_id: parser_value.optional_string(node, "operationId"),
+    summary: parser_value.optional_string(node, "summary"),
+    description: parser_value.optional_string(node, "description"),
+    tags: parser_value.string_list(node, "tags"),
     parameters:,
     request_body:,
     responses:,
-    deprecated:,
+    deprecated: parser_value.bool_default(node, "deprecated", False),
     security:,
     callbacks:,
-    servers: op_servers,
-    external_docs:,
-  ))
-}
-
-/// Parse optional requestBody: Ok(None) if absent, Ok(Some(..)) if valid,
-/// Error if present but malformed.
-fn parse_optional_request_body(
-  node: yay.Node,
-  context: String,
-  index: LocationIndex,
-) -> Result(Option(RefOr(RequestBody(Unresolved))), Diagnostic) {
-  let present =
-    result.is_ok(yay.select_sugar(from: node, selector: "requestBody"))
-  use <- bool.guard(!present, Ok(None))
-  use rb <- result.try(parse_request_body_at(node, context, index))
-  Ok(Some(rb))
-}
-
-/// Parse responses, treating the field as optional.
-/// OpenAPI 3.x requires responses on operations, but webhook operations
-/// in the wild often omit them. Validation can catch missing responses.
-fn parse_responses_required(
-  node: yay.Node,
-  index: LocationIndex,
-) -> Result(
-  dict.Dict(openapi.HttpStatusCode, RefOr(Response(Unresolved))),
-  Diagnostic,
-) {
-  parse_responses(node, index)
+    servers:,
+    external_docs: parse_optional_external_docs(node),
+  )
 }
 
 /// Parse parameters list from a node.
@@ -1684,16 +1187,16 @@ fn parse_parameters_list(
 ) -> Result(List(RefOr(Parameter(Unresolved))), Diagnostic) {
   case yay.select_sugar(from: node, selector: "parameters") {
     Ok(yay.NodeSeq(items)) -> {
-      use parsed <- result.try(
-        list.try_map(items, fn(item) { parse_parameter(item, index) }),
+      use parameters <- result.try(
+        list.try_map(items, parse_ref_or(_, parse_parameter(_, index))),
       )
       // OAS 3.0 §4.7.10.5: "The list MUST NOT include duplicated
       // parameters. A unique parameter is defined by a combination
       // of a name and location." Inline parameters are checked here;
       // `Ref` entries are skipped because the resolved (name, in)
       // pair is not visible at parse time.
-      use _ <- result.try(check_unique_parameters(parsed, index))
-      Ok(parsed)
+      check_unique_parameters(parameters, index)
+      |> result.replace(parameters)
     }
     _ -> Ok([])
   }
@@ -1708,31 +1211,26 @@ fn validate_parameter_name(
   name: String,
   index: LocationIndex,
 ) -> Result(Nil, Diagnostic) {
+  let reject = fn(detail) {
+    Error(diagnostic.invalid_value(
+      path: "parameter",
+      detail:,
+      loc: location_index.lookup_field(index, "parameter", "name"),
+    ))
+  }
   use <- bool.guard(
     when: name == "",
-    return: Error(diagnostic.invalid_value(
-      path: "parameter",
-      detail: "Parameter name must not be empty.",
-      loc: location_index.lookup_field(index, "parameter", "name"),
-    )),
+    return: reject("Parameter name must not be empty."),
   )
   use <- bool.guard(
     when: string.trim(name) == "",
-    return: Error(diagnostic.invalid_value(
-      path: "parameter",
-      detail: "Parameter name must not be whitespace-only.",
-      loc: location_index.lookup_field(index, "parameter", "name"),
-    )),
+    return: reject("Parameter name must not be whitespace-only."),
   )
   use <- bool.guard(
     when: string.contains(name, " ") || string.contains(name, "\t"),
-    return: Error(diagnostic.invalid_value(
-      path: "parameter",
-      detail: "Parameter name must not contain spaces or tabs (got '"
-        <> name
-        <> "').",
-      loc: location_index.lookup_field(index, "parameter", "name"),
-    )),
+    return: reject(
+      "Parameter name must not contain spaces or tabs (got '" <> name <> "').",
+    ),
   )
   Ok(Nil)
 }
@@ -1742,19 +1240,20 @@ fn check_unique_parameters(
   index: LocationIndex,
 ) -> Result(Nil, Diagnostic) {
   let keys =
-    list.filter_map(parameters, fn(p) {
-      case p {
-        Value(param) -> Ok(parameter_in_string(param.in_) <> "/" <> param.name)
+    list.filter_map(parameters, fn(ref_or_parameter) {
+      case ref_or_parameter {
+        Value(parameter) ->
+          Ok(parameter_in_string(parameter.in_) <> "/" <> parameter.name)
         Ref(_) -> Error(Nil)
       }
     })
-  case find_first_duplicate(keys, []) {
-    None -> Ok(Nil)
-    Some(dup) ->
+  case string_extra.first_duplicate(keys) {
+    Error(Nil) -> Ok(Nil)
+    Ok(duplicate) ->
       Error(diagnostic.invalid_value(
         path: "parameters",
         detail: "Duplicate parameter (name + in): '"
-          <> dup
+          <> duplicate
           <> "'. OAS 3.0 §4.7.10.5 requires the (name, in) pair to be unique within an operation.",
         loc: location_index.lookup(index, "parameters"),
       ))
@@ -1770,136 +1269,91 @@ fn parameter_in_string(in_: openapi.ParameterIn) -> String {
   }
 }
 
-fn find_first_duplicate(
-  remaining: List(String),
-  seen: List(String),
-) -> Option(String) {
-  case remaining {
-    [] -> None
-    [head, ..rest] ->
-      case list.contains(seen, head) {
-        True -> Some(head)
-        False -> find_first_duplicate(rest, [head, ..seen])
-      }
-  }
-}
-
-/// Parse a single parameter.
+/// Parse a single inline parameter.
 fn parse_parameter(
   node: yay.Node,
   index: LocationIndex,
-) -> Result(RefOr(Parameter(Unresolved)), Diagnostic) {
-  // Check for $ref first
-  case yay.extract_optional_string(node, "$ref") {
-    Ok(Some(ref_str)) -> {
-      Ok(Ref(ref_str))
-    }
-    _ -> {
-      use name <- result.try(
-        yay.extract_string(node, "name")
-        |> result.map_error(parser_yay_error.missing_field_from_extraction(
-          _,
-          path: "parameter",
-          field: "name",
-          location: location_index.lookup_field(index, "parameter", "name"),
-        )),
-      )
+) -> Result(Parameter(Unresolved), Diagnostic) {
+  use name <- result.try(parser_yay_error.require_string(
+    node,
+    "parameter",
+    "name",
+    index,
+  ))
+  // OAS does not document an empty parameter name. Whitespace-laden
+  // names break the `[A-Za-z0-9_-]+` path-template grammar and the
+  // URL query/header word grammar alike. Reject both early so the
+  // codegen does not produce empty-keyed bindings.
+  use _ <- result.try(validate_parameter_name(name, index))
+  let path = "parameter." <> name
+  use location <- result.try(parser_yay_error.require_string(
+    node,
+    path,
+    "in",
+    index,
+  ))
+  use in_ <- result.try(parse_parameter_in(location, index))
+  // OAS 3.0 §4.7.12.1: "If the parameter location is 'path', this
+  // property is REQUIRED and its value MUST be true." Both the
+  // missing-`required` case and the explicit
+  // `required: false` case must reject.
+  let required = parser_value.bool_default(node, "required", False)
+  use _ <- result.try(case in_, required {
+    openapi.InPath, False ->
+      Error(diagnostic.invalid_value(
+        path:,
+        detail: "Path parameters must have required: true",
+        loc: location_index.lookup(index, path),
+      ))
+    openapi.InPath, True
+    | openapi.InQuery, _
+    | openapi.InHeader, _
+    | openapi.InCookie, _
+    -> Ok(Nil)
+  })
+  use schema <- result.try(parse_optional_schema(
+    node,
+    "parameter.schema",
+    index,
+  ))
+  use style <- result.try(parse_optional_style(node, index))
+  use content <- result.map(parse_content(node, "content", index))
+  Parameter(
+    name:,
+    in_:,
+    description: parser_value.optional_string(node, "description"),
+    required:,
+    payload: case schema {
+      Some(schema_ref) -> openapi.ParameterSchema(schema_ref)
+      None -> openapi.ParameterContent(content)
+    },
+    style:,
+    explode: parser_value.optional_bool(node, "explode"),
+    deprecated: parser_value.bool_default(node, "deprecated", False),
+    allow_reserved: parser_value.bool_default(node, "allowReserved", False),
+    examples: parser_value.extract_map(node, "examples"),
+  )
+}
 
-      // OAS does not document an empty parameter name. Whitespace-laden
-      // names break the `[A-Za-z0-9_-]+` path-template grammar and the
-      // URL query/header word grammar alike. Reject both early so the
-      // codegen does not produce empty-keyed bindings.
-      use _ <- result.try(validate_parameter_name(name, index))
+fn parse_optional_schema(
+  node: yay.Node,
+  path: String,
+  index: LocationIndex,
+) -> Result(Option(SchemaRef), Diagnostic) {
+  parser_value.try_optional(node, "schema", parser_schema.parse_schema_ref(
+    _,
+    path,
+    index,
+  ))
+}
 
-      use in_str <- result.try(
-        yay.extract_string(node, "in")
-        |> result.map_error(parser_yay_error.missing_field_from_extraction(
-          _,
-          path: "parameter." <> name,
-          field: "in",
-          location: location_index.lookup_field(
-            index,
-            "parameter." <> name,
-            "in",
-          ),
-        )),
-      )
-
-      use in_ <- result.try(parse_parameter_in(in_str, index))
-
-      let description = parser_value.optional_string(node, "description")
-
-      let explicit_required = parser_value.optional_bool(node, "required")
-
-      // OAS 3.0 §4.7.12.1: "If the parameter location is 'path', this
-      // property is REQUIRED and its value MUST be true." Both the
-      // missing-`required` case and the explicit
-      // `required: false` case must reject.
-      use required <- result.try(case in_, explicit_required {
-        openapi.InPath, Some(True) -> Ok(True)
-        openapi.InPath, _ ->
-          Error(diagnostic.invalid_value(
-            path: "parameter." <> name,
-            detail: "Path parameters must have required: true",
-            loc: location_index.lookup(index, "parameter." <> name),
-          ))
-        _, Some(v) -> Ok(v)
-        _, None -> Ok(False)
-      })
-
-      let deprecated = parser_value.bool_default(node, "deprecated", False)
-
-      use param_schema <- result.try(
-        case yay.select_sugar(from: node, selector: "schema") {
-          Ok(schema_node) -> {
-            use sr <- result.try(parser_schema.parse_schema_ref(
-              schema_node,
-              "parameter.schema",
-              index,
-            ))
-            Ok(Ok(sr))
-          }
-          _ -> Ok(Error(Nil))
-        },
-      )
-
-      use style <- result.try(case parser_value.optional_string(node, "style") {
-        Some(s) -> {
-          use parsed <- result.try(parse_parameter_style(s, index))
-          Ok(Some(parsed))
-        }
-        None -> Ok(None)
-      })
-
-      let explode = parser_value.optional_bool(node, "explode")
-
-      let allow_reserved =
-        parser_value.bool_default(node, "allowReserved", False)
-
-      use content <- result.try(parse_content_map(node, index))
-      let examples = parser_value.extract_map(node, "examples")
-
-      let payload = case param_schema {
-        Ok(sr) -> openapi.ParameterSchema(sr)
-        // nolint: thrown_away_error -- Nil error merely signals absence of parameter.schema; content fallback is intentional
-        Error(_) -> openapi.ParameterContent(content)
-      }
-
-      Ok(
-        Value(Parameter(
-          name:,
-          in_:,
-          description:,
-          required:,
-          payload:,
-          style:,
-          explode:,
-          deprecated:,
-          allow_reserved:,
-          examples:,
-        )),
-      )
-    }
+fn parse_optional_style(
+  node: yay.Node,
+  index: LocationIndex,
+) -> Result(Option(openapi.ParameterStyle), Diagnostic) {
+  case parser_value.optional_string(node, "style") {
+    Some(style) -> parse_parameter_style(style, index) |> result.map(Some)
+    None -> Ok(None)
   }
 }
 
@@ -1948,115 +1402,17 @@ fn parse_parameter_style(
   }
 }
 
-/// Map an apiKey "in" string to a SecuritySchemeIn ADT value.
-fn parse_security_scheme_in(
-  value: String,
-  index: LocationIndex,
-) -> Result(openapi.SecuritySchemeIn, Diagnostic) {
-  case value {
-    "header" -> Ok(openapi.SchemeInHeader)
-    "query" -> Ok(openapi.SchemeInQuery)
-    "cookie" -> Ok(openapi.SchemeInCookie)
-    _ ->
-      Error(diagnostic.invalid_value(
-        path: "securityScheme.in",
-        detail: "Unknown apiKey location: "
-          <> value
-          <> ". Must be one of: header, query, cookie",
-        loc: location_index.lookup(index, "securityScheme.in"),
-      ))
-  }
-}
-
-/// Parse requestBody from a node.
-fn parse_request_body_at(
-  node: yay.Node,
-  context: String,
-  index: LocationIndex,
-) -> Result(RefOr(RequestBody(Unresolved)), Diagnostic) {
-  use rb_node <- result.try(
-    yay.select_sugar(from: node, selector: "requestBody")
-    |> result.map_error(parser_yay_error.missing_field_from_selector(
-      _,
-      path: context,
-      field: "requestBody",
-      location: location_index.lookup_field(index, context, "requestBody"),
-    )),
-  )
-
-  // Check for $ref first
-  case yay.extract_optional_string(rb_node, "$ref") {
-    Ok(Some(ref_str)) -> Ok(Ref(ref_str))
-    _ -> {
-      use rb <- result.try(parse_request_body(rb_node, context, index))
-      Ok(Value(rb))
-    }
-  }
-}
-
 /// Parse a request body object.
 fn parse_request_body(
   node: yay.Node,
   context: String,
   index: LocationIndex,
 ) -> Result(RequestBody(Unresolved), Diagnostic) {
-  let description = parser_value.optional_string(node, "description")
-
-  let required = parser_value.bool_default(node, "required", False)
-
-  // content is REQUIRED per OpenAPI spec
-  use content <- result.try(parse_content(node, context, True, index))
-
-  Ok(RequestBody(description:, content:, required:))
-}
-
-/// Parse the content map (media type -> schema) of a request body or a
-/// response. A request body (`required: True`) must declare `content`, which
-/// may be the empty map `content: {}`; a response may omit it.
-fn parse_content(
-  node: yay.Node,
-  context: String,
-  required: Bool,
-  index: LocationIndex,
-) -> Result(Dict(String, MediaType), Diagnostic) {
-  case yay.select_sugar(from: node, selector: "content"), required {
-    Ok(yay.NodeMap(entries)), _ ->
-      list.try_fold(entries, dict.new(), fn(acc, entry) {
-        let #(key_node, value_node) = entry
-        case key_node {
-          yay.NodeStr(media_type_name) -> {
-            use mt_schema <- result.try(
-              case yay.select_sugar(from: value_node, selector: "schema") {
-                Ok(schema_node) -> {
-                  use sr <- result.try(parser_schema.parse_schema_ref(
-                    schema_node,
-                    context <> ".schema",
-                    index,
-                  ))
-                  Ok(Some(sr))
-                }
-                _ -> Ok(None)
-              },
-            )
-            let mt_example =
-              parser_value.extract_optional(value_node, "example")
-            let mt_examples = parser_value.extract_map(value_node, "examples")
-            use mt_encoding <- result.try(parse_encoding_map(value_node, index))
-            Ok(dict.insert(
-              acc,
-              media_type_name,
-              MediaType(
-                schema: mt_schema,
-                example: mt_example,
-                examples: mt_examples,
-                encoding: mt_encoding,
-              ),
-            ))
-          }
-          _ -> Ok(acc)
-        }
-      })
-    _, True ->
+  // content is REQUIRED per OpenAPI spec, but may be the empty map
+  // `content: {}`.
+  use _ <- result.try(case yay.select_sugar(from: node, selector: "content") {
+    Ok(yay.NodeMap(_)) -> Ok(Nil)
+    _ ->
       Error(diagnostic.missing_field(
         path: context <> ".requestBody",
         field: "content",
@@ -2066,8 +1422,35 @@ fn parse_content(
           "content",
         ),
       ))
-    _, False -> Ok(dict.new())
-  }
+  })
+  use content <- result.map(parse_content(node, context, index))
+  RequestBody(
+    description: parser_value.optional_string(node, "description"),
+    content:,
+    required: parser_value.bool_default(node, "required", False),
+  )
+}
+
+/// Parse the content map (media type -> schema) of a request body, a
+/// response or a parameter. An absent map is empty.
+fn parse_content(
+  node: yay.Node,
+  context: String,
+  index: LocationIndex,
+) -> Result(Dict(String, MediaType), Diagnostic) {
+  use _name, media_type <- parser_value.try_map_entries(node, "content")
+  use schema <- result.try(parse_optional_schema(
+    media_type,
+    context <> ".schema",
+    index,
+  ))
+  use encoding <- result.map(parse_encoding_map(media_type, index))
+  MediaType(
+    schema:,
+    example: parser_value.extract_optional(media_type, "example"),
+    examples: parser_value.extract_map(media_type, "examples"),
+    encoding:,
+  )
 }
 
 /// Parse responses object.
@@ -2089,37 +1472,25 @@ fn parse_responses(
         path: "responses",
         index: index,
       ))
-      list.try_fold(entries, dict.new(), fn(acc, entry) {
-        let #(key_node, value_node) = entry
-        case key_node {
-          yay.NodeStr(status_code) ->
-            case string.starts_with(status_code, "x-") {
-              True -> Ok(acc)
-              False ->
-                case http.parse_status_code(status_code) {
-                  Ok(code) -> {
-                    use resp <- result.try(parse_response(value_node, index))
-                    Ok(dict.insert(acc, code, resp))
-                  }
-                  Error(_) ->
-                    Error(invalid_response_status_diagnostic(status_code, index))
-                }
-            }
-          yay.NodeInt(code) ->
-            case http.http_status_from_int(code) {
-              Ok(status) -> {
-                use resp <- result.try(parse_response(value_node, index))
-                Ok(dict.insert(acc, status, resp))
-              }
-              Error(_) ->
-                Error(invalid_response_status_diagnostic(
-                  int.to_string(code),
-                  index,
-                ))
-            }
-          _ -> Ok(acc)
-        }
-      })
+      use responses, #(key_node, response_node) <- list.try_fold(
+        entries,
+        dict.new(),
+      )
+      let insert_response = fn(status, key) {
+        use status <- result.try(result.replace_error(
+          status,
+          invalid_response_status_diagnostic(key, index),
+        ))
+        use response <- result.map(parse_response(response_node, index))
+        dict.insert(responses, status, response)
+      }
+      case key_node {
+        yay.NodeStr("x-" <> _) -> Ok(responses)
+        yay.NodeStr(key) -> insert_response(http.parse_status_code(key), key)
+        yay.NodeInt(code) ->
+          insert_response(http.http_status_from_int(code), int.to_string(code))
+        _ -> Ok(responses)
+      }
     }
     _ -> Ok(dict.new())
   }
@@ -2149,47 +1520,37 @@ fn invalid_response_status_diagnostic(
 /// undefined behavior (whichever entry happens to be inserted last
 /// wins). Returns the *first* duplicate as a `Diagnostic`; we don't
 /// accumulate every duplicate to keep the parse-phase contract
-/// (one error stops parsing).
-///
-/// The `index` argument is reserved for a future source-location
-/// lookup (so the diagnostic can name the line of the second
-/// occurrence). For now the location index does not retain per-key
-/// positions inside arbitrary maps, so the diagnostic carries
-/// `NoSourceLoc` and the user-facing message names the path
-/// (`responses`, `components.responses`) instead.
+/// (one error stops parsing). The location is that of the whole mapping:
+/// the index does not retain per-key positions.
 fn check_unique_yaml_keys(
   entries entries: List(#(yay.Node, yay.Node)),
   path path: String,
   index index: LocationIndex,
 ) -> Result(Nil, Diagnostic) {
-  let loc = location_index.lookup(index, path)
-  list.try_fold(entries, [], fn(seen, entry) {
-    let #(key_node, _) = entry
-    case key_node_to_string(key_node) {
-      Some(key) ->
-        case list.contains(seen, key) {
-          True ->
-            Error(diagnostic.duplicate_key(path: path, key: key, loc: loc))
-          False -> Ok([key, ..seen])
-        }
-      None -> Ok(seen)
-    }
-  })
-  |> result.map(fn(_) { Nil })
+  let keys = list.filter_map(entries, fn(entry) { key_node_to_string(entry.0) })
+  case string_extra.first_duplicate(keys) {
+    Error(Nil) -> Ok(Nil)
+    Ok(key) ->
+      Error(diagnostic.duplicate_key(
+        path:,
+        key:,
+        loc: location_index.lookup(index, path),
+      ))
+  }
 }
 
 /// Render a `yay` key node as a comparable string for duplicate
-/// detection. Returns `None` for node types that cannot occur as
+/// detection. Fails for node types that cannot occur as
 /// OpenAPI map keys (lists, maps, etc.); those positions are handled
 /// elsewhere as `invalid_value` errors and do not need duplicate
 /// checking.
-fn key_node_to_string(node: yay.Node) -> Option(String) {
+fn key_node_to_string(node: yay.Node) -> Result(String, Nil) {
   case node {
-    yay.NodeStr(s) -> Some(s)
-    yay.NodeInt(n) -> Some(int.to_string(n))
-    yay.NodeBool(True) -> Some("true")
-    yay.NodeBool(False) -> Some("false")
-    _ -> None
+    yay.NodeStr(key) -> Ok(key)
+    yay.NodeInt(key) -> Ok(int.to_string(key))
+    yay.NodeBool(True) -> Ok("true")
+    yay.NodeBool(False) -> Ok("false")
+    _ -> Error(Nil)
   }
 }
 
@@ -2198,71 +1559,72 @@ fn parse_response(
   node: yay.Node,
   index: LocationIndex,
 ) -> Result(RefOr(Response(Unresolved)), Diagnostic) {
-  // Check for $ref first
-  case yay.extract_optional_string(node, "$ref") {
-    Ok(Some(ref_str)) -> Ok(Ref(ref_str))
-    _ -> {
-      // description is REQUIRED per OpenAPI spec
-      use description <- result.try(
-        yay.extract_string(node, "description")
-        |> result.map(Some)
-        |> result.map_error(parser_yay_error.missing_field_from_extraction(
-          _,
-          path: "response",
-          field: "description",
-          location: location_index.lookup_field(
-            index,
-            "response",
-            "description",
-          ),
-        )),
-      )
+  parse_ref_or(node, parse_inline_response(_, index))
+}
 
-      use content <- result.try(parse_content(node, "response", False, index))
-      use headers <- result.try(parse_headers_map(node, index))
-      use links <- result.try(parse_links_map(node))
-
-      Ok(Value(Response(description:, content:, headers:, links:)))
-    }
-  }
+fn parse_inline_response(
+  node: yay.Node,
+  index: LocationIndex,
+) -> Result(Response(Unresolved), Diagnostic) {
+  // description is REQUIRED per OpenAPI spec
+  use description <- result.try(parser_yay_error.require_string(
+    node,
+    "response",
+    "description",
+    index,
+  ))
+  use content <- result.try(parse_content(node, "response", index))
+  use headers <- result.map(parse_headers_map(node, index))
+  Response(
+    description: Some(description),
+    content:,
+    headers:,
+    links: parse_links_map(node),
+  )
 }
 
 /// Parse the components section.
 fn parse_components(
-  root: yay.Node,
+  node: yay.Node,
   index: LocationIndex,
 ) -> Result(Components(Unresolved), Diagnostic) {
-  use components_node <- result.try(
-    yay.select_sugar(from: root, selector: "components")
-    |> result.map_error(parser_yay_error.missing_field_from_selector(
-      _,
-      path: "",
-      field: "components",
-      location: location_index.lookup_field(index, "", "components"),
-    )),
+  use schemas <- result.try(
+    parser_value.try_map_entries(node, "schemas", fn(name, schema_node) {
+      parser_schema.parse_schema_ref(
+        schema_node,
+        "components.schemas." <> name,
+        index,
+      )
+    }),
   )
-
-  use schemas <- result.try(parse_schemas_map(components_node, index))
-  use parameters <- result.try(parse_parameters_map(components_node, index))
-  use request_bodies <- result.try(parse_request_bodies_map(
-    components_node,
-    index,
-  ))
-  use responses <- result.try(parse_responses_map(components_node, index))
-  use security_schemes <- result.try(parse_security_schemes_map(
-    components_node,
-    index,
-  ))
-  use path_items <- result.try(parse_path_items_map(components_node, index))
-  use headers <- result.try(parse_headers_map(components_node, index))
-  let examples = parser_value.extract_map(components_node, "examples")
-  use links <- result.try(parse_links_map(components_node))
-  use callbacks <- result.try(parse_components_callbacks_map(
-    components_node,
-    index,
-  ))
-
-  Ok(Components(
+  use parameters <- result.try(
+    parse_section(node, "parameters", index, fn(_path, parameter) {
+      parse_parameter(parameter, index)
+    }),
+  )
+  use request_bodies <- result.try(
+    parse_section(node, "requestBodies", index, fn(path, body) {
+      parse_request_body(body, path, index)
+    }),
+  )
+  use responses <- result.try(parse_responses_section(node, index))
+  use security_schemes <- result.try(
+    parse_section(node, "securitySchemes", index, fn(_path, scheme) {
+      parse_security_scheme(scheme, index)
+    }),
+  )
+  use path_items <- result.try(
+    parse_section(node, "pathItems", index, fn(path, path_item) {
+      parse_path_item(path_item, path, index)
+    }),
+  )
+  use headers <- result.try(parse_headers_map(node, index))
+  use callbacks <- result.map(
+    parse_section(node, "callbacks", index, fn(path, callback) {
+      parse_callback_object(callback, path, index)
+    }),
+  )
+  Components(
     schemas:,
     parameters:,
     request_bodies:,
@@ -2270,188 +1632,74 @@ fn parse_components(
     security_schemes:,
     path_items:,
     headers:,
-    examples:,
-    links:,
+    examples: parser_value.extract_map(node, "examples"),
+    links: parse_links_map(node),
     callbacks:,
-  ))
-}
-
-/// Parse `components.callbacks`: each entry is a named reusable callback
-/// object. `$ref` values are preserved so chains like
-/// `components.callbacks.foo.$ref: ...` stay as references.
-fn parse_components_callbacks_map(
-  components_node: yay.Node,
-  index: LocationIndex,
-) -> Result(Dict(String, RefOr(Callback(Unresolved))), Diagnostic) {
-  use name, value_node <- parse_ref_or_map(
-    components_node,
-    "callbacks",
-    False,
-    index,
   )
-  parse_callback_object(
-    value_node,
-    "components.callbacks." <> name,
-    None,
-    index,
-  )
-  |> result.map(Value)
 }
 
 /// Parse one `components.<section>` map whose entries are either a `$ref`
-/// or an inline object. A `$ref` must be a string; any other `$ref` value
-/// is rejected. Returns an empty dict when the section is absent.
-fn parse_ref_or_map(
+/// or an inline object. `parse_value` receives the entry's path, such as
+/// `components.pathItems.Foo`. Returns an empty dict when the section is
+/// absent.
+fn parse_section(
   components_node: yay.Node,
   section: String,
-  unique_keys: Bool,
   index: LocationIndex,
-  parse_value: fn(String, yay.Node) -> Result(RefOr(a), Diagnostic),
+  parse_value: fn(String, yay.Node) -> Result(a, Diagnostic),
 ) -> Result(Dict(String, RefOr(a)), Diagnostic) {
   let section_path = "components." <> section
-  case yay.select_sugar(from: components_node, selector: section) {
-    Ok(yay.NodeMap(entries)) -> {
-      use _ <- result.try(case unique_keys {
-        True ->
-          check_unique_yaml_keys(entries: entries, path: section_path, index:)
-        False -> Ok(Nil)
-      })
-      list.try_fold(entries, dict.new(), fn(acc, entry) {
-        let #(key_node, value_node) = entry
-        case key_node {
-          yay.NodeStr(name) -> {
-            let entry_path = section_path <> "." <> name
-            case yay.extract_optional_string(value_node, "$ref") {
-              Ok(Some(ref_str)) -> Ok(dict.insert(acc, name, Ref(ref_str)))
-              Ok(None) -> {
-                use value <- result.try(parse_value(name, value_node))
-                Ok(dict.insert(acc, name, value))
-              }
-              Error(_) ->
-                Error(diagnostic.invalid_value(
-                  path: entry_path <> ".$ref",
-                  detail: "`$ref` under "
-                    <> section_path
-                    <> " must be a string pointing at '#/"
-                    <> string.replace(section_path, ".", "/")
-                    <> "/...'.",
-                  loc: location_index.lookup_field(index, entry_path, "$ref"),
-                ))
-            }
-          }
-          _ -> Ok(acc)
-        }
-      })
-    }
-    _ -> Ok(dict.new())
-  }
-}
-
-/// Parse the schemas map from components.
-fn parse_schemas_map(
-  components_node: yay.Node,
-  index: LocationIndex,
-) -> Result(Dict(String, SchemaRef), Diagnostic) {
-  case yay.select_sugar(from: components_node, selector: "schemas") {
-    Ok(yay.NodeMap(entries)) -> {
-      list.try_fold(entries, dict.new(), fn(acc, entry) {
-        let #(key_node, value_node) = entry
-        case key_node {
-          yay.NodeStr(name) -> {
-            use schema_ref <- result.try(parser_schema.parse_schema_ref(
-              value_node,
-              "components.schemas." <> name,
-              index,
-            ))
-            Ok(dict.insert(acc, name, schema_ref))
-          }
-          _ -> Ok(acc)
-        }
-      })
-    }
-    _ -> Ok(dict.new())
-  }
-}
-
-/// Parse the parameters map from components.
-fn parse_parameters_map(
-  components_node: yay.Node,
-  index: LocationIndex,
-) -> Result(Dict(String, RefOr(Parameter(Unresolved))), Diagnostic) {
-  use _name, value_node <- parse_ref_or_map(
-    components_node,
-    "parameters",
-    False,
+  use name, node <- parser_value.try_map_entries(components_node, section)
+  let path = section_path <> "." <> name
+  parse_strict_ref_or(
+    node,
+    path,
+    "`$ref` under "
+      <> section_path
+      <> " must be a string pointing at '#/components/"
+      <> section
+      <> "/...'.",
     index,
+    parse_value(path, _),
   )
-  parse_parameter(value_node, index)
 }
 
-/// Parse the requestBodies map from components.
-fn parse_request_bodies_map(
-  components_node: yay.Node,
+/// Like `parse_ref_or`, but a `$ref` that is not a string is rejected with
+/// `invalid_ref`.
+fn parse_strict_ref_or(
+  node: yay.Node,
+  path: String,
+  invalid_ref: String,
   index: LocationIndex,
-) -> Result(Dict(String, RefOr(RequestBody(Unresolved))), Diagnostic) {
-  use name, value_node <- parse_ref_or_map(
-    components_node,
-    "requestBodies",
-    False,
-    index,
-  )
-  parse_request_body(value_node, "components.requestBodies." <> name, index)
-  |> result.map(Value)
+  parse: fn(yay.Node) -> Result(a, Diagnostic),
+) -> Result(RefOr(a), Diagnostic) {
+  case yay.extract_optional_string(node, "$ref") {
+    Ok(Some(ref)) -> Ok(Ref(ref))
+    Ok(None) -> parse(node) |> result.map(Value)
+    Error(_) ->
+      Error(diagnostic.invalid_value(
+        path: path <> ".$ref",
+        detail: invalid_ref,
+        loc: location_index.lookup_field(index, path, "$ref"),
+      ))
+  }
 }
 
 /// Parse the responses map from components. Duplicate response names are
 /// rejected instead of letting the later one overwrite the earlier one.
-fn parse_responses_map(
+fn parse_responses_section(
   components_node: yay.Node,
   index: LocationIndex,
 ) -> Result(Dict(String, RefOr(Response(Unresolved))), Diagnostic) {
-  use _name, value_node <- parse_ref_or_map(
-    components_node,
-    "responses",
-    True,
-    index,
+  use _ <- result.try(
+    case yay.select_sugar(from: components_node, selector: "responses") {
+      Ok(yay.NodeMap(entries)) ->
+        check_unique_yaml_keys(entries:, path: "components.responses", index:)
+      _ -> Ok(Nil)
+    },
   )
-  parse_response(value_node, index)
-}
-
-/// Parse a schema reference (either $ref or inline schema).
-/// Convert a parse error to a human-readable string.
-pub fn parse_error_to_string(error: Diagnostic) -> String {
-  diagnostic.to_short_string(error)
-}
-
-/// Parse security schemes from components.
-/// Returns Ok(empty dict) if the section is absent, Error if present but
-/// malformed.
-fn parse_security_schemes_map(
-  components_node: yay.Node,
-  index: LocationIndex,
-) -> Result(Dict(String, RefOr(openapi.SecurityScheme)), Diagnostic) {
-  use _name, value_node <- parse_ref_or_map(
-    components_node,
-    "securitySchemes",
-    False,
-    index,
-  )
-  parse_security_scheme(value_node, index) |> result.map(Value)
-}
-
-/// Parse the pathItems map from components.
-fn parse_path_items_map(
-  components_node: yay.Node,
-  index: LocationIndex,
-) -> Result(Dict(String, RefOr(PathItem(Unresolved))), Diagnostic) {
-  use name, value_node <- parse_ref_or_map(
-    components_node,
-    "pathItems",
-    False,
-    index,
-  )
-  parse_path_item(value_node, "components.pathItems." <> name, None, index)
-  |> result.map(Value)
+  use _path, node <- parse_section(components_node, "responses", index)
+  parse_inline_response(node, index)
 }
 
 /// Parse a single security scheme.
@@ -2459,145 +1707,77 @@ fn parse_security_scheme(
   node: yay.Node,
   index: LocationIndex,
 ) -> Result(openapi.SecurityScheme, Diagnostic) {
-  use type_str <- result.try(
-    yay.extract_string(node, "type")
-    |> result.map_error(parser_yay_error.missing_field_from_extraction(
-      _,
-      path: "securityScheme",
-      field: "type",
-      location: location_index.lookup_field(index, "securityScheme", "type"),
-    )),
-  )
-
-  case type_str {
+  let require = fn(path, field) {
+    parser_yay_error.require_string(node, path, field, index)
+  }
+  let description = parser_value.optional_string(node, "description")
+  use scheme_type <- result.try(require("securityScheme", "type"))
+  case scheme_type {
     "apiKey" -> {
-      use name <- result.try(
-        yay.extract_string(node, "name")
-        |> result.map_error(parser_yay_error.missing_field_from_extraction(
-          _,
-          path: "securityScheme.apiKey",
-          field: "name",
-          location: location_index.lookup_field(
-            index,
-            "securityScheme.apiKey",
-            "name",
-          ),
-        )),
-      )
-      use in_str <- result.try(
-        yay.extract_string(node, "in")
-        |> result.map_error(parser_yay_error.missing_field_from_extraction(
-          _,
-          path: "securityScheme.apiKey",
-          field: "in",
-          location: location_index.lookup_field(
-            index,
-            "securityScheme.apiKey",
-            "in",
-          ),
-        )),
-      )
-      case parse_security_scheme_in(in_str, index) {
-        Ok(in_) -> Ok(openapi.ApiKeyScheme(name:, in_:))
-        Error(_) ->
+      use name <- result.try(require("securityScheme.apiKey", "name"))
+      use location <- result.try(require("securityScheme.apiKey", "in"))
+      case location {
+        "header" -> Ok(openapi.ApiKeyScheme(name:, in_: openapi.SchemeInHeader))
+        "query" -> Ok(openapi.ApiKeyScheme(name:, in_: openapi.SchemeInQuery))
+        "cookie" -> Ok(openapi.ApiKeyScheme(name:, in_: openapi.SchemeInCookie))
+        _ ->
           Error(diagnostic.invalid_value(
             path: "securityScheme.apiKey.in",
             detail: "Only 'header', 'query' and 'cookie' are supported for apiKey. Got: '"
-              <> in_str
+              <> location
               <> "'",
             loc: location_index.lookup(index, "securityScheme.apiKey.in"),
           ))
       }
     }
     "http" -> {
-      use scheme <- result.try(
-        yay.extract_string(node, "scheme")
-        |> result.map_error(parser_yay_error.missing_field_from_extraction(
-          _,
-          path: "securityScheme.http",
-          field: "scheme",
-          location: location_index.lookup_field(
-            index,
-            "securityScheme.http",
-            "scheme",
-          ),
-        )),
+      use scheme <- result.map(require("securityScheme.http", "scheme"))
+      openapi.HttpScheme(
+        scheme:,
+        bearer_format: parser_value.optional_string(node, "bearerFormat"),
       )
-      let bearer_format = parser_value.optional_string(node, "bearerFormat")
-      Ok(openapi.HttpScheme(scheme:, bearer_format:))
     }
-    "oauth2" -> {
-      let description = parser_value.optional_string(node, "description")
-      let flows = parse_oauth2_flows(node)
-      Ok(openapi.OAuth2Scheme(description:, flows:))
-    }
+    "oauth2" ->
+      Ok(openapi.OAuth2Scheme(description:, flows: parse_oauth2_flows(node)))
     "openIdConnect" -> {
-      let description = parser_value.optional_string(node, "description")
-      use open_id_connect_url <- result.try(
-        yay.extract_string(node, "openIdConnectUrl")
-        |> result.map_error(parser_yay_error.missing_field_from_extraction(
-          _,
-          path: "securityScheme.openIdConnect",
-          field: "openIdConnectUrl",
-          location: location_index.lookup_field(
-            index,
-            "securityScheme.openIdConnect",
-            "openIdConnectUrl",
-          ),
-        )),
-      )
-      Ok(openapi.OpenIdConnectScheme(open_id_connect_url:, description:))
+      use open_id_connect_url <- result.map(require(
+        "securityScheme.openIdConnect",
+        "openIdConnectUrl",
+      ))
+      openapi.OpenIdConnectScheme(open_id_connect_url:, description:)
     }
     _ ->
       // Keep the raw type so `validate_security_scheme_types` can tell
       // OAS 3.1 `mutualTLS` (valid, reported by capability_check as a
       // generator limitation) from a value outside the enum, which it
       // rejects once the `openapi` version is known.
-      Ok(openapi.UnsupportedScheme(scheme_type: type_str))
+      Ok(openapi.UnsupportedScheme(scheme_type:))
   }
 }
 
 /// Parse OAuth2 flows from a security scheme node.
-fn parse_oauth2_flows(node: yay.Node) -> dict.Dict(String, openapi.OAuth2Flow) {
-  case yay.select_sugar(from: node, selector: "flows") {
-    Ok(yay.NodeMap(flow_entries)) ->
-      list.fold(flow_entries, dict.new(), fn(acc, entry) {
-        let #(key_node, flow_node) = entry
-        case key_node {
-          yay.NodeStr(flow_name) -> {
-            let authorization_url =
-              parser_value.optional_string(flow_node, "authorizationUrl")
-            let token_url = parser_value.optional_string(flow_node, "tokenUrl")
-            let refresh_url =
-              parser_value.optional_string(flow_node, "refreshUrl")
-            let scopes = case
-              yay.select_sugar(from: flow_node, selector: "scopes")
-            {
-              Ok(yay.NodeMap(scope_entries)) ->
-                list.fold(scope_entries, dict.new(), fn(sacc, sentry) {
-                  let #(sk, sv) = sentry
-                  case sk, sv {
-                    yay.NodeStr(scope_name), yay.NodeStr(scope_desc) ->
-                      dict.insert(sacc, scope_name, scope_desc)
-                    _, _ -> sacc
-                  }
-                })
-              _ -> dict.new()
-            }
-            dict.insert(
-              acc,
-              flow_name,
-              openapi.OAuth2Flow(
-                authorization_url:,
-                token_url:,
-                refresh_url:,
-                scopes:,
-              ),
-            )
-          }
-          _ -> acc
+fn parse_oauth2_flows(node: yay.Node) -> Dict(String, openapi.OAuth2Flow) {
+  use _name, flow <- parser_value.map_entries(node, "flows")
+  openapi.OAuth2Flow(
+    authorization_url: parser_value.optional_string(flow, "authorizationUrl"),
+    token_url: parser_value.optional_string(flow, "tokenUrl"),
+    refresh_url: parser_value.optional_string(flow, "refreshUrl"),
+    scopes: parse_oauth2_scopes(flow),
+  )
+}
+
+/// Scopes whose description is not a string are left out.
+fn parse_oauth2_scopes(flow: yay.Node) -> Dict(String, String) {
+  case yay.select_sugar(from: flow, selector: "scopes") {
+    Ok(yay.NodeMap(entries)) ->
+      list.filter_map(entries, fn(entry) {
+        case entry {
+          #(yay.NodeStr(name), yay.NodeStr(description)) ->
+            Ok(#(name, description))
+          _ -> Error(Nil)
         }
       })
+      |> dict.from_list
     _ -> dict.new()
   }
 }
@@ -2609,13 +1789,8 @@ fn parse_security_requirements(
   context: String,
   index: LocationIndex,
 ) -> Result(List(SecurityRequirement), Diagnostic) {
-  case yay.select_sugar(from: node, selector: "security") {
-    Ok(yay.NodeSeq(items)) ->
-      list.try_map(items, fn(item) {
-        parse_security_requirement_object(item, context, index)
-      })
-    _ -> Ok([])
-  }
+  parse_optional_security_requirements(node, context, index)
+  |> result.map(option.unwrap(_, []))
 }
 
 /// Parse operation-level security requirements.
@@ -2627,14 +1802,9 @@ fn parse_optional_security_requirements(
   index: LocationIndex,
 ) -> Result(Option(List(SecurityRequirement)), Diagnostic) {
   case yay.select_sugar(from: node, selector: "security") {
-    Ok(yay.NodeSeq(items)) -> {
-      use reqs <- result.try(
-        list.try_map(items, fn(item) {
-          parse_security_requirement_object(item, context, index)
-        }),
-      )
-      Ok(Some(reqs))
-    }
+    Ok(yay.NodeSeq(items)) ->
+      list.try_map(items, parse_security_requirement_object(_, context, index))
+      |> result.map(Some)
     _ -> Ok(None)
   }
 }
@@ -2647,59 +1817,39 @@ fn parse_security_requirement_object(
   context: String,
   index: LocationIndex,
 ) -> Result(SecurityRequirement, Diagnostic) {
+  let path = context <> ".security"
+  let invalid = fn(path, detail) {
+    diagnostic.invalid_value(
+      path:,
+      detail:,
+      loc: location_index.lookup(index, path),
+    )
+  }
   case node {
-    yay.NodeMap(entries) -> {
-      use scheme_refs <- result.try(
-        list.try_map(entries, fn(entry) {
-          let #(key_node, scopes_node) = entry
-          case key_node {
-            yay.NodeStr(scheme_name) -> {
-              use scopes <- result.try(case scopes_node {
-                yay.NodeSeq(scope_items) ->
-                  list.try_map(scope_items, fn(s) {
-                    case s {
-                      yay.NodeStr(v) -> Ok(v)
-                      _ ->
-                        Error(diagnostic.invalid_value(
-                          path: context <> ".security." <> scheme_name,
-                          detail: "Scope must be a string",
-                          loc: location_index.lookup(
-                            index,
-                            context <> ".security." <> scheme_name,
-                          ),
-                        ))
-                    }
-                  })
-                yay.NodeNil -> Ok([])
-                _ ->
-                  Error(diagnostic.invalid_value(
-                    path: context <> ".security." <> scheme_name,
-                    detail: "Scopes must be an array of strings",
-                    loc: location_index.lookup(
-                      index,
-                      context <> ".security." <> scheme_name,
-                    ),
-                  ))
-              })
-              Ok(openapi.SecuritySchemeRef(scheme_name:, scopes:))
-            }
-            _ ->
-              Error(diagnostic.invalid_value(
-                path: context <> ".security",
-                detail: "Security requirement key must be a string",
-                loc: location_index.lookup(index, context <> ".security"),
-              ))
+    yay.NodeMap(entries) ->
+      list.try_map(entries, fn(entry) {
+        case entry {
+          #(yay.NodeStr(scheme_name), scopes_node) -> {
+            let scheme_path = path <> "." <> scheme_name
+            use scopes <- result.map(case scopes_node {
+              yay.NodeSeq(scopes) ->
+                list.try_map(scopes, fn(scope) {
+                  case scope {
+                    yay.NodeStr(scope) -> Ok(scope)
+                    _ -> Error(invalid(scheme_path, "Scope must be a string"))
+                  }
+                })
+              yay.NodeNil -> Ok([])
+              _ ->
+                Error(invalid(scheme_path, "Scopes must be an array of strings"))
+            })
+            openapi.SecuritySchemeRef(scheme_name:, scopes:)
           }
-        }),
-      )
-      Ok(SecurityRequirement(schemes: scheme_refs))
-    }
-    _ ->
-      Error(diagnostic.invalid_value(
-        path: context <> ".security",
-        detail: "Security requirement must be an object",
-        loc: location_index.lookup(index, context <> ".security"),
-      ))
+          _ -> Error(invalid(path, "Security requirement key must be a string"))
+        }
+      })
+      |> result.map(SecurityRequirement)
+    _ -> Error(invalid(path, "Security requirement must be an object"))
   }
 }
 
@@ -2712,47 +1862,16 @@ fn parse_security_requirement_object(
 fn parse_callbacks(
   node: yay.Node,
   context: String,
-  components: Option(Components(Unresolved)),
   index: LocationIndex,
-) -> Result(dict.Dict(String, RefOr(Callback(Unresolved))), Diagnostic) {
-  case yay.select_sugar(from: node, selector: "callbacks") {
-    Ok(yay.NodeMap(entries)) -> {
-      list.try_fold(entries, dict.new(), fn(acc, entry) {
-        let #(key_node, value_node) = entry
-        case key_node {
-          yay.NodeStr(callback_name) -> {
-            // A top-level `$ref` here means the operation is pointing
-            // at a reusable callback object — keep it as Ref.
-            case yay.extract_optional_string(value_node, "$ref") {
-              Ok(Some(ref_str)) ->
-                Ok(dict.insert(acc, callback_name, Ref(ref_str)))
-              Ok(None) -> {
-                use callback <- result.try(parse_callback_object(
-                  value_node,
-                  context,
-                  components,
-                  index,
-                ))
-                Ok(dict.insert(acc, callback_name, Value(callback)))
-              }
-              Error(_) ->
-                Error(diagnostic.invalid_value(
-                  path: context <> ".callbacks." <> callback_name <> ".$ref",
-                  detail: "`$ref` under a callback entry must be a string pointing at '#/components/callbacks/...'.",
-                  loc: location_index.lookup_field(
-                    index,
-                    context <> ".callbacks." <> callback_name,
-                    "$ref",
-                  ),
-                ))
-            }
-          }
-          _ -> Ok(acc)
-        }
-      })
-    }
-    _ -> Ok(dict.new())
-  }
+) -> Result(Dict(String, RefOr(Callback(Unresolved))), Diagnostic) {
+  use name, callback <- parser_value.try_map_entries(node, "callbacks")
+  parse_strict_ref_or(
+    callback,
+    context <> ".callbacks." <> name,
+    "`$ref` under a callback entry must be a string pointing at '#/components/callbacks/...'.",
+    index,
+    parse_callback_object(_, context, index),
+  )
 }
 
 /// Parse a single callback object (maps URL expressions -> PathItems).
@@ -2760,70 +1879,40 @@ fn parse_callbacks(
 fn parse_callback_object(
   node: yay.Node,
   context: String,
-  components: Option(Components(Unresolved)),
   index: LocationIndex,
 ) -> Result(Callback(Unresolved), Diagnostic) {
-  case node {
-    yay.NodeMap(entries) -> {
-      use parsed_entries <- result.try(
-        list.try_fold(entries, [], fn(acc, entry) {
-          let #(key_node, path_item_node) = entry
-          case key_node {
-            yay.NodeStr(url_expression) -> {
-              // Check for $ref first — preserve as Ref for resolve phase
-              case parser_value.optional_string(path_item_node, "$ref") {
-                Some(ref_str) -> Ok([#(url_expression, Ref(ref_str)), ..acc])
-                None -> {
-                  use path_item <- result.try(parse_path_item(
-                    path_item_node,
-                    context <> ".callbacks." <> url_expression,
-                    components,
-                    index,
-                  ))
-                  Ok([#(url_expression, Value(path_item)), ..acc])
-                }
-              }
-            }
-            _ -> Ok(acc)
-          }
-        }),
-      )
-      case parsed_entries {
-        [] ->
-          Error(diagnostic.missing_field(
-            path: context <> ".callbacks",
-            field: "url expression",
-            loc: location_index.lookup_field(
-              index,
-              context <> ".callbacks",
-              "url expression",
-            ),
-          ))
-        _ -> Ok(Callback(entries: dict.from_list(parsed_entries)))
-      }
-    }
-    _ ->
-      Error(diagnostic.missing_field(
-        path: context <> ".callbacks",
-        field: "url expression",
-        loc: location_index.lookup_field(
-          index,
-          context <> ".callbacks",
-          "url expression",
-        ),
-      ))
+  let path = context <> ".callbacks"
+  let entries = case node {
+    yay.NodeMap(entries) -> parser_value.string_entries(entries)
+    _ -> []
   }
+  use <- bool.guard(
+    entries == [],
+    Error(diagnostic.missing_field(
+      path:,
+      field: "url expression",
+      loc: location_index.lookup_field(index, path, "url expression"),
+    )),
+  )
+  parser_value.try_dict(entries, fn(url_expression, path_item) {
+    parse_ref_or(path_item, parse_path_item(
+      _,
+      path <> "." <> url_expression,
+      index,
+    ))
+  })
+  |> result.map(Callback)
 }
 
 /// Parse optional contact from an info node.
 fn parse_optional_contact(info_node: yay.Node) -> Option(Contact) {
   case yay.select_sugar(from: info_node, selector: "contact") {
-    Ok(contact_node) -> {
-      let name = parser_value.optional_string(contact_node, "name")
-      let url = parser_value.optional_string(contact_node, "url")
-      let email = parser_value.optional_string(contact_node, "email")
-      Some(Contact(name:, url:, email:))
-    }
+    Ok(contact_node) ->
+      Some(Contact(
+        name: parser_value.optional_string(contact_node, "name"),
+        url: parser_value.optional_string(contact_node, "url"),
+        email: parser_value.optional_string(contact_node, "email"),
+      ))
     _ -> None
   }
 }
@@ -2846,30 +1935,12 @@ fn parse_optional_license(info_node: yay.Node) -> Option(License) {
 
 /// Parse server variables from a server node.
 fn parse_server_variables(node: yay.Node) -> Dict(String, ServerVariable) {
-  case yay.select_sugar(from: node, selector: "variables") {
-    Ok(yay.NodeMap(entries)) ->
-      list.fold(entries, dict.new(), fn(acc, entry) {
-        let #(key_node, value_node) = entry
-        case key_node {
-          yay.NodeStr(var_name) -> {
-            let default = parser_value.string_default(value_node, "default", "")
-            let enum_values = case yay.extract_string_list(value_node, "enum") {
-              Ok(values) -> values
-              _ -> []
-            }
-            let description =
-              parser_value.optional_string(value_node, "description")
-            dict.insert(
-              acc,
-              var_name,
-              ServerVariable(default:, enum_values:, description:),
-            )
-          }
-          _ -> acc
-        }
-      })
-    _ -> dict.new()
-  }
+  use _name, variable <- parser_value.map_entries(node, "variables")
+  ServerVariable(
+    default: parser_value.string_default(variable, "default", ""),
+    enum_values: parser_value.string_list(variable, "enum"),
+    description: parser_value.optional_string(variable, "description"),
+  )
 }
 
 /// Parse optional external docs from a node.
@@ -2911,81 +1982,10 @@ fn parse_tags(node: yay.Node) -> List(Tag) {
 /// Parse webhooks from root.
 fn parse_webhooks(
   node: yay.Node,
-  components: Option(Components(Unresolved)),
   index: LocationIndex,
 ) -> Result(Dict(String, RefOr(PathItem(Unresolved))), Diagnostic) {
-  case yay.select_sugar(from: node, selector: "webhooks") {
-    Ok(yay.NodeMap(entries)) -> {
-      list.try_fold(entries, dict.new(), fn(acc, entry) {
-        let #(key_node, value_node) = entry
-        case key_node {
-          yay.NodeStr(name) -> {
-            // Check for $ref first — preserve as Ref for resolve phase
-            case parser_value.optional_string(value_node, "$ref") {
-              Some(ref_str) -> Ok(dict.insert(acc, name, Ref(ref_str)))
-              None -> {
-                use path_item <- result.try(parse_path_item(
-                  value_node,
-                  "webhooks." <> name,
-                  components,
-                  index,
-                ))
-                Ok(dict.insert(acc, name, Value(path_item)))
-              }
-            }
-          }
-          _ -> Ok(acc)
-        }
-      })
-    }
-    _ -> Ok(dict.new())
-  }
-}
-
-/// Parse a content map (non-result version for use in Parameter).
-fn parse_content_map(
-  node: yay.Node,
-  index: LocationIndex,
-) -> Result(Dict(String, MediaType), Diagnostic) {
-  case yay.select_sugar(from: node, selector: "content") {
-    Ok(yay.NodeMap(entries)) ->
-      list.try_fold(entries, dict.new(), fn(acc, entry) {
-        let #(key_node, value_node) = entry
-        case key_node {
-          yay.NodeStr(media_type_name) -> {
-            use mt_schema <- result.try(
-              case yay.select_sugar(from: value_node, selector: "schema") {
-                Ok(schema_node) -> {
-                  use sr <- result.try(parser_schema.parse_schema_ref(
-                    schema_node,
-                    "content.schema",
-                    index,
-                  ))
-                  Ok(Some(sr))
-                }
-                _ -> Ok(None)
-              },
-            )
-            let mt_example =
-              parser_value.extract_optional(value_node, "example")
-            let mt_examples = parser_value.extract_map(value_node, "examples")
-            use mt_encoding <- result.try(parse_encoding_map(value_node, index))
-            Ok(dict.insert(
-              acc,
-              media_type_name,
-              MediaType(
-                schema: mt_schema,
-                example: mt_example,
-                examples: mt_examples,
-                encoding: mt_encoding,
-              ),
-            ))
-          }
-          _ -> Ok(acc)
-        }
-      })
-    _ -> Ok(dict.new())
-  }
+  use name, path_item <- parser_value.try_map_entries(node, "webhooks")
+  parse_ref_or(path_item, parse_path_item(_, "webhooks." <> name, index))
 }
 
 /// Parse encoding map from a media type node.
@@ -2993,35 +1993,13 @@ fn parse_encoding_map(
   node: yay.Node,
   index: LocationIndex,
 ) -> Result(Dict(String, Encoding), Diagnostic) {
-  case yay.select_sugar(from: node, selector: "encoding") {
-    Ok(yay.NodeMap(entries)) ->
-      list.try_fold(entries, dict.new(), fn(acc, entry) {
-        let #(key_node, value_node) = entry
-        case key_node {
-          yay.NodeStr(prop_name) -> {
-            let content_type =
-              parser_value.optional_string(value_node, "contentType")
-            use style <- result.try(
-              case parser_value.optional_string(value_node, "style") {
-                Some(s) -> {
-                  use parsed <- result.try(parse_parameter_style(s, index))
-                  Ok(Some(parsed))
-                }
-                None -> Ok(None)
-              },
-            )
-            let explode = parser_value.optional_bool(value_node, "explode")
-            Ok(dict.insert(
-              acc,
-              prop_name,
-              Encoding(content_type:, style:, explode:),
-            ))
-          }
-          _ -> Ok(acc)
-        }
-      })
-    _ -> Ok(dict.new())
-  }
+  use _property, encoding <- parser_value.try_map_entries(node, "encoding")
+  use style <- result.map(parse_optional_style(encoding, index))
+  Encoding(
+    content_type: parser_value.optional_string(encoding, "contentType"),
+    style:,
+    explode: parser_value.optional_bool(encoding, "explode"),
+  )
 }
 
 /// Parse headers map from a node.
@@ -3029,59 +2007,24 @@ fn parse_headers_map(
   node: yay.Node,
   index: LocationIndex,
 ) -> Result(Dict(String, Header), Diagnostic) {
-  case yay.select_sugar(from: node, selector: "headers") {
-    Ok(yay.NodeMap(entries)) ->
-      list.try_fold(entries, dict.new(), fn(acc, entry) {
-        let #(key_node, value_node) = entry
-        case key_node {
-          yay.NodeStr(header_name) -> {
-            let description =
-              parser_value.optional_string(value_node, "description")
-            let required =
-              parser_value.bool_default(value_node, "required", False)
-            use hdr_schema <- result.try(
-              case yay.select_sugar(from: value_node, selector: "schema") {
-                Ok(schema_node) -> {
-                  use sr <- result.try(parser_schema.parse_schema_ref(
-                    schema_node,
-                    "header." <> header_name <> ".schema",
-                    index,
-                  ))
-                  Ok(Some(sr))
-                }
-                _ -> Ok(None)
-              },
-            )
-            Ok(dict.insert(
-              acc,
-              header_name,
-              Header(description:, required:, schema: hdr_schema),
-            ))
-          }
-          _ -> Ok(acc)
-        }
-      })
-    _ -> Ok(dict.new())
-  }
+  use name, header <- parser_value.try_map_entries(node, "headers")
+  use schema <- result.map(parse_optional_schema(
+    header,
+    "header." <> name <> ".schema",
+    index,
+  ))
+  Header(
+    description: parser_value.optional_string(header, "description"),
+    required: parser_value.bool_default(header, "required", False),
+    schema:,
+  )
 }
 
 /// Parse links map from a node.
-fn parse_links_map(node: yay.Node) -> Result(Dict(String, Link), Diagnostic) {
-  case yay.select_sugar(from: node, selector: "links") {
-    Ok(yay.NodeMap(entries)) ->
-      list.try_fold(entries, dict.new(), fn(acc, entry) {
-        let #(key_node, value_node) = entry
-        case key_node {
-          yay.NodeStr(link_name) -> {
-            let operation_id =
-              parser_value.optional_string(value_node, "operationId")
-            let description =
-              parser_value.optional_string(value_node, "description")
-            Ok(dict.insert(acc, link_name, Link(operation_id:, description:)))
-          }
-          _ -> Ok(acc)
-        }
-      })
-    _ -> Ok(dict.new())
-  }
+fn parse_links_map(node: yay.Node) -> Dict(String, Link) {
+  use _name, link <- parser_value.map_entries(node, "links")
+  Link(
+    operation_id: parser_value.optional_string(link, "operationId"),
+    description: parser_value.optional_string(link, "description"),
+  )
 }

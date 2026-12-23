@@ -1,4 +1,5 @@
 import gleam/list
+import gleam/set
 import gleam/string
 import gleam/string_tree.{type StringTree}
 
@@ -76,5 +77,20 @@ fn doc_line(text: String) -> String {
   case string.trim_end(text) {
     "" -> "///"
     trimmed -> "/// " <> trimmed
+  }
+}
+
+/// The first string that appears twice.
+pub fn first_duplicate(strings: List(String)) -> Result(String, Nil) {
+  let outcome =
+    list.try_fold(strings, set.new(), fn(seen, string) {
+      case set.contains(seen, string) {
+        True -> Error(string)
+        False -> Ok(set.insert(seen, string))
+      }
+    })
+  case outcome {
+    Ok(_) -> Error(Nil)
+    Error(duplicate) -> Ok(duplicate)
   }
 }

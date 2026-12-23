@@ -4,22 +4,23 @@ import gleam/option.{None, Some}
 import gleam/string
 import gleeunit
 import gleeunit/should
+import oaspec
 import oaspec/internal/codegen/allof_merge
 import oaspec/internal/codegen/client as client_gen
 import oaspec/internal/codegen/client_request
 import oaspec/internal/codegen/client_response
 import oaspec/internal/codegen/decoders
 import oaspec/internal/codegen/encoders
-import oaspec/internal/codegen/ir_build
 import oaspec/internal/codegen/operation_ir
+import oaspec/internal/codegen/schema_utils
 import oaspec/internal/codegen/server as server_gen
 import oaspec/internal/codegen/server_request_decode
 import oaspec/internal/codegen/types as types_gen
 import oaspec/internal/openapi/hoist
-import oaspec/internal/openapi/parser
 import oaspec/internal/openapi/schema
 import oaspec/internal/util/content_type
 import oaspec/internal/util/naming
+import oaspec/internal/util/string_extra
 import oaspec/openapi
 import test_helpers
 
@@ -59,23 +60,73 @@ pub fn naming_capitalize_all_lower_test() {
 // client_response tests
 // ===================================================================
 
+/// The expression the client decodes a JSON response of this schema with.
+fn response_decode_expr(
+  schema_ref: openapi.SchemaRef,
+  op_id: String,
+) -> String {
+  let response =
+    openapi.Response(
+      description: None,
+      content: dict.from_list([
+        #(
+          "application/json",
+          openapi.MediaType(
+            schema: Some(schema_ref),
+            example: None,
+            examples: dict.new(),
+            encoding: dict.new(),
+          ),
+        ),
+      ]),
+      headers: dict.new(),
+      links: dict.new(),
+    )
+  let generated =
+    client_response.generate_response(
+      string_extra.new(),
+      op_id,
+      openapi.Status(200),
+      response,
+    )
+    |> string_extra.to_string
+  let assert Ok(#(_, after)) = string.split_once(generated, "case ")
+  let assert Ok(#(expr, _)) = string.split_once(after, " {\n")
+  expr
+}
+
+/// The decoder of the items of an array response.
+fn item_decoder(items: openapi.SchemaObject) -> String {
+  let array =
+    openapi.ArraySchema(
+      metadata: schema.default_metadata(),
+      items: openapi.Inline(items),
+      min_items: None,
+      max_items: None,
+      unique_items: False,
+    )
+  let assert "json.parse(text, dyn_decode.list(" <> rest =
+    response_decode_expr(openapi.Inline(array), "listItems")
+  string.drop_end(rest, 2)
+}
+
 pub fn client_response_inline_schema_to_decoder_string_test() {
-  client_response.inline_schema_to_decoder(test_helpers.string_schema())
+  item_decoder(test_helpers.string_schema())
   |> should.equal("dyn_decode.string")
 }
 
 pub fn client_response_inline_schema_to_decoder_int_test() {
-  client_response.inline_schema_to_decoder(test_helpers.int_schema())
+  item_decoder(test_helpers.int_schema())
   |> should.equal("dyn_decode.int")
 }
 
 pub fn client_response_inline_schema_to_decoder_float_test() {
-  client_response.inline_schema_to_decoder(test_helpers.float_schema())
+  item_decoder(test_helpers.float_schema())
   |> should.equal("dyn_decode.float")
 }
 
 pub fn client_response_inline_schema_to_decoder_bool_test() {
-  client_response.inline_schema_to_decoder(test_helpers.bool_schema())
+  item_decoder(test_helpers.bool_schema())
   |> should.equal("dyn_decode.bool")
 }
 
@@ -89,38 +140,26 @@ pub fn client_response_inline_schema_to_decoder_object_fallback_test() {
       min_properties: None,
       max_properties: None,
     )
-  client_response.inline_schema_to_decoder(obj)
+  item_decoder(obj)
   |> should.equal("dyn_decode.string")
 }
 
 pub fn client_response_get_response_decode_expr_reference_test() {
   let schema_ref =
     openapi.Reference(ref: "#/components/schemas/User", name: "User")
-  client_response.get_response_decode_expr(
-    schema_ref,
-    "getUser",
-    openapi.Status(200),
-  )
+  response_decode_expr(schema_ref, "getUser")
   |> should.equal("decode.decode_user(text)")
 }
 
 pub fn client_response_get_response_decode_expr_inline_string_test() {
   let schema_ref = openapi.Inline(test_helpers.string_schema())
-  client_response.get_response_decode_expr(
-    schema_ref,
-    "getUser",
-    openapi.Status(200),
-  )
+  response_decode_expr(schema_ref, "getUser")
   |> should.equal("json.parse(text, dyn_decode.string)")
 }
 
 pub fn client_response_get_response_decode_expr_inline_int_test() {
   let schema_ref = openapi.Inline(test_helpers.int_schema())
-  client_response.get_response_decode_expr(
-    schema_ref,
-    "getUser",
-    openapi.Status(200),
-  )
+  response_decode_expr(schema_ref, "getUser")
   |> should.equal("json.parse(text, dyn_decode.int)")
 }
 
@@ -133,11 +172,7 @@ pub fn client_response_get_response_decode_expr_array_ref_test() {
       max_items: None,
       unique_items: False,
     ))
-  client_response.get_response_decode_expr(
-    schema_ref,
-    "listPets",
-    openapi.Status(200),
-  )
+  response_decode_expr(schema_ref, "listPets")
   |> should.equal("json.parse(text, dyn_decode.list(decode.pet_decoder()))")
 }
 
@@ -150,11 +185,7 @@ pub fn client_response_get_response_decode_expr_array_inline_test() {
       max_items: None,
       unique_items: False,
     ))
-  client_response.get_response_decode_expr(
-    schema_ref,
-    "getNumbers",
-    openapi.Status(200),
-  )
+  response_decode_expr(schema_ref, "getNumbers")
   // The list combinator lives on `gleam/dynamic/decode` (imported as
   // `dyn_decode` in client.gleam); the local `decode` module is the
   // generated per-spec one and has no `list/2`.
@@ -215,23 +246,23 @@ pub fn server_request_decode_body_field_kind_needs_float_false_test() {
 
 pub fn server_request_decode_body_field_kind_inline_test() {
   let ctx = test_helpers.make_minimal_ctx()
-  server_request_decode.body_field_kind(
-    openapi.Inline(test_helpers.string_schema()),
+  server_request_decode.schema_ref_body_field_kind(
+    Some(openapi.Inline(test_helpers.string_schema())),
     ctx,
   )
   |> should.equal(server_request_decode.BodyFieldString)
-  server_request_decode.body_field_kind(
-    openapi.Inline(test_helpers.int_schema()),
+  server_request_decode.schema_ref_body_field_kind(
+    Some(openapi.Inline(test_helpers.int_schema())),
     ctx,
   )
   |> should.equal(server_request_decode.BodyFieldInt)
-  server_request_decode.body_field_kind(
-    openapi.Inline(test_helpers.float_schema()),
+  server_request_decode.schema_ref_body_field_kind(
+    Some(openapi.Inline(test_helpers.float_schema())),
     ctx,
   )
   |> should.equal(server_request_decode.BodyFieldFloat)
-  server_request_decode.body_field_kind(
-    openapi.Inline(test_helpers.bool_schema()),
+  server_request_decode.schema_ref_body_field_kind(
+    Some(openapi.Inline(test_helpers.bool_schema())),
     ctx,
   )
   |> should.equal(server_request_decode.BodyFieldBool)
@@ -247,7 +278,7 @@ pub fn server_request_decode_body_field_kind_array_test() {
       max_items: None,
       unique_items: False,
     ))
-  server_request_decode.body_field_kind(arr, ctx)
+  server_request_decode.schema_ref_body_field_kind(Some(arr), ctx)
   |> should.equal(server_request_decode.BodyFieldIntArray)
 }
 
@@ -330,95 +361,60 @@ pub fn server_request_decode_param_parse_expr_float_test() {
   |> should.equal("float.parse(price_val)")
 }
 
-// Issue #263: required query / header / cookie value expressions must
-// never embed `let assert`. The router opens an enclosing `case` for
-// the lookup and the int/float parse, so these helpers only return the
-// already-bound variable name (or a plain non-failing transform).
+// Issue #263: reading a required query / header / cookie value must never
+// embed `let assert`. The router opens an enclosing `case` for the lookup
+// and for a value that has to parse, so the value itself is the variable
+// that case binds (or a plain non-failing transform).
 
-pub fn server_request_decode_query_required_expr_int_returns_bound_var_test() {
-  let ctx = test_helpers.make_minimal_ctx()
-  let param = test_helpers.simple_param("page", True, test_helpers.int_schema())
-  let expr = server_request_decode.query_required_expr("page_raw", param, ctx)
-  expr |> should.equal("page_raw_parsed")
-  string.contains(expr, "let assert") |> should.be_false()
+fn required_param(
+  raw: String,
+  location: openapi.ParameterIn,
+  schema_obj: openapi.SchemaObject,
+) -> server_request_decode.RequiredParam {
+  let param =
+    openapi.Parameter(
+      ..test_helpers.simple_param("p", True, schema_obj),
+      in_: location,
+    )
+  server_request_decode.required_param(
+    raw,
+    param,
+    test_helpers.make_minimal_ctx(),
+  )
 }
 
-pub fn server_request_decode_query_required_expr_float_returns_bound_var_test() {
-  let ctx = test_helpers.make_minimal_ctx()
-  let param =
-    test_helpers.simple_param("ratio", True, test_helpers.float_schema())
-  let expr = server_request_decode.query_required_expr("ratio_raw", param, ctx)
-  expr |> should.equal("ratio_raw_parsed")
-  string.contains(expr, "let assert") |> should.be_false()
+pub fn server_request_decode_required_int_is_checked_test() {
+  use location <- list.each([
+    openapi.InQuery, openapi.InHeader, openapi.InCookie,
+  ])
+  required_param("page_raw", location, test_helpers.int_schema())
+  |> should.equal(server_request_decode.Checked(
+    expr: "int.parse(page_raw)",
+    binding: "page_raw_parsed",
+  ))
 }
 
-pub fn server_request_decode_query_required_expr_string_returns_bound_var_test() {
-  let ctx = test_helpers.make_minimal_ctx()
-  let param =
-    test_helpers.simple_param("name", True, test_helpers.string_schema())
-  let expr = server_request_decode.query_required_expr("name_raw", param, ctx)
-  expr |> should.equal("name_raw")
-  string.contains(expr, "let assert") |> should.be_false()
+pub fn server_request_decode_required_float_is_checked_test() {
+  required_param("ratio_raw", openapi.InQuery, test_helpers.float_schema())
+  |> should.equal(server_request_decode.Checked(
+    expr: "float.parse(ratio_raw)",
+    binding: "ratio_raw_parsed",
+  ))
 }
 
-pub fn server_request_decode_query_required_expr_bool_has_no_let_assert_test() {
-  let ctx = test_helpers.make_minimal_ctx()
-  let param =
-    test_helpers.simple_param("active", True, test_helpers.bool_schema())
-  let expr = server_request_decode.query_required_expr("active_raw", param, ctx)
+pub fn server_request_decode_required_string_is_the_raw_value_test() {
+  use location <- list.each([
+    openapi.InQuery, openapi.InHeader, openapi.InCookie,
+  ])
+  required_param("name_raw", location, test_helpers.string_schema())
+  |> should.equal(server_request_decode.Plain("name_raw"))
+}
+
+pub fn server_request_decode_required_bool_has_no_let_assert_test() {
+  let assert server_request_decode.Plain(expr) =
+    required_param("active_raw", openapi.InQuery, test_helpers.bool_schema())
   string.contains(expr, "let assert") |> should.be_false()
   string.contains(expr, "active_raw") |> should.be_true()
-}
-
-pub fn server_request_decode_header_required_expr_int_returns_bound_var_test() {
-  let param =
-    test_helpers.simple_param("X-Limit", True, test_helpers.int_schema())
-  let expr =
-    server_request_decode.header_required_expr(
-      "x_limit_raw",
-      param,
-      test_helpers.make_minimal_ctx(),
-    )
-  expr |> should.equal("x_limit_raw_parsed")
-  string.contains(expr, "let assert") |> should.be_false()
-}
-
-pub fn server_request_decode_header_required_expr_string_has_no_let_assert_test() {
-  let param =
-    test_helpers.simple_param("X-Trace", True, test_helpers.string_schema())
-  let expr =
-    server_request_decode.header_required_expr(
-      "x_trace_raw",
-      param,
-      test_helpers.make_minimal_ctx(),
-    )
-  expr |> should.equal("x_trace_raw")
-}
-
-pub fn server_request_decode_cookie_required_expr_string_returns_bound_var_test() {
-  let param =
-    test_helpers.simple_param("session", True, test_helpers.string_schema())
-  let expr =
-    server_request_decode.cookie_required_expr(
-      "session_raw",
-      param,
-      test_helpers.make_minimal_ctx(),
-    )
-  expr |> should.equal("session_raw")
-  string.contains(expr, "let assert") |> should.be_false()
-}
-
-pub fn server_request_decode_cookie_required_expr_int_returns_bound_var_test() {
-  let param =
-    test_helpers.simple_param("page_size", True, test_helpers.int_schema())
-  let expr =
-    server_request_decode.cookie_required_expr(
-      "page_size_raw",
-      param,
-      test_helpers.make_minimal_ctx(),
-    )
-  expr |> should.equal("page_size_raw_parsed")
-  string.contains(expr, "let assert") |> should.be_false()
 }
 
 pub fn server_request_decode_request_body_uses_form_urlencoded_test() {
@@ -490,6 +486,34 @@ pub fn server_request_decode_request_body_not_form_test() {
 // client_request tests
 // ===================================================================
 
+/// The type of the `body` argument of the client function.
+fn body_type(body, op_id) -> String {
+  let operation =
+    openapi.Operation(
+      operation_id: Some(op_id),
+      summary: None,
+      description: None,
+      tags: [],
+      parameters: [],
+      request_body: Some(openapi.Value(body)),
+      responses: dict.new(),
+      deprecated: False,
+      security: None,
+      callbacks: dict.new(),
+      servers: [],
+      external_docs: None,
+    )
+  let signature =
+    client_request.build_param_list(
+      [],
+      operation,
+      op_id,
+      test_helpers.make_minimal_ctx(),
+    )
+  let assert Ok(#(_, gleam_type)) = string.split_once(signature, "body body: ")
+  gleam_type
+}
+
 pub fn client_request_get_body_type_reference_test() {
   let rb =
     openapi.RequestBody(
@@ -510,7 +534,7 @@ pub fn client_request_get_body_type_reference_test() {
       ]),
       required: True,
     )
-  client_request.get_body_type(rb, "createPet")
+  body_type(rb, "createPet")
   |> should.equal("types.Pet")
 }
 
@@ -531,7 +555,7 @@ pub fn client_request_get_body_type_inline_string_test() {
       ]),
       required: True,
     )
-  client_request.get_body_type(rb, "createMessage")
+  body_type(rb, "createMessage")
   |> should.equal("String")
 }
 
@@ -552,7 +576,7 @@ pub fn client_request_get_body_type_inline_int_test() {
       ]),
       required: True,
     )
-  client_request.get_body_type(rb, "setCount")
+  body_type(rb, "setCount")
   |> should.equal("Int")
 }
 
@@ -573,14 +597,14 @@ pub fn client_request_get_body_type_multi_content_test() {
       ]),
       required: True,
     )
-  client_request.get_body_type(rb, "createItem")
+  body_type(rb, "createItem")
   |> should.equal("String")
 }
 
 pub fn client_request_get_body_type_empty_content_test() {
   let rb =
     openapi.RequestBody(description: None, content: dict.new(), required: True)
-  client_request.get_body_type(rb, "noContent")
+  body_type(rb, "noContent")
   |> should.equal("String")
 }
 
@@ -610,11 +634,21 @@ pub fn client_request_get_body_type_inline_object_test() {
       ]),
       required: True,
     )
-  client_request.get_body_type(rb, "createItem")
+  body_type(rb, "createItem")
   |> should.equal("types.CreateItemRequestBody")
 }
 
-pub fn client_request_is_exploded_array_param_default_test() {
+/// What the client emits for an array query parameter `p`.
+fn query_entries(param, ctx) -> option.Option(String) {
+  client_request.generate_array_query_param(
+    string_extra.new(),
+    client_request.NamedParam(param:, name: "p"),
+    ctx,
+  )
+  |> option.map(string_extra.to_string)
+}
+
+pub fn client_request_array_query_param_default_test() {
   let ctx = test_helpers.make_minimal_ctx()
   let arr =
     openapi.ArraySchema(
@@ -635,11 +669,13 @@ pub fn client_request_is_exploded_array_param_default_test() {
       False,
     )
   // Default: form style + explode=true
-  client_request.is_exploded_array_param(param, ctx)
-  |> should.be_true()
+  query_entries(param, ctx)
+  |> should.equal(Some(
+    "  let query = list.fold(p, query, fn(acc, item) {\n    [#(\"tags\", fn(x) { x }(item)), ..acc]\n  })\n",
+  ))
 }
 
-pub fn client_request_is_exploded_array_param_explicit_false_test() {
+pub fn client_request_array_query_param_explicit_false_test() {
   let ctx = test_helpers.make_minimal_ctx()
   let arr =
     openapi.ArraySchema(
@@ -659,16 +695,16 @@ pub fn client_request_is_exploded_array_param_explicit_false_test() {
       Some(False),
       False,
     )
-  client_request.is_exploded_array_param(param, ctx)
-  |> should.be_false()
+  query_entries(param, ctx)
+  |> should.equal(None)
 }
 
-pub fn client_request_is_exploded_array_param_non_array_test() {
+pub fn client_request_array_query_param_non_array_test() {
   let ctx = test_helpers.make_minimal_ctx()
   let param =
     test_helpers.simple_param("name", True, test_helpers.string_schema())
-  client_request.is_exploded_array_param(param, ctx)
-  |> should.be_false()
+  query_entries(param, ctx)
+  |> should.equal(None)
 }
 
 pub fn client_request_is_deep_object_param_object_test() {
@@ -704,82 +740,89 @@ pub fn client_request_is_deep_object_param_string_test() {
   |> should.be_false()
 }
 
-pub fn client_request_multipart_field_is_binary_true_test() {
-  let ctx = test_helpers.make_minimal_ctx()
-  let binary_schema =
-    openapi.StringSchema(
-      metadata: schema.default_metadata(),
-      format: Some("binary"),
-      enum_values: [],
-      min_length: None,
-      max_length: None,
-      pattern: None,
+pub fn client_request_multipart_part_headers_test() {
+  let part = fn(schema_obj) {
+    let properties = dict.from_list([#("file", openapi.Inline(schema_obj))])
+    let body_schema =
+      openapi.ObjectSchema(
+        metadata: schema.default_metadata(),
+        properties:,
+        required: ["file"],
+        additional_properties: openapi.Unspecified,
+        min_properties: None,
+        max_properties: None,
+      )
+    let body =
+      openapi.RequestBody(
+        description: None,
+        content: dict.from_list([
+          #(
+            "multipart/form-data",
+            openapi.MediaType(
+              schema: Some(openapi.Inline(body_schema)),
+              example: None,
+              examples: dict.new(),
+              encoding: dict.new(),
+            ),
+          ),
+        ]),
+        required: True,
+      )
+    client_request.generate_multipart_body(
+      string_extra.new(),
+      body,
+      "upload",
+      test_helpers.make_minimal_ctx(),
     )
-  client_request.multipart_field_is_binary(openapi.Inline(binary_schema), ctx)
+    |> string_extra.to_string
+  }
+  let is_binary = fn(schema_obj) {
+    string.contains(part(schema_obj), "Content-Type: application/octet-stream")
+  }
+  let assert openapi.StringSchema(..) as text = test_helpers.string_schema()
+  is_binary(openapi.StringSchema(..text, format: Some("binary")))
   |> should.be_true()
-}
-
-pub fn client_request_multipart_field_is_binary_false_test() {
-  let ctx = test_helpers.make_minimal_ctx()
-  client_request.multipart_field_is_binary(
-    openapi.Inline(test_helpers.string_schema()),
-    ctx,
-  )
-  |> should.be_false()
+  is_binary(text) |> should.be_false()
 }
 
 // ===================================================================
-// ir_build tests
+// schema_utils tests
 // ===================================================================
 
-pub fn ir_build_sorted_entries_empty_test() {
-  ir_build.sorted_entries(dict.new())
+pub fn schema_utils_sorted_entries_empty_test() {
+  schema_utils.sorted_entries(dict.new())
   |> should.equal([])
 }
 
-pub fn ir_build_sorted_entries_ordering_test() {
+pub fn schema_utils_sorted_entries_ordering_test() {
   let entries = dict.from_list([#("cherry", 3), #("apple", 1), #("banana", 2)])
-  ir_build.sorted_entries(entries)
+  schema_utils.sorted_entries(entries)
   |> should.equal([#("apple", 1), #("banana", 2), #("cherry", 3)])
 }
 
-pub fn ir_build_sorted_entries_single_test() {
+pub fn schema_utils_sorted_entries_single_test() {
   let entries = dict.from_list([#("only", 42)])
-  ir_build.sorted_entries(entries)
+  schema_utils.sorted_entries(entries)
   |> should.equal([#("only", 42)])
-}
-
-pub fn ir_build_is_internal_schema_true_test() {
-  let meta = openapi.SchemaMetadata(..schema.default_metadata(), internal: True)
-  let string_schema =
-    openapi.StringSchema(
-      metadata: meta,
-      format: None,
-      enum_values: [],
-      min_length: None,
-      max_length: None,
-      pattern: None,
-    )
-  ir_build.is_internal_schema(openapi.Inline(string_schema))
-  |> should.be_true()
-}
-
-pub fn ir_build_is_internal_schema_false_test() {
-  ir_build.is_internal_schema(openapi.Inline(test_helpers.string_schema()))
-  |> should.be_false()
-}
-
-pub fn ir_build_is_internal_schema_reference_test() {
-  ir_build.is_internal_schema(openapi.Reference(
-    ref: "#/components/schemas/User",
-    name: "User",
-  ))
-  |> should.be_false()
 }
 
 // ===================================================================
 // allof_merge tests
 // ===================================================================
+
+type Merged {
+  Merged(
+    properties: dict.Dict(String, openapi.SchemaRef),
+    required: List(String),
+    additional_properties: openapi.AdditionalProperties,
+  )
+}
+
+fn merge(schemas, ctx) -> Merged {
+  let allof_merge.Merged(properties:, required:, additional_properties:, ..) =
+    allof_merge.merge(schema.default_metadata(), schemas, ctx)
+  Merged(properties:, required:, additional_properties:)
+}
 
 pub fn allof_merge_single_object_test() {
   let ctx = test_helpers.make_minimal_ctx()
@@ -795,7 +838,7 @@ pub fn allof_merge_single_object_test() {
       min_properties: None,
       max_properties: None,
     )
-  let result = allof_merge.merge_allof_schemas([openapi.Inline(obj)], ctx)
+  let result = merge([openapi.Inline(obj)], ctx)
   dict.size(result.properties) |> should.equal(2)
   result.required |> should.equal(["name"])
   result.additional_properties |> should.equal(openapi.Forbidden)
@@ -825,11 +868,7 @@ pub fn allof_merge_two_objects_test() {
       min_properties: None,
       max_properties: None,
     )
-  let result =
-    allof_merge.merge_allof_schemas(
-      [openapi.Inline(obj1), openapi.Inline(obj2)],
-      ctx,
-    )
+  let result = merge([openapi.Inline(obj1), openapi.Inline(obj2)], ctx)
   dict.size(result.properties) |> should.equal(2)
   list.contains(result.required, "name") |> should.be_true()
   list.contains(result.required, "age") |> should.be_true()
@@ -837,11 +876,7 @@ pub fn allof_merge_two_objects_test() {
 
 pub fn allof_merge_non_object_value_field_test() {
   let ctx = test_helpers.make_minimal_ctx()
-  let result =
-    allof_merge.merge_allof_schemas(
-      [openapi.Inline(test_helpers.string_schema())],
-      ctx,
-    )
+  let result = merge([openapi.Inline(test_helpers.string_schema())], ctx)
   dict.has_key(result.properties, "value") |> should.be_true()
 }
 
@@ -867,11 +902,7 @@ pub fn allof_merge_additional_properties_typed_wins_test() {
       min_properties: None,
       max_properties: None,
     )
-  let result =
-    allof_merge.merge_allof_schemas(
-      [openapi.Inline(obj1), openapi.Inline(obj2)],
-      ctx,
-    )
+  let result = merge([openapi.Inline(obj1), openapi.Inline(obj2)], ctx)
   // Typed should take precedence over Untyped
   case result.additional_properties {
     openapi.Typed(_) -> True
@@ -882,7 +913,7 @@ pub fn allof_merge_additional_properties_typed_wins_test() {
 
 pub fn allof_merge_empty_schemas_test() {
   let ctx = test_helpers.make_minimal_ctx()
-  let result = allof_merge.merge_allof_schemas([], ctx)
+  let result = merge([], ctx)
   dict.size(result.properties) |> should.equal(0)
   result.required |> should.equal([])
 }
@@ -917,7 +948,7 @@ pub fn decoders_empty_spec_encode_file_has_header_test() {
 
 pub fn decoders_single_object_schema_test() {
   let assert Ok(test_spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -946,7 +977,7 @@ components:
 
 pub fn decoders_single_object_encoder_test() {
   let assert Ok(test_spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -978,7 +1009,7 @@ components:
 
 pub fn router_imports_decode_when_request_body_without_json_response_test() {
   let assert Ok(test_spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1018,7 +1049,7 @@ pub fn router_deep_object_includes_additional_properties_field_test() {
   // additional-properties collection path we have to opt in explicitly with
   // `additionalProperties: true`.
   let assert Ok(test_spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1134,7 +1165,7 @@ components:
         status:
           type: integer
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = test_helpers.make_ctx_from_spec(spec)
   // Should generate client code without validation errors
@@ -1173,7 +1204,7 @@ components:
         status:
           type: integer
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = test_helpers.make_ctx_from_spec(spec)
   let files = client_gen.generate(ctx)
@@ -1210,7 +1241,7 @@ paths:
             text/plain:
               schema: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = test_helpers.make_ctx_from_spec(spec)
   let files = client_gen.generate(ctx)
@@ -1237,7 +1268,7 @@ paths:
 /// `None` — emitting `"<key>": null` is schema-invalid per OpenAPI 3.0/3.1.
 pub fn encoders_optional_non_nullable_field_is_omitted_on_none_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1305,7 +1336,7 @@ components:
 /// bare encoder for a field whose Gleam type was already `Option(T)`.
 pub fn encoders_required_ref_to_nullable_uses_json_nullable_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1352,7 +1383,7 @@ components:
 /// referenced schema is nullable).
 pub fn encoders_optional_ref_to_nullable_uses_json_nullable_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1397,7 +1428,7 @@ components:
 /// generated Gleam type for a nullable field).
 pub fn decoders_ref_to_nullable_uses_decode_optional_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1435,7 +1466,7 @@ components:
 /// match returning Option(<EnumType>) — not a raw String.
 pub fn server_optional_enum_query_param_emits_inline_match_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1505,7 +1536,7 @@ components:
 /// `_ -> 400`) so unknown values fall through to a Bad Request.
 pub fn server_required_enum_query_param_emits_result_scaffold_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1581,7 +1612,7 @@ components:
 /// the modern shape and does not contain the legacy semicolon form.
 pub fn server_typed_additional_properties_encoder_has_no_semicolons_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1637,7 +1668,7 @@ components:
 /// place of the Typed branch's `json.<scalar>`).
 pub fn server_untyped_additional_properties_encoder_has_no_semicolons_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1689,7 +1720,7 @@ components:
 /// the field as `Option(...)`; this asserts the types module agrees.
 pub fn types_optional_nullable_ref_field_is_wrapped_in_option_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1745,7 +1776,7 @@ components:
 /// (`enum_match_*_expr`) is used for `in: header` parameters.
 pub fn server_enum_ref_header_param_imports_types_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1791,7 +1822,7 @@ components:
 /// `import <pkg>/types` line in router.gleam.
 pub fn server_enum_ref_cookie_param_imports_types_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1840,7 +1871,7 @@ components:
 /// shape rather than plain `Bad Request` / `Not Found` text.
 pub fn server_error_paths_emit_problem_json_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1907,7 +1938,7 @@ paths:
 /// the chain so the inner decoder is never invoked at runtime.
 pub fn decoders_unknown_discriminator_short_circuits_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -1978,7 +2009,7 @@ components:
 /// the handler's payload in `BytesBody(data)`.
 pub fn server_octet_stream_response_emits_bytes_body_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -2046,7 +2077,7 @@ paths:
 /// guards against accidentally collapsing every body into BytesBody.
 pub fn server_json_response_uses_text_body_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -2106,7 +2137,7 @@ paths:
 /// the import-analysis pass).
 pub fn server_response_headers_reach_router_dispatch_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -2195,7 +2226,7 @@ paths:
 /// from the headers struct alone (no implicit content-type tuple).
 pub fn server_empty_response_with_headers_dispatches_via_headers_arg_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -2252,7 +2283,7 @@ paths:
 /// forcing handlers to invent a placeholder String.
 pub fn server_empty_response_emits_empty_body_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -2301,7 +2332,7 @@ paths:
 /// wire value matches and discards it.
 pub fn types_constant_property_is_elided_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -2340,7 +2371,7 @@ components:
 
 pub fn encoders_constant_property_emits_literal_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -2381,7 +2412,7 @@ components:
 
 pub fn decoders_constant_property_validates_and_discards_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:
@@ -2436,7 +2467,7 @@ components:
 /// stays as `Option(<Kind>)` and the `*Kind` enum is still emitted.
 pub fn types_optional_single_value_enum_is_kept_test() {
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: '3.0.3'
 info:

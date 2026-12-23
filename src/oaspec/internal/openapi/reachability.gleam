@@ -12,8 +12,7 @@
 //// operations (and from webhooks, which the include filter never
 //// touches) and keeps only those entries in `components.schemas`. It
 //// is intended to run after `hoist.hoist` (so synthetic schemas
-//// hoisting introduces are considered) and before `dedup.dedup` (so
-//// dedup operates on the smaller surviving set).
+//// hoisting introduces are considered).
 ////
 //// The walker recurses through every schema reference path the
 //// codebase models — `properties`, `items`, `additionalProperties`,
@@ -21,24 +20,21 @@
 //// which name component schemas by string and would otherwise be
 //// invisible to a structural walk.
 
+import gleam/bool
 import gleam/dict.{type Dict}
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/set.{type Set}
+import oaspec/internal/openapi/operations
 import oaspec/internal/openapi/schema
 import oaspec/openapi.{
-  type Callback, type Discriminator, type MediaType, type OpenApiSpec,
-  type Operation, type Parameter, type PathItem, type RefOr, type Resolved,
-  type Response, type SchemaObject, type SchemaRef, AllOfSchema, AnyOfSchema,
-  ArraySchema, Callback, Components, Forbidden, Inline, ObjectSchema,
-  OneOfSchema, OpenApiSpec, ParameterContent, ParameterSchema, Ref, Reference,
-  Typed, Unspecified, Untyped, Value,
+  type Discriminator, type MediaType, type OpenApiSpec, type Operation,
+  type Parameter, type PathItem, type RefOr, type Resolved, type Response,
+  type SchemaObject, type SchemaRef, AllOfSchema, AnyOfSchema, ArraySchema,
+  BooleanSchema, Components, Forbidden, Inline, IntegerSchema, NumberSchema,
+  ObjectSchema, OneOfSchema, OpenApiSpec, ParameterContent, ParameterSchema, Ref,
+  Reference, StringSchema, Typed, Unspecified, Untyped, Value,
 }
-
-/// Set of reachable component schema names. Implemented as `Dict(_, Nil)`
-/// because Gleam's stdlib does not ship a Set; only `dict.has_key` and
-/// `dict.insert` are needed.
-type Reached =
-  Dict(String, Nil)
 
 /// Prune unreachable component schemas from a Resolved spec.
 ///
@@ -49,115 +45,87 @@ pub fn prune(spec: OpenApiSpec(Resolved)) -> OpenApiSpec(Resolved) {
   case spec.components {
     None -> spec
     Some(components) -> {
-      let seeds = collect_seed_refs(spec)
-      let reached = walk(seeds, dict.new(), components.schemas)
-      let pruned_schemas =
-        components.schemas
-        |> dict.to_list
-        |> list.filter(fn(entry) { dict.has_key(reached, entry.0) })
-        |> dict.from_list
-      OpenApiSpec(
-        ..spec,
-        components: Some(Components(..components, schemas: pruned_schemas)),
-      )
+      let reached = walk(collect_seed_refs(spec), set.new(), components.schemas)
+      let schemas =
+        dict.filter(components.schemas, fn(name, _schema) {
+          set.contains(reached, name)
+        })
+      OpenApiSpec(..spec, components: Some(Components(..components, schemas:)))
     }
   }
 }
 
 /// Gather every SchemaRef syntactically reachable from operations and
 /// webhooks. Order does not matter — `walk/3` deduplicates via the
-/// `Reached` set.
+/// reached set.
 fn collect_seed_refs(spec: OpenApiSpec(Resolved)) -> List(SchemaRef) {
-  let path_refs =
-    dict.values(spec.paths)
-    |> list.flat_map(refs_from_path_ref)
-  let webhook_refs =
-    dict.values(spec.webhooks)
-    |> list.flat_map(refs_from_path_ref)
-  list.flatten([path_refs, webhook_refs])
+  list.append(
+    refs_from_values(spec.paths, refs_from_path_item),
+    refs_from_values(spec.webhooks, refs_from_path_item),
+  )
 }
 
-fn refs_from_path_ref(path_ref: RefOr(PathItem(Resolved))) -> List(SchemaRef) {
-  case path_ref {
-    Value(item) -> refs_from_path_item(item)
+fn refs_from_values(
+  entries: Dict(key, RefOr(a)),
+  collect: fn(a) -> List(SchemaRef),
+) -> List(SchemaRef) {
+  list.flat_map(dict.values(entries), refs_from_ref_or(_, collect))
+}
+
+fn refs_from_ref_or(
+  ref_or: RefOr(a),
+  collect: fn(a) -> List(SchemaRef),
+) -> List(SchemaRef) {
+  case ref_or {
+    Value(value) -> collect(value)
     Ref(_) -> []
   }
 }
 
 fn refs_from_path_item(item: PathItem(Resolved)) -> List(SchemaRef) {
-  let path_param_refs = list.flat_map(item.parameters, refs_from_parameter_ref)
-  let op_refs =
-    [
-      item.get,
-      item.post,
-      item.put,
-      item.delete,
-      item.patch,
-      item.head,
-      item.options,
-      item.trace,
-    ]
-    |> list.filter_map(option.to_result(_, Nil))
-    |> list.flat_map(refs_from_operation)
-  list.flatten([path_param_refs, op_refs])
+  let operation_refs =
+    operations.path_item_operations(item)
+    |> list.flat_map(fn(entry) { refs_from_operation(entry.1) })
+  list.append(refs_from_parameters(item.parameters), operation_refs)
 }
 
-fn refs_from_operation(op: Operation(Resolved)) -> List(SchemaRef) {
-  let parameter_refs = list.flat_map(op.parameters, refs_from_parameter_ref)
-  let body_refs = case op.request_body {
-    Some(Value(rb)) -> refs_from_media_dict(rb.content)
-    Some(Ref(_)) -> []
+fn refs_from_operation(operation: Operation(Resolved)) -> List(SchemaRef) {
+  let body_refs = case operation.request_body {
+    Some(body) ->
+      refs_from_ref_or(body, fn(body) { refs_from_content(body.content) })
     None -> []
   }
-  let response_refs =
-    dict.values(op.responses)
-    |> list.flat_map(fn(rr) {
-      case rr {
-        Value(r) -> refs_from_response(r)
-        Ref(_) -> []
-      }
-    })
-  let callback_refs =
-    dict.values(op.callbacks)
-    |> list.flat_map(refs_from_callback_ref)
-  list.flatten([parameter_refs, body_refs, response_refs, callback_refs])
+  list.flatten([
+    refs_from_parameters(operation.parameters),
+    body_refs,
+    refs_from_values(operation.responses, refs_from_response),
+    refs_from_values(operation.callbacks, fn(callback) {
+      refs_from_values(callback.entries, refs_from_path_item)
+    }),
+  ])
 }
 
-fn refs_from_callback_ref(
-  cb_ref: RefOr(Callback(Resolved)),
+fn refs_from_parameters(
+  parameters: List(RefOr(Parameter(Resolved))),
 ) -> List(SchemaRef) {
-  case cb_ref {
-    Value(Callback(entries:)) ->
-      dict.values(entries)
-      |> list.flat_map(refs_from_path_ref)
-    Ref(_) -> []
+  use ref_or <- list.flat_map(parameters)
+  use parameter <- refs_from_ref_or(ref_or)
+  case parameter.payload {
+    ParameterSchema(schema_ref) -> [schema_ref]
+    ParameterContent(content) -> refs_from_content(content)
   }
 }
 
-fn refs_from_parameter_ref(
-  pref: RefOr(Parameter(Resolved)),
-) -> List(SchemaRef) {
-  case pref {
-    Value(p) ->
-      case p.payload {
-        ParameterSchema(s) -> [s]
-        ParameterContent(content) -> refs_from_media_dict(content)
-      }
-    Ref(_) -> []
-  }
-}
-
-fn refs_from_response(r: Response(Resolved)) -> List(SchemaRef) {
-  let content_refs = refs_from_media_dict(r.content)
+fn refs_from_response(response: Response(Resolved)) -> List(SchemaRef) {
   let header_refs =
-    dict.values(r.headers)
-    |> list.filter_map(fn(h) { option.to_result(h.schema, Nil) })
-  list.flatten([content_refs, header_refs])
+    dict.values(response.headers)
+    |> list.filter_map(fn(header) { option.to_result(header.schema, Nil) })
+  list.append(refs_from_content(response.content), header_refs)
 }
 
-fn refs_from_media_dict(content: Dict(String, MediaType)) -> List(SchemaRef) {
+fn refs_from_content(content: Dict(String, MediaType)) -> List(SchemaRef) {
   dict.values(content)
-  |> list.filter_map(fn(mt) { option.to_result(mt.schema, Nil) })
+  |> list.filter_map(fn(media_type) { option.to_result(media_type.schema, Nil) })
 }
 
 /// BFS walk: pop refs from the worklist, mark each named component
@@ -165,35 +133,31 @@ fn refs_from_media_dict(content: Dict(String, MediaType)) -> List(SchemaRef) {
 /// infinite recursion via the `reached` set.
 fn walk(
   worklist: List(SchemaRef),
-  reached: Reached,
+  reached: Set(String),
   schemas: Dict(String, SchemaRef),
-) -> Reached {
+) -> Set(String) {
   case worklist {
     [] -> reached
-    [ref, ..rest] ->
-      case ref {
-        Reference(_, name) ->
-          case dict.has_key(reached, name) {
-            True -> walk(rest, reached, schemas)
-            False -> {
-              let reached = dict.insert(reached, name, Nil)
-              case dict.get(schemas, name) {
-                Ok(target) -> walk([target, ..rest], reached, schemas)
-                // The reference names a schema not present in
-                // `components.schemas`. resolve.gleam normally fails
-                // earlier on dangling refs, but discriminator mappings
-                // can also produce names that point at synthetic
-                // hoisted entries; keep the worklist moving without
-                // surfacing a fake error here.
-                Error(Nil) -> walk(rest, reached, schemas)
-              }
-            }
-          }
-        Inline(obj) -> {
-          let children = refs_from_schema_object(obj)
-          walk(list.append(children, rest), reached, schemas)
-        }
+    [Inline(schema_obj), ..rest] ->
+      refs_from_schema_object(schema_obj)
+      |> list.append(rest)
+      |> walk(reached, schemas)
+    [Reference(name:, ..), ..rest] -> {
+      use <- bool.lazy_guard(set.contains(reached, name), fn() {
+        walk(rest, reached, schemas)
+      })
+      let reached = set.insert(reached, name)
+      case dict.get(schemas, name) {
+        Ok(target) -> walk([target, ..rest], reached, schemas)
+        // The reference names a schema not present in
+        // `components.schemas`. resolve.gleam normally fails
+        // earlier on dangling refs, but discriminator mappings
+        // can also produce names that point at synthetic
+        // hoisted entries; keep the worklist moving without
+        // surfacing a fake error here.
+        Error(Nil) -> walk(rest, reached, schemas)
       }
+    }
   }
 }
 
@@ -203,20 +167,21 @@ fn walk(
 fn refs_from_schema_object(schema: SchemaObject) -> List(SchemaRef) {
   case schema {
     ObjectSchema(properties:, additional_properties:, ..) -> {
-      let prop_refs = dict.values(properties)
-      let ap_refs = case additional_properties {
-        Typed(s) -> [s]
-        Forbidden | Untyped | Unspecified -> []
+      let properties = dict.values(properties)
+      case additional_properties {
+        Typed(schema_ref) -> [schema_ref, ..properties]
+        Forbidden | Untyped | Unspecified -> properties
       }
-      list.flatten([prop_refs, ap_refs])
     }
     ArraySchema(items:, ..) -> [items]
     AllOfSchema(schemas:, ..) -> schemas
-    OneOfSchema(schemas:, discriminator:, ..) ->
-      list.flatten([schemas, discriminator_mapping_refs(discriminator)])
-    AnyOfSchema(schemas:, discriminator:, ..) ->
-      list.flatten([schemas, discriminator_mapping_refs(discriminator)])
-    _ -> []
+    OneOfSchema(schemas:, discriminator:, ..)
+    | AnyOfSchema(schemas:, discriminator:, ..) ->
+      list.append(schemas, discriminator_mapping_refs(discriminator))
+    StringSchema(..)
+    | IntegerSchema(..)
+    | NumberSchema(..)
+    | BooleanSchema(..) -> []
   }
 }
 

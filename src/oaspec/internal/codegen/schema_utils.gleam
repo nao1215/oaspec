@@ -1,15 +1,18 @@
 /// Shared schema analysis utilities used by types.gleam, ir_build.gleam
 /// and the other codegen modules.
-import gleam/dict
+import gleam/dict.{type Dict}
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/set
+import gleam/string
 import oaspec/internal/codegen/context.{type Context}
 import oaspec/internal/openapi/resolver
+import oaspec/internal/util/http
 import oaspec/openapi.{
-  type SchemaObject, type SchemaRef, AllOfSchema, ArraySchema, BooleanSchema,
-  Forbidden, Inline, IntegerSchema, NumberSchema, ObjectSchema, OneOfSchema,
-  Reference, StringSchema, Typed, Untyped,
+  type HttpStatusCode, type MediaType, type Operation, type Resolved,
+  type SchemaObject, type SchemaRef, AllOfSchema, AnyOfSchema, ArraySchema,
+  BooleanSchema, Forbidden, Inline, IntegerSchema, NumberSchema, ObjectSchema,
+  OneOfSchema, Ref, Reference, StringSchema, Typed, Untyped, Value,
 }
 
 /// Whether `leaf` holds for the schema or for a schema it is built from:
@@ -51,7 +54,13 @@ fn reaches(
   }
 }
 
-fn allof_members(schema_obj: SchemaObject) -> List(SchemaRef) {
+/// `reaches` through allOf members only.
+fn reaches_through_allof(
+  schema_ref: SchemaRef,
+  ctx: Context,
+  leaf: fn(SchemaObject) -> Bool,
+) -> Bool {
+  use schema_obj <- reaches(schema_ref, ctx, set.new(), leaf)
   case schema_obj {
     AllOfSchema(schemas:, ..) -> schemas
     _ -> []
@@ -63,19 +72,12 @@ pub fn schema_has_additional_properties(
   schema_ref: SchemaRef,
   ctx: Context,
 ) -> Bool {
-  reaches(
-    schema_ref,
-    ctx,
-    set.new(),
-    fn(schema_obj) {
-      case schema_obj {
-        ObjectSchema(additional_properties: Typed(_), ..) -> True
-        ObjectSchema(additional_properties: Untyped, ..) -> True
-        _ -> False
-      }
-    },
-    allof_members,
-  )
+  use schema_obj <- reaches_through_allof(schema_ref, ctx)
+  case schema_obj {
+    ObjectSchema(additional_properties: Typed(_), ..)
+    | ObjectSchema(additional_properties: Untyped, ..) -> True
+    _ -> False
+  }
 }
 
 /// Check if a schema has `additionalProperties: false` (needs Dict for the
@@ -85,18 +87,11 @@ pub fn schema_has_forbidden_additional_properties(
   schema_ref: SchemaRef,
   ctx: Context,
 ) -> Bool {
-  reaches(
-    schema_ref,
-    ctx,
-    set.new(),
-    fn(schema_obj) {
-      case schema_obj {
-        ObjectSchema(additional_properties: Forbidden, ..) -> True
-        _ -> False
-      }
-    },
-    allof_members,
-  )
+  use schema_obj <- reaches_through_allof(schema_ref, ctx)
+  case schema_obj {
+    ObjectSchema(additional_properties: Forbidden, ..) -> True
+    _ -> False
+  }
 }
 
 /// Check if a schema is — or transitively contains — a `oneOf` with at least
@@ -141,40 +136,24 @@ pub fn schema_has_untyped_additional_properties(
   schema_ref: SchemaRef,
   ctx: Context,
 ) -> Bool {
-  reaches(
-    schema_ref,
-    ctx,
-    set.new(),
-    fn(schema_obj) {
-      case schema_obj {
-        ObjectSchema(additional_properties: Untyped, ..) -> True
-        _ -> False
-      }
-    },
-    allof_members,
-  )
+  use schema_obj <- reaches_through_allof(schema_ref, ctx)
+  case schema_obj {
+    ObjectSchema(additional_properties: Untyped, ..) -> True
+    _ -> False
+  }
 }
 
 /// Check if a schema has any optional or nullable fields that would need Option.
 pub fn schema_has_optional_fields(schema_ref: SchemaRef, ctx: Context) -> Bool {
-  reaches(
-    schema_ref,
-    ctx,
-    set.new(),
-    fn(schema_obj) {
-      case schema_obj {
-        ObjectSchema(properties:, required:, ..) ->
-          dict.to_list(properties)
-          |> list.any(fn(entry) {
-            let #(prop_name, prop_ref) = entry
-            !list.contains(required, prop_name)
-            || schema_ref_is_nullable(prop_ref, ctx)
-          })
-        _ -> False
-      }
-    },
-    allof_members,
-  )
+  use schema_obj <- reaches_through_allof(schema_ref, ctx)
+  case schema_obj {
+    ObjectSchema(properties:, required:, ..) ->
+      list.any(dict.to_list(properties), fn(property) {
+        !list.contains(required, property.0)
+        || schema_ref_is_nullable(property.1, ctx)
+      })
+    _ -> False
+  }
 }
 
 /// Detect a property that is fully determined by the
@@ -235,39 +214,23 @@ pub fn schema_ref_is_write_only(ref: SchemaRef, ctx: Context) -> Bool {
 
 /// Filter readOnly properties from an ObjectSchema for request body context.
 /// Returns a new schema with readOnly properties removed.
-pub fn filter_read_only_properties(
+fn filter_read_only_properties(
   schema_obj: SchemaObject,
   ctx: Context,
 ) -> SchemaObject {
+  reject_properties(schema_obj, schema_ref_is_read_only(_, ctx))
+}
+
+fn reject_properties(
+  schema_obj: SchemaObject,
+  reject: fn(SchemaRef) -> Bool,
+) -> SchemaObject {
   case schema_obj {
-    ObjectSchema(
-      metadata:,
-      properties:,
-      required:,
-      additional_properties:,
-      min_properties:,
-      max_properties:,
-    ) -> {
-      let filtered_props =
-        dict.filter(properties, fn(_name, prop_ref) {
-          !schema_ref_is_read_only(prop_ref, ctx)
-        })
-      let filtered_required =
-        list.filter(required, fn(name) {
-          case dict.get(filtered_props, name) {
-            Ok(_) -> True
-            // nolint: thrown_away_error -- dict miss means the required field was filtered out; no error value to preserve
-            Error(_) -> False
-          }
-        })
-      ObjectSchema(
-        metadata:,
-        properties: filtered_props,
-        required: filtered_required,
-        additional_properties:,
-        min_properties:,
-        max_properties:,
-      )
+    ObjectSchema(properties:, required:, ..) -> {
+      let properties =
+        dict.filter(properties, fn(_name, property) { !reject(property) })
+      let required = list.filter(required, dict.has_key(properties, _))
+      ObjectSchema(..schema_obj, properties:, required:)
     }
     _ -> schema_obj
   }
@@ -275,42 +238,76 @@ pub fn filter_read_only_properties(
 
 /// Filter writeOnly properties from an ObjectSchema for response body context.
 /// Returns a new schema with writeOnly properties removed.
-pub fn filter_write_only_properties(
+fn filter_write_only_properties(
   schema_obj: SchemaObject,
   ctx: Context,
 ) -> SchemaObject {
-  case schema_obj {
-    ObjectSchema(
-      metadata:,
-      properties:,
-      required:,
-      additional_properties:,
-      min_properties:,
-      max_properties:,
-    ) -> {
-      let filtered_props =
-        dict.filter(properties, fn(_name, prop_ref) {
-          !schema_ref_is_write_only(prop_ref, ctx)
-        })
-      let filtered_required =
-        list.filter(required, fn(name) {
-          case dict.get(filtered_props, name) {
-            Ok(_) -> True
-            // nolint: thrown_away_error -- dict miss means the required field was filtered out; no error value to preserve
-            Error(_) -> False
-          }
-        })
-      ObjectSchema(
-        metadata:,
-        properties: filtered_props,
-        required: filtered_required,
-        additional_properties:,
-        min_properties:,
-        max_properties:,
-      )
-    }
-    _ -> schema_obj
+  reject_properties(schema_obj, schema_ref_is_write_only(_, ctx))
+}
+
+/// The schema of the first media type when it is inline, as the generators
+/// name an anonymous type after it.
+fn first_inline_schema(
+  content: Dict(String, MediaType),
+) -> Option(SchemaObject) {
+  case sorted_entries(content) {
+    [#(_, openapi.MediaType(schema: Some(Inline(schema_obj)), ..)), ..] ->
+      Some(schema_obj)
+    _ -> None
   }
+}
+
+/// The inline response schemas an anonymous type is generated for, in
+/// status order, without the writeOnly properties a response cannot carry.
+pub fn inline_response_schemas(
+  operation: Operation(Resolved),
+  ctx: Context,
+) -> List(#(HttpStatusCode, SchemaObject)) {
+  dict.to_list(operation.responses)
+  |> http.sort_response_entries
+  |> list.filter_map(fn(entry) {
+    case entry.1 {
+      Value(response) ->
+        first_inline_schema(response.content)
+        |> option.map(fn(schema_obj) {
+          #(entry.0, filter_write_only_properties(schema_obj, ctx))
+        })
+        |> option.to_result(Nil)
+      Ref(_) -> Error(Nil)
+    }
+  })
+}
+
+/// The inline request body schema an anonymous type is generated for,
+/// without the readOnly properties a request must not carry.
+pub fn inline_request_body_schema(
+  operation: Operation(Resolved),
+  ctx: Context,
+) -> Option(SchemaObject) {
+  case operation.request_body {
+    Some(Value(body)) ->
+      first_inline_schema(body.content)
+      |> option.map(filter_read_only_properties(_, ctx))
+    Some(Ref(_)) | None -> None
+  }
+}
+
+/// Whether every branch of a oneOf / anyOf is a `$ref`.
+pub fn all_references(schemas: List(SchemaRef)) -> Bool {
+  list.all(schemas, fn(schema_ref) {
+    case schema_ref {
+      Reference(..) -> True
+      Inline(_) -> False
+    }
+  })
+}
+
+/// Sort dict entries by key for deterministic output ordering.
+/// Gleam Dict does not guarantee iteration order, so all codegen paths
+/// that produce output from dict entries must sort first.
+pub fn sorted_entries(entries: Dict(String, a)) -> List(#(String, a)) {
+  dict.to_list(entries)
+  |> list.sort(fn(left, right) { string.compare(left.0, right.0) })
 }
 
 /// True when `schema_ref` is, or is a `$ref` to, a string, integer, number
@@ -330,6 +327,58 @@ pub fn array_items(schema_ref: SchemaRef, ctx: Context) -> Option(SchemaRef) {
   case context.resolve_schema_ref(schema_ref, ctx) {
     Ok(ArraySchema(items:, ..)) -> Some(items)
     _ -> None
+  }
+}
+
+/// The sorted properties and the required names of the object schema that
+/// `schema_ref` is, or is a `$ref` to; empty for anything else.
+pub fn resolved_object_properties(
+  schema_ref: Option(SchemaRef),
+  ctx: Context,
+) -> #(List(#(String, SchemaRef)), List(String)) {
+  case option.map(schema_ref, context.resolve_schema_ref(_, ctx)) {
+    Some(Ok(ObjectSchema(properties:, required:, ..))) -> #(
+      sorted_entries(properties),
+      required,
+    )
+    _ -> #([], [])
+  }
+}
+
+/// Whether `predicate` holds for the schema or for one nested in its object
+/// properties and array items.
+pub fn contains(
+  schema_ref: SchemaRef,
+  ctx: Context,
+  predicate: fn(SchemaObject) -> Bool,
+) -> Bool {
+  case context.resolve_schema_ref(schema_ref, ctx) {
+    Ok(schema_obj) ->
+      predicate(schema_obj)
+      || case schema_obj {
+        ArraySchema(items:, ..) -> contains(items, ctx, predicate)
+        ObjectSchema(properties:, ..) ->
+          list.any(dict.values(properties), contains(_, ctx, predicate))
+        _ -> False
+      }
+    // nolint: thrown_away_error -- an unresolved ref contributes nothing here; the resolver reports the ref error separately
+    Error(_) -> False
+  }
+}
+
+/// Whether the schema is a oneOf, anyOf or allOf, or has one nested in its
+/// object properties and array items.
+///
+/// There is no agreed-upon bracket-or-repeat wire format for composite
+/// shapes (a 2025 Stripe spec hits this on `metadata`, `address`,
+/// `documents`, `tags`, etc.), so the client sends a form field or
+/// deep-object property that contains one as a single percent-encoded JSON
+/// string.
+pub fn contains_composite(schema_ref: SchemaRef, ctx: Context) -> Bool {
+  use schema_obj <- contains(schema_ref, ctx)
+  case schema_obj {
+    OneOfSchema(..) | AnyOfSchema(..) | AllOfSchema(..) -> True
+    _ -> False
   }
 }
 

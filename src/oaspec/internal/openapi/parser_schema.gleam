@@ -4,10 +4,10 @@
 //// rest (object/allOf/oneOf/anyOf/typed/properties/discriminator) is
 //// recursive internal machinery.
 
-import gleam/dict.{type Dict}
+import gleam/dict
 import gleam/int
 import gleam/list
-import gleam/option.{None, Some}
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import oaspec/internal/openapi/diagnostic
 import oaspec/internal/openapi/location_index.{type LocationIndex}
@@ -75,81 +75,68 @@ fn parse_schema_object(
     )
 
   // Check for composition keywords first
-  case yay.select_sugar(from: node, selector: "allOf") {
-    Ok(yay.NodeSeq(items)) -> {
-      use schemas <- result.try(
+  let members = fn(keyword) {
+    case yay.select_sugar(from: node, selector: keyword) {
+      Ok(yay.NodeSeq(items)) -> Some(items)
+      _ -> None
+    }
+  }
+  case members("allOf"), members("oneOf"), members("anyOf") {
+    Some(items), _, _ -> {
+      use schemas <- result.map(
         list.try_map(items, parse_schema_ref(_, path <> ".allOf", index)),
       )
-      Ok(AllOfSchema(metadata:, schemas:))
+      AllOfSchema(metadata:, schemas:)
     }
-    _ ->
-      case yay.select_sugar(from: node, selector: "oneOf") {
-        Ok(yay.NodeSeq(items)) -> {
-          let #(non_null_items, has_null) = partition_null_branches(items)
-          let has_null_in_type = has_null_in_sibling_type(node)
-          let metadata = case has_null || has_null_in_type {
-            True -> openapi.SchemaMetadata(..metadata, nullable: True)
-            False -> metadata
-          }
-          use schemas <- result.try(
-            list.try_map(non_null_items, parse_schema_ref(
-              _,
-              path <> ".oneOf",
-              index,
-            )),
-          )
-          use discriminator <- result.try(
-            case
-              result.is_ok(yay.select_sugar(
-                from: node,
-                selector: "discriminator",
-              ))
-            {
-              True -> {
-                use d <- result.try(parse_discriminator(node, index))
-                Ok(Some(d))
-              }
-              False -> Ok(None)
-            },
-          )
-          Ok(OneOfSchema(metadata:, schemas:, discriminator:))
-        }
-        _ ->
-          case yay.select_sugar(from: node, selector: "anyOf") {
-            Ok(yay.NodeSeq(items)) -> {
-              let #(non_null_items, has_null) = partition_null_branches(items)
-              let has_null_in_type = has_null_in_sibling_type(node)
-              let metadata = case has_null || has_null_in_type {
-                True -> openapi.SchemaMetadata(..metadata, nullable: True)
-                False -> metadata
-              }
-              use schemas <- result.try(
-                list.try_map(non_null_items, parse_schema_ref(
-                  _,
-                  path <> ".anyOf",
-                  index,
-                )),
-              )
-              use discriminator <- result.try(
-                case
-                  result.is_ok(yay.select_sugar(
-                    from: node,
-                    selector: "discriminator",
-                  ))
-                {
-                  True -> {
-                    use d <- result.try(parse_discriminator(node, index))
-                    Ok(Some(d))
-                  }
-                  False -> Ok(None)
-                },
-              )
-              Ok(AnyOfSchema(metadata:, schemas:, discriminator:))
-            }
-            _ -> parse_typed_schema(node, metadata, path, index)
-          }
-      }
+    None, Some(items), _ -> {
+      use #(metadata, schemas, discriminator) <- result.map(parse_union(
+        node,
+        items,
+        metadata,
+        path <> ".oneOf",
+        index,
+      ))
+      OneOfSchema(metadata:, schemas:, discriminator:)
+    }
+    None, None, Some(items) -> {
+      use #(metadata, schemas, discriminator) <- result.map(parse_union(
+        node,
+        items,
+        metadata,
+        path <> ".anyOf",
+        index,
+      ))
+      AnyOfSchema(metadata:, schemas:, discriminator:)
+    }
+    None, None, None -> parse_typed_schema(node, metadata, path, index)
   }
+}
+
+/// Parse what `oneOf` and `anyOf` have in common. A `type: "null"` branch,
+/// or `"null"` in a sibling `type` list, becomes `nullable: True`.
+fn parse_union(
+  node: yay.Node,
+  items: List(yay.Node),
+  metadata: openapi.SchemaMetadata,
+  path: String,
+  index: LocationIndex,
+) -> Result(
+  #(openapi.SchemaMetadata, List(SchemaRef), Option(Discriminator)),
+  Diagnostic,
+) {
+  let #(null_branches, branches) = list.partition(items, is_null_branch)
+  let nullable =
+    metadata.nullable || null_branches != [] || has_null_in_sibling_type(node)
+  use schemas <- result.try(
+    list.try_map(branches, parse_schema_ref(_, path, index)),
+  )
+  use discriminator <- result.map(
+    parser_value.try_optional(node, "discriminator", parse_discriminator(
+      _,
+      index,
+    )),
+  )
+  #(openapi.SchemaMetadata(..metadata, nullable:), schemas, discriminator)
 }
 
 /// Detect a schema branch that is a standalone `type: "null"` (the
@@ -171,36 +158,14 @@ fn is_null_branch(node: yay.Node) -> Bool {
   }
 }
 
-/// Split oneOf/anyOf members into the non-null branches and a flag
-/// indicating whether any branch was a `type: "null"` literal. Used
-/// to translate OpenAPI 3.1 nullable-via-union into the existing
-/// `nullable: True` metadata flag, mirroring how the array form of
-/// `type` ([T, "null"]) is already handled in `parse_typed_schema`.
-fn partition_null_branches(items: List(yay.Node)) -> #(List(yay.Node), Bool) {
-  let #(non_null, has_null) =
-    list.fold(items, #([], False), fn(acc, item) {
-      let #(kept, seen) = acc
-      case is_null_branch(item) {
-        True -> #(kept, True)
-        False -> #([item, ..kept], seen)
-      }
-    })
-  #(list.reverse(non_null), has_null)
-}
-
 /// Check if a sibling `type` field (array form) contains `"null"`.
 /// OpenAPI 3.1 allows `type: ['null', 'object']` alongside `oneOf`/`anyOf`
 /// to express nullability, in addition to the branch-based `type: "null"`
-/// pattern that `partition_null_branches` handles.
+/// pattern that `is_null_branch` detects.
 fn has_null_in_sibling_type(node: yay.Node) -> Bool {
   case yay.select_sugar(from: node, selector: "type") {
     Ok(yay.NodeSeq(type_nodes)) ->
-      list.any(type_nodes, fn(n) {
-        case n {
-          yay.NodeStr("null") -> True
-          _ -> False
-        }
-      })
+      list.contains(type_nodes, yay.NodeStr("null"))
     _ -> False
   }
 }
@@ -226,322 +191,14 @@ fn parse_typed_schema(
   path: String,
   index: LocationIndex,
 ) -> Result(SchemaObject, Diagnostic) {
-  // OpenAPI 3.1 allows type to be an array, e.g. type: [string, 'null'].
-  // Extract the primary type and detect nullable from the array form.
-  // Multi-type unions (e.g. [string, integer]) are not supported.
-  use #(type_str, metadata) <- result.try(
-    case yay.select_sugar(from: node, selector: "type") {
-      Ok(yay.NodeSeq(type_nodes)) -> {
-        let type_strs =
-          list.filter_map(type_nodes, fn(n) {
-            case n {
-              yay.NodeStr(s) -> Ok(s)
-              _ -> Error(Nil)
-            }
-          })
-        let has_null = list.contains(type_strs, "null")
-        let non_null_types = list.filter(type_strs, fn(s) { s != "null" })
-        case non_null_types {
-          [single] ->
-            Ok(#(
-              single,
-              openapi.SchemaMetadata(
-                ..metadata,
-                nullable: metadata.nullable || has_null,
-              ),
-            ))
-          [] ->
-            Ok(#(
-              "object",
-              openapi.SchemaMetadata(
-                ..metadata,
-                nullable: metadata.nullable || has_null,
-              ),
-            ))
-          _ -> {
-            // Store multi-type for normalize pass
-            let updated_meta =
-              openapi.SchemaMetadata(
-                ..metadata,
-                raw_type: Some(non_null_types),
-                nullable: metadata.nullable || has_null,
-              )
-            // Default to first type for now; normalize will convert to oneOf
-            let primary = case non_null_types {
-              [first, ..] -> first
-              [] -> "object"
-            }
-            Ok(#(primary, updated_meta))
-          }
-        }
-      }
-      Ok(yay.NodeStr("null")) ->
-        // OpenAPI 3.1 allows `type: "null"` to mean "the value is
-        // JSON null". Mirror the existing array-form fallback for
-        // `type: ["null"]` (no non-null types): treat as an
-        // unrestricted nullable schema by lifting the null marker
-        // to the metadata `nullable` flag and falling through to
-        // the regular "object" branch for any sibling keywords.
-        Ok(#("object", openapi.SchemaMetadata(..metadata, nullable: True)))
-      Ok(yay.NodeStr(type_name)) -> Ok(#(type_name, metadata))
-      _ -> {
-        // When type is absent, default to "object".
-        // Unsupported keywords (const, if/then/else, etc.) are already caught
-        // by check_unsupported_schema_keywords before reaching this point,
-        // so this fallback is safe for legitimate type-less schemas.
-        let type_name = parser_value.string_default(node, "type", "object")
-        Ok(#(type_name, metadata))
-      }
-    },
-  )
-
-  let format = parser_value.optional_string(node, "format")
-
-  case type_str {
-    "string" -> {
-      let enum_values = case yay.extract_string_list(node, "enum") {
-        Ok(values) -> values
-        _ -> []
-      }
-      let min_length = parser_value.optional_int(node, "minLength")
-      let max_length = parser_value.optional_int(node, "maxLength")
-      let pattern = parser_value.optional_string(node, "pattern")
-      use _ <- result.try(check_non_negative(
-        min_length,
-        "minLength",
-        path,
-        index,
-      ))
-      use _ <- result.try(check_non_negative(
-        max_length,
-        "maxLength",
-        path,
-        index,
-      ))
-      use _ <- result.try(check_min_le_max_int(
-        min_length,
-        max_length,
-        "minLength",
-        "maxLength",
-        path,
-        index,
-      ))
-      Ok(StringSchema(
-        metadata:,
-        format:,
-        enum_values:,
-        min_length:,
-        max_length:,
-        pattern:,
-      ))
-    }
-
-    "integer" -> {
-      let raw_minimum = parser_value.optional_int(node, "minimum")
-      let raw_maximum = parser_value.optional_int(node, "maximum")
-      let numeric_excl_min = parser_value.optional_int(node, "exclusiveMinimum")
-      let numeric_excl_max = parser_value.optional_int(node, "exclusiveMaximum")
-      // OAS 3.0 expresses exclusive bounds as a boolean
-      // companion to `minimum` / `maximum` (`exclusiveMinimum: true`
-      // → `minimum` becomes a strict lower bound). OAS 3.1 expresses
-      // them as a numeric value with no separate `minimum`. Accept
-      // both: if the numeric form is present, use it; otherwise look
-      // for the boolean companion and promote `minimum` (or
-      // `maximum`) accordingly.
-      let bool_excl_min = parser_value.optional_bool(node, "exclusiveMinimum")
-      let bool_excl_max = parser_value.optional_bool(node, "exclusiveMaximum")
-      let #(minimum, exclusive_minimum) = case
-        numeric_excl_min,
-        bool_excl_min,
-        raw_minimum
-      {
-        Some(_), _, _ -> #(raw_minimum, numeric_excl_min)
-        None, Some(True), Some(_) -> #(None, raw_minimum)
-        _, _, _ -> #(raw_minimum, None)
-      }
-      let #(maximum, exclusive_maximum) = case
-        numeric_excl_max,
-        bool_excl_max,
-        raw_maximum
-      {
-        Some(_), _, _ -> #(raw_maximum, numeric_excl_max)
-        None, Some(True), Some(_) -> #(None, raw_maximum)
-        _, _, _ -> #(raw_maximum, None)
-      }
-      let multiple_of = parser_value.optional_int(node, "multipleOf")
-      use _ <- result.try(check_strictly_positive_int(
-        multiple_of,
-        "multipleOf",
-        path,
-        index,
-      ))
-      use _ <- result.try(check_min_le_max_int(
-        minimum,
-        maximum,
-        "minimum",
-        "maximum",
-        path,
-        index,
-      ))
-      Ok(IntegerSchema(
-        metadata:,
-        format:,
-        minimum:,
-        maximum:,
-        exclusive_minimum:,
-        exclusive_maximum:,
-        multiple_of:,
-      ))
-    }
-
-    "number" -> {
-      let raw_minimum = parser_value.optional_float(node, "minimum")
-      let raw_maximum = parser_value.optional_float(node, "maximum")
-      let numeric_excl_min =
-        parser_value.optional_float(node, "exclusiveMinimum")
-      let numeric_excl_max =
-        parser_value.optional_float(node, "exclusiveMaximum")
-      // OAS 3.0 boolean form for `exclusiveMinimum` /
-      // `exclusiveMaximum`. See the integer branch above.
-      let bool_excl_min = parser_value.optional_bool(node, "exclusiveMinimum")
-      let bool_excl_max = parser_value.optional_bool(node, "exclusiveMaximum")
-      let #(minimum, exclusive_minimum) = case
-        numeric_excl_min,
-        bool_excl_min,
-        raw_minimum
-      {
-        Some(_), _, _ -> #(raw_minimum, numeric_excl_min)
-        None, Some(True), Some(_) -> #(None, raw_minimum)
-        _, _, _ -> #(raw_minimum, None)
-      }
-      let #(maximum, exclusive_maximum) = case
-        numeric_excl_max,
-        bool_excl_max,
-        raw_maximum
-      {
-        Some(_), _, _ -> #(raw_maximum, numeric_excl_max)
-        None, Some(True), Some(_) -> #(None, raw_maximum)
-        _, _, _ -> #(raw_maximum, None)
-      }
-      let multiple_of = parser_value.optional_float(node, "multipleOf")
-      use _ <- result.try(check_strictly_positive_float(
-        multiple_of,
-        "multipleOf",
-        path,
-        index,
-      ))
-      use _ <- result.try(check_min_le_max_float(
-        minimum,
-        maximum,
-        "minimum",
-        "maximum",
-        path,
-        index,
-      ))
-      Ok(NumberSchema(
-        metadata:,
-        format:,
-        minimum:,
-        maximum:,
-        exclusive_minimum:,
-        exclusive_maximum:,
-        multiple_of:,
-      ))
-    }
-
+  let #(type_name, metadata) = parse_type(node, metadata)
+  case type_name {
+    "string" -> parse_string_schema(node, metadata, path, index)
+    "integer" -> parse_integer_schema(node, metadata, path, index)
+    "number" -> parse_number_schema(node, metadata, path, index)
     "boolean" -> Ok(BooleanSchema(metadata:))
-
-    "array" -> {
-      use items <- result.try(
-        case yay.select_sugar(from: node, selector: "items") {
-          Ok(items_node) ->
-            parse_schema_ref(items_node, path <> ".items", index)
-          _ ->
-            Error(diagnostic.missing_field(
-              path: path,
-              field: "items",
-              loc: location_index.lookup_field(index, path, "items"),
-            ))
-        },
-      )
-      let min_items = parser_value.optional_int(node, "minItems")
-      let max_items = parser_value.optional_int(node, "maxItems")
-      let unique_items = parser_value.bool_default(node, "uniqueItems", False)
-      use _ <- result.try(check_non_negative(min_items, "minItems", path, index))
-      use _ <- result.try(check_non_negative(max_items, "maxItems", path, index))
-      use _ <- result.try(check_min_le_max_int(
-        min_items,
-        max_items,
-        "minItems",
-        "maxItems",
-        path,
-        index,
-      ))
-      Ok(ArraySchema(metadata:, items:, min_items:, max_items:, unique_items:))
-    }
-
-    "object" -> {
-      use properties <- result.try(parse_properties(node, path, index))
-      let required = case yay.extract_string_list(node, "required") {
-        Ok(r) -> r
-        _ -> []
-      }
-      use additional_properties <- result.try(
-        case yay.select_sugar(from: node, selector: "additionalProperties") {
-          Ok(yay.NodeBool(True)) -> Ok(openapi.Untyped)
-          Ok(yay.NodeBool(False)) -> Ok(openapi.Forbidden)
-          Ok(ap_node) -> {
-            use sr <- result.try(parse_schema_ref(
-              ap_node,
-              path <> ".additionalProperties",
-              index,
-            ))
-            Ok(openapi.Typed(sr))
-          }
-          // Per JSON Schema, absent additionalProperties still permits extra
-          // keys at runtime, but we surface them in generated types only when
-          // the spec asks for them (true / schema).
-          _ -> Ok(openapi.Unspecified)
-        },
-      )
-      let min_properties = parser_value.optional_int(node, "minProperties")
-      let max_properties = parser_value.optional_int(node, "maxProperties")
-      use _ <- result.try(check_non_negative(
-        min_properties,
-        "minProperties",
-        path,
-        index,
-      ))
-      use _ <- result.try(check_non_negative(
-        max_properties,
-        "maxProperties",
-        path,
-        index,
-      ))
-      use _ <- result.try(check_min_le_max_int(
-        min_properties,
-        max_properties,
-        "minProperties",
-        "maxProperties",
-        path,
-        index,
-      ))
-      // The "required must be a subset of properties" check is left to
-      // a later phase: at parse time we cannot see allOf / discriminator
-      // inheritance, and real-world specs (openapi-generator samples
-      // among them) routinely list inherited-property names under
-      // `required` while leaving the explicit `properties` map narrow.
-      // Surfacing those as parse-time errors creates false positives.
-      Ok(ObjectSchema(
-        metadata:,
-        properties:,
-        required:,
-        additional_properties:,
-        min_properties:,
-        max_properties:,
-      ))
-    }
-
+    "array" -> parse_array_schema(node, metadata, path, index)
+    "object" -> parse_object_schema(node, metadata, path, index)
     unrecognized ->
       Error(diagnostic.invalid_value(
         path: path <> ".type",
@@ -553,68 +210,272 @@ fn parse_typed_schema(
   }
 }
 
-/// Parse properties map from an object schema.
-fn parse_properties(
+/// Read the `type` keyword. OpenAPI 3.1 allows an array, e.g.
+/// `type: [string, 'null']`: `'null'` turns into `nullable`, and the first
+/// other type is the primary one. When several types are left they are kept
+/// in `raw_type` for the normalize pass, which converts them to `oneOf`.
+fn parse_type(
   node: yay.Node,
-  path: String,
-  index: LocationIndex,
-) -> Result(Dict(String, SchemaRef), Diagnostic) {
-  case yay.select_sugar(from: node, selector: "properties") {
-    Ok(yay.NodeMap(entries)) -> {
-      list.try_fold(entries, dict.new(), fn(acc, entry) {
-        let #(key_node, value_node) = entry
-        case key_node {
-          yay.NodeStr(prop_name) -> {
-            use schema_ref <- result.try(parse_schema_ref(
-              value_node,
-              path <> "." <> prop_name,
-              index,
-            ))
-            Ok(dict.insert(acc, prop_name, schema_ref))
+  metadata: openapi.SchemaMetadata,
+) -> #(String, openapi.SchemaMetadata) {
+  case yay.select_sugar(from: node, selector: "type") {
+    Ok(yay.NodeSeq(type_nodes)) -> {
+      let #(nulls, types) =
+        list.filter_map(type_nodes, fn(type_node) {
+          case type_node {
+            yay.NodeStr(type_name) -> Ok(type_name)
+            _ -> Error(Nil)
           }
-          _ -> Ok(acc)
-        }
-      })
+        })
+        |> list.partition(fn(type_name) { type_name == "null" })
+      let metadata =
+        openapi.SchemaMetadata(
+          ..metadata,
+          nullable: metadata.nullable || nulls != [],
+        )
+      case types {
+        [] -> #("object", metadata)
+        [single] -> #(single, metadata)
+        [primary, ..] -> #(
+          primary,
+          openapi.SchemaMetadata(..metadata, raw_type: Some(types)),
+        )
+      }
     }
-    _ -> Ok(dict.new())
+    // OpenAPI 3.1 allows `type: "null"` to mean "the value is JSON null".
+    // Treat it like `type: ["null"]`: an unrestricted nullable schema,
+    // with the regular "object" branch reading any sibling keywords.
+    Ok(yay.NodeStr("null")) -> #(
+      "object",
+      openapi.SchemaMetadata(..metadata, nullable: True),
+    )
+    // When type is absent, default to "object". Unsupported keywords
+    // (const, if/then/else, etc.) are recorded in the metadata and
+    // rejected by capability_check, so this fallback is safe for
+    // legitimate type-less schemas.
+    _ -> #(parser_value.string_default(node, "type", "object"), metadata)
   }
 }
 
-/// Parse discriminator from a node.
+fn parse_string_schema(
+  node: yay.Node,
+  metadata: openapi.SchemaMetadata,
+  path: String,
+  index: LocationIndex,
+) -> Result(SchemaObject, Diagnostic) {
+  use #(min_length, max_length) <- result.map(parse_size_bounds(
+    node,
+    "minLength",
+    "maxLength",
+    path,
+    index,
+  ))
+  StringSchema(
+    metadata:,
+    format: parser_value.optional_string(node, "format"),
+    enum_values: parser_value.string_list(node, "enum"),
+    min_length:,
+    max_length:,
+    pattern: parser_value.optional_string(node, "pattern"),
+  )
+}
+
+fn parse_integer_schema(
+  node: yay.Node,
+  metadata: openapi.SchemaMetadata,
+  path: String,
+  index: LocationIndex,
+) -> Result(SchemaObject, Diagnostic) {
+  let #(minimum, exclusive_minimum) =
+    parse_bound(node, "minimum", "exclusiveMinimum", parser_value.optional_int)
+  let #(maximum, exclusive_maximum) =
+    parse_bound(node, "maximum", "exclusiveMaximum", parser_value.optional_int)
+  let multiple_of = parser_value.optional_int(node, "multipleOf")
+  use _ <- result.try(check_strictly_positive_int(
+    multiple_of,
+    "multipleOf",
+    path,
+    index,
+  ))
+  use _ <- result.map(check_min_le_max_int(
+    minimum,
+    maximum,
+    "minimum",
+    "maximum",
+    path,
+    index,
+  ))
+  IntegerSchema(
+    metadata:,
+    format: parser_value.optional_string(node, "format"),
+    minimum:,
+    maximum:,
+    exclusive_minimum:,
+    exclusive_maximum:,
+    multiple_of:,
+  )
+}
+
+fn parse_number_schema(
+  node: yay.Node,
+  metadata: openapi.SchemaMetadata,
+  path: String,
+  index: LocationIndex,
+) -> Result(SchemaObject, Diagnostic) {
+  let #(minimum, exclusive_minimum) =
+    parse_bound(
+      node,
+      "minimum",
+      "exclusiveMinimum",
+      parser_value.optional_float,
+    )
+  let #(maximum, exclusive_maximum) =
+    parse_bound(
+      node,
+      "maximum",
+      "exclusiveMaximum",
+      parser_value.optional_float,
+    )
+  let multiple_of = parser_value.optional_float(node, "multipleOf")
+  use _ <- result.try(check_strictly_positive_float(
+    multiple_of,
+    "multipleOf",
+    path,
+    index,
+  ))
+  use _ <- result.map(check_min_le_max_float(
+    minimum,
+    maximum,
+    "minimum",
+    "maximum",
+    path,
+    index,
+  ))
+  NumberSchema(
+    metadata:,
+    format: parser_value.optional_string(node, "format"),
+    minimum:,
+    maximum:,
+    exclusive_minimum:,
+    exclusive_maximum:,
+    multiple_of:,
+  )
+}
+
+/// Read one numeric bound as `#(inclusive, exclusive)`. OAS 3.0 expresses
+/// an exclusive bound as a boolean companion to `minimum` / `maximum`
+/// (`exclusiveMinimum: true` makes `minimum` a strict lower bound); OAS 3.1
+/// expresses it as a number with no separate `minimum`. The numeric form
+/// wins when present.
+fn parse_bound(
+  node: yay.Node,
+  inclusive_key: String,
+  exclusive_key: String,
+  extract: fn(yay.Node, String) -> Option(number),
+) -> #(Option(number), Option(number)) {
+  let inclusive = extract(node, inclusive_key)
+  let exclusive = extract(node, exclusive_key)
+  let is_strict = parser_value.bool_default(node, exclusive_key, False)
+  case exclusive, is_strict {
+    None, True -> #(None, inclusive)
+    None, False | Some(_), _ -> #(inclusive, exclusive)
+  }
+}
+
+fn parse_array_schema(
+  node: yay.Node,
+  metadata: openapi.SchemaMetadata,
+  path: String,
+  index: LocationIndex,
+) -> Result(SchemaObject, Diagnostic) {
+  use items <- result.try(case yay.select_sugar(from: node, selector: "items") {
+    Ok(items_node) -> parse_schema_ref(items_node, path <> ".items", index)
+    _ ->
+      Error(diagnostic.missing_field(
+        path: path,
+        field: "items",
+        loc: location_index.lookup_field(index, path, "items"),
+      ))
+  })
+  use #(min_items, max_items) <- result.map(parse_size_bounds(
+    node,
+    "minItems",
+    "maxItems",
+    path,
+    index,
+  ))
+  ArraySchema(
+    metadata:,
+    items:,
+    min_items:,
+    max_items:,
+    unique_items: parser_value.bool_default(node, "uniqueItems", False),
+  )
+}
+
+/// The "required must be a subset of properties" check is left to a later
+/// phase: at parse time we cannot see allOf / discriminator inheritance,
+/// and real-world specs (openapi-generator samples among them) routinely
+/// list inherited-property names under `required` while leaving the
+/// explicit `properties` map narrow. Surfacing those as parse-time errors
+/// creates false positives.
+fn parse_object_schema(
+  node: yay.Node,
+  metadata: openapi.SchemaMetadata,
+  path: String,
+  index: LocationIndex,
+) -> Result(SchemaObject, Diagnostic) {
+  use properties <- result.try(
+    parser_value.try_map_entries(node, "properties", fn(name, property) {
+      parse_schema_ref(property, path <> "." <> name, index)
+    }),
+  )
+  use additional_properties <- result.try(
+    case yay.select_sugar(from: node, selector: "additionalProperties") {
+      Ok(yay.NodeBool(True)) -> Ok(openapi.Untyped)
+      Ok(yay.NodeBool(False)) -> Ok(openapi.Forbidden)
+      Ok(value_node) ->
+        parse_schema_ref(value_node, path <> ".additionalProperties", index)
+        |> result.map(openapi.Typed)
+      // Per JSON Schema, absent additionalProperties still permits extra
+      // keys at runtime, but we surface them in generated types only when
+      // the spec asks for them (true / schema).
+      _ -> Ok(openapi.Unspecified)
+    },
+  )
+  use #(min_properties, max_properties) <- result.map(parse_size_bounds(
+    node,
+    "minProperties",
+    "maxProperties",
+    path,
+    index,
+  ))
+  ObjectSchema(
+    metadata:,
+    properties:,
+    required: parser_value.string_list(node, "required"),
+    additional_properties:,
+    min_properties:,
+    max_properties:,
+  )
+}
+
+/// Parse the discriminator object of a union.
 fn parse_discriminator(
   node: yay.Node,
   index: LocationIndex,
 ) -> Result(Discriminator, Diagnostic) {
-  use disc_node <- result.try(
-    yay.select_sugar(from: node, selector: "discriminator")
-    |> result.map_error(parser_yay_error.missing_field_from_selector(
-      _,
-      path: "schema",
-      field: "discriminator",
-      location: location_index.lookup_field(index, "schema", "discriminator"),
-    )),
-  )
-
-  use property_name <- result.try(
-    yay.extract_string(disc_node, "propertyName")
-    |> result.map_error(parser_yay_error.missing_field_from_extraction(
-      _,
-      path: "discriminator",
-      field: "propertyName",
-      location: location_index.lookup_field(
-        index,
-        "discriminator",
-        "propertyName",
-      ),
-    )),
-  )
-
-  let mapping = case yay.extract_string_map(disc_node, "mapping") {
-    Ok(m) -> m
+  use property_name <- result.map(parser_yay_error.require_string(
+    node,
+    "discriminator",
+    "propertyName",
+    index,
+  ))
+  let mapping = case yay.extract_string_map(node, "mapping") {
+    Ok(mapping) -> mapping
     _ -> dict.new()
   }
-
-  Ok(Discriminator(property_name:, mapping:))
+  Discriminator(property_name:, mapping:)
 }
 
 // Helpers that catch schema constraint violations at parse
@@ -623,8 +484,31 @@ fn parse_discriminator(
 // the constraint holds and surfaces an invalid_value diagnostic
 // otherwise.
 
+/// Read a pair of size limits such as `minLength` / `maxLength`.
+fn parse_size_bounds(
+  node: yay.Node,
+  min_field: String,
+  max_field: String,
+  path: String,
+  index: LocationIndex,
+) -> Result(#(Option(Int), Option(Int)), Diagnostic) {
+  let min = parser_value.optional_int(node, min_field)
+  let max = parser_value.optional_int(node, max_field)
+  use _ <- result.try(check_non_negative(min, min_field, path, index))
+  use _ <- result.try(check_non_negative(max, max_field, path, index))
+  use _ <- result.map(check_min_le_max_int(
+    min,
+    max,
+    min_field,
+    max_field,
+    path,
+    index,
+  ))
+  #(min, max)
+}
+
 fn check_non_negative(
-  value: option.Option(Int),
+  value: Option(Int),
   field: String,
   path: String,
   index: LocationIndex,
@@ -644,7 +528,7 @@ fn check_non_negative(
 }
 
 fn check_strictly_positive_int(
-  value: option.Option(Int),
+  value: Option(Int),
   field: String,
   path: String,
   index: LocationIndex,
@@ -664,7 +548,7 @@ fn check_strictly_positive_int(
 }
 
 fn check_strictly_positive_float(
-  value: option.Option(Float),
+  value: Option(Float),
   field: String,
   path: String,
   index: LocationIndex,
@@ -681,8 +565,8 @@ fn check_strictly_positive_float(
 }
 
 fn check_min_le_max_int(
-  min: option.Option(Int),
-  max: option.Option(Int),
+  min: Option(Int),
+  max: Option(Int),
   min_field: String,
   max_field: String,
   path: String,
@@ -707,8 +591,8 @@ fn check_min_le_max_int(
 }
 
 fn check_min_le_max_float(
-  min: option.Option(Float),
-  max: option.Option(Float),
+  min: Option(Float),
+  max: Option(Float),
   min_field: String,
   max_field: String,
   path: String,

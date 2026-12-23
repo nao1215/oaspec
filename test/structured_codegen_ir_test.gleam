@@ -1,6 +1,9 @@
+import gleam/dict
 import gleam/list
+import gleam/option.{None, Some}
 import gleam/string
 import gleeunit/should
+import oaspec
 import oaspec/config
 import oaspec/internal/codegen/client as client_gen
 import oaspec/internal/codegen/client_ir
@@ -8,10 +11,10 @@ import oaspec/internal/codegen/context
 import oaspec/internal/codegen/guards
 import oaspec/internal/codegen/router_ir
 import oaspec/internal/codegen/server as server_gen
-import oaspec/internal/openapi/dedup
 import oaspec/internal/openapi/hoist
-import oaspec/internal/openapi/parser
 import oaspec/internal/openapi/resolve
+import oaspec/internal/openapi/schema
+import oaspec/openapi
 import simplifile
 
 const guard_integration_spec =
@@ -93,10 +96,9 @@ components:
 "
 
 fn make_ctx_from_yaml(yaml: String, validate: Bool) -> context.Context {
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -127,41 +129,62 @@ pub fn router_ir_tracks_guard_import_requirements_test() {
   let imports = router_ir.imports(requirements, ctx)
 
   requirements.needs_guards |> should.be_true()
-  requirements.needs_json_for_guards |> should.be_true()
   imports |> list.contains("gleam/json") |> should.be_true()
   imports |> list.contains("api/guards") |> should.be_true()
 }
 
-pub fn guards_build_module_dedupes_structurally_test() {
+pub fn guards_dedupe_structurally_test() {
   let ctx = make_ctx_from_yaml(duplicate_guard_spec, False)
-  let module = guards.build_module(ctx)
-  let target_names = [
-    "validate_inline_upload_title_length",
-    "validate_referenced_upload_title_length",
-    "validate_upload_common_title_length",
-  ]
-  let matching =
-    list.filter(module.functions, fn(function) {
-      list.contains(target_names, function.name)
-    })
-  let delegators =
-    list.filter(matching, fn(function) {
-      case function.kind {
-        guards.DelegatingFieldValidator(_) -> True
-        _ -> False
-      }
-    })
-  let canonical =
-    list.filter(matching, fn(function) {
-      case function.kind {
-        guards.FieldValidator -> True
-        _ -> False
-      }
-    })
+  let assert [context.GeneratedFile(content:, ..)] = guards.generate(ctx)
+  let definition = fn(schema) {
+    "pub fn validate_"
+    <> schema
+    <> "_title_length(value: String) -> Result(String, ValidationFailure) {\n"
+  }
+  // The name that sorts first keeps the body; the others call it.
+  string.contains(
+    content,
+    definition("inline_upload") <> "  let len = string.length(value)\n",
+  )
+  |> should.be_true()
+  list.each(["referenced_upload", "upload_common"], fn(schema) {
+    string.contains(
+      content,
+      definition(schema) <> "  validate_inline_upload_title_length(value)\n}\n",
+    )
+    |> should.be_true()
+  })
+}
 
-  list.length(matching) |> should.equal(3)
-  list.length(delegators) |> should.equal(2)
-  list.length(canonical) |> should.equal(1)
+/// The allOf helper schemas `hoist` creates get no type, so nothing may call
+/// a validator for them.
+pub fn internal_schema_has_no_validator_test() {
+  let constrained =
+    openapi.StringSchema(
+      metadata: schema.default_metadata(),
+      format: None,
+      enum_values: [],
+      min_length: Some(1),
+      max_length: None,
+      pattern: None,
+    )
+  let ctx = make_ctx_from_yaml(duplicate_guard_spec, False)
+  let spec =
+    openapi.OpenApiSpec(
+      ..context.spec(ctx),
+      components: Some(
+        openapi.Components(
+          ..schema.empty_components(),
+          schemas: dict.from_list([
+            #("Name", openapi.Inline(constrained)),
+            #("Helper", openapi.Inline(schema.set_internal(constrained))),
+          ]),
+        ),
+      ),
+    )
+  let ctx = context.new(spec, context.config(ctx))
+  guards.schema_has_validator("Name", ctx) |> should.be_true()
+  guards.schema_has_validator("Helper", ctx) |> should.be_false()
 }
 
 /// A spec with no servers whose `paths:` section is `paths`, indented as

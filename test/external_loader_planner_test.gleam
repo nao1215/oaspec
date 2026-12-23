@@ -4,6 +4,7 @@
 
 import gleam/dict
 import gleam/option.{None, Some}
+import gleam/string
 import gleeunit
 import gleeunit/should
 import oaspec/internal/openapi/external_loader_planner as planner
@@ -232,30 +233,6 @@ pub fn local_schema_names_empty_test() {
   |> should.equal([])
 }
 
-// --- local_schema_name_from_ref ------------------------------------
-
-pub fn local_schema_name_from_ref_local_test() {
-  planner.local_schema_name_from_ref("#/components/schemas/Widget")
-  |> should.equal(Some("Widget"))
-}
-
-pub fn local_schema_name_from_ref_cross_file_test() {
-  planner.local_schema_name_from_ref("./other.yaml#/components/schemas/Widget")
-  |> should.equal(None)
-}
-
-pub fn local_schema_name_from_ref_nested_path_test() {
-  planner.local_schema_name_from_ref(
-    "#/components/schemas/Outer/properties/inner",
-  )
-  |> should.equal(None)
-}
-
-pub fn local_schema_name_from_ref_empty_name_test() {
-  planner.local_schema_name_from_ref("#/components/schemas/")
-  |> should.equal(None)
-}
-
 // --- base_dir_of ----------------------------------------------------
 
 pub fn base_dir_of_with_directory_test() {
@@ -339,16 +316,16 @@ pub fn check_nested_cross_file_collision_different_path_errors_test() {
   |> should.be_error()
 }
 
-// --- find_schema_follow_alias --------------------------------------
+// --- find_external_schema: aliases inside the external file --------
 
-pub fn find_schema_follow_alias_inline_test() {
+pub fn find_external_schema_inline_test() {
   let schemas = dict.from_list([#("Pet", Inline(int_schema()))])
   let components = Components(..empty_components(), schemas: schemas)
-  planner.find_schema_follow_alias(components, "Pet", "./a.yaml")
+  planner.find_external_schema(make_spec(Some(components)), "Pet", "./a.yaml")
   |> should.equal(Ok(Inline(int_schema())))
 }
 
-pub fn find_schema_follow_alias_single_local_alias_test() {
+pub fn find_external_schema_single_local_alias_test() {
   let target = Inline(bool_schema())
   let schemas =
     dict.from_list([
@@ -356,22 +333,22 @@ pub fn find_schema_follow_alias_single_local_alias_test() {
       #("Animal", target),
     ])
   let components = Components(..empty_components(), schemas: schemas)
-  planner.find_schema_follow_alias(components, "Pet", "./a.yaml")
+  planner.find_external_schema(make_spec(Some(components)), "Pet", "./a.yaml")
   |> should.equal(Ok(target))
 }
 
-pub fn find_schema_follow_alias_chained_alias_errors_test() {
+pub fn find_external_schema_chained_alias_errors_test() {
   let schemas =
     dict.from_list([
       #("Pet", Reference(ref: "#/components/schemas/Animal", name: "Animal")),
       #("Animal", Reference(ref: "#/components/schemas/Beast", name: "Beast")),
     ])
   let components = Components(..empty_components(), schemas: schemas)
-  planner.find_schema_follow_alias(components, "Pet", "./a.yaml")
+  planner.find_external_schema(make_spec(Some(components)), "Pet", "./a.yaml")
   |> should.be_error()
 }
 
-pub fn find_schema_follow_alias_cross_file_alias_errors_test() {
+pub fn find_external_schema_cross_file_alias_errors_test() {
   let schemas =
     dict.from_list([
       #(
@@ -383,13 +360,37 @@ pub fn find_schema_follow_alias_cross_file_alias_errors_test() {
       ),
     ])
   let components = Components(..empty_components(), schemas: schemas)
-  planner.find_schema_follow_alias(components, "Pet", "./a.yaml")
+  planner.find_external_schema(make_spec(Some(components)), "Pet", "./a.yaml")
   |> should.be_error()
 }
 
-pub fn find_schema_follow_alias_missing_test() {
+pub fn find_external_schema_alias_below_a_schema_errors_test() {
+  alias_error("#/components/schemas/Outer/properties/inner")
+  |> string.contains("is itself a $ref pointing outside this file")
+  |> should.be_true()
+}
+
+pub fn find_external_schema_alias_without_a_name_errors_test() {
+  alias_error("#/components/schemas/")
+  |> string.contains("is itself a $ref pointing outside this file")
+  |> should.be_true()
+}
+
+fn alias_error(ref: String) -> String {
+  let schemas = dict.from_list([#("Pet", Reference(ref:, name: ""))])
+  let components = Components(..empty_components(), schemas: schemas)
+  let assert Error(diagnostic) =
+    planner.find_external_schema(make_spec(Some(components)), "Pet", "./a.yaml")
+  diagnostic.message
+}
+
+pub fn find_external_schema_missing_test() {
   let components = empty_components()
-  planner.find_schema_follow_alias(components, "Missing", "./a.yaml")
+  planner.find_external_schema(
+    make_spec(Some(components)),
+    "Missing",
+    "./a.yaml",
+  )
   |> should.be_error()
 }
 

@@ -230,6 +230,10 @@ pub fn golden_complex_supported_test() {
   )
 }
 
+pub fn golden_allof_union_test() {
+  assert_all_golden("test/fixtures/allof_union.yaml", "golden/allof_union/api")
+}
+
 pub fn golden_per_operation_handlers_test() {
   assert_files_golden(
     golden_generate_with(

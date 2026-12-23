@@ -2,8 +2,10 @@ import gleam/dict
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/set
 import gleam/string
-import oaspec/internal/codegen/allof_merge
+import oaspec/internal/codegen/allof_merge.{type Merged, Merged}
+import oaspec/internal/codegen/allof_union
 import oaspec/internal/codegen/codec_helpers
 import oaspec/internal/codegen/context.{
   type Context, type GeneratedFile, GeneratedFile,
@@ -16,33 +18,22 @@ import oaspec/internal/util/http
 import oaspec/internal/util/naming
 import oaspec/internal/util/string_extra as se
 import oaspec/openapi.{
-  type Resolved, type SchemaObject, type SchemaRef, AllOfSchema, AnyOfSchema,
-  ArraySchema, BooleanSchema, Forbidden, Inline, IntegerSchema, NumberSchema,
-  ObjectSchema, OneOfSchema, Reference, StringSchema, Typed, Unspecified,
-  Untyped, Value,
+  type SchemaRef, AllOfSchema, AnyOfSchema, ArraySchema, BooleanSchema,
+  Forbidden, Inline, IntegerSchema, NumberSchema, ObjectSchema, OneOfSchema,
+  Reference, StringSchema, Typed, Unspecified, Untyped, Value,
 }
 
 /// Generate the `decode.gleam` module for the resolved spec.
-///
-/// Encoder generation lives in `src/oaspec/internal/codegen/encoders.gleam`; see
-/// `generate.gleam::generate_shared` for how the two halves are combined.
 pub fn generate(ctx: Context) -> List(GeneratedFile) {
-  let operations = context.operations(ctx)
-  let decode_content = generate_decoders(ctx, operations)
-
   [
     GeneratedFile(
       path: "decode.gleam",
-      content: decode_content,
+      content: generate_decoders(ctx, context.operations(ctx)),
       target: context.SharedTarget,
       write_mode: context.Overwrite,
     ),
   ]
 }
-
-// ===================================================================
-// Decoders
-// ===================================================================
 
 /// Generate JSON decoders for all component schemas and anonymous types.
 fn generate_decoders(
@@ -50,200 +41,126 @@ fn generate_decoders(
   operations: List(context.AnalyzedOperation),
 ) -> String {
   // Compute the sorted+filtered schema list once and share it
-  // across the import-detection `list.any` passes and the emission folds,
+  // across the import detection and the emission folds,
   // so the import header always agrees with what is emitted.
   let schemas = context.component_schemas(ctx)
-
-  // Check if option module is needed (any schema with optional fields)
-  let needs_option =
-    list.any(schemas, fn(entry) {
-      let #(_, schema_ref) = entry
-      schema_utils.schema_has_optional_fields(schema_ref, ctx)
-    })
-
-  // Check if dict module is needed (any schema with typed/untyped
-  // additionalProperties surfaces a Dict in the record; `additionalProperties:
-  // false` also needs Dict at decode time for the closed-schema unknown-key
-  // check, even though the field is suppressed from the record).
-  // Anonymous request/response schemas also reach the same code path via
-  // `generate_anonymous_decoders`, so they must be inspected too — otherwise
-  // `gleam/dict` is missing from the import header and the generated module
-  // fails to compile.
-  let operation_inline_schemas = collect_operation_inline_schemas(operations)
-  let component_needs_dict =
-    list.any(schemas, fn(entry) {
-      let #(_, schema_ref) = entry
-      schema_utils.schema_has_additional_properties(schema_ref, ctx)
-      || schema_utils.schema_has_forbidden_additional_properties(
-        schema_ref,
-        ctx,
-      )
-    })
-  let operation_needs_dict =
-    list.any(operation_inline_schemas, fn(schema_ref) {
-      schema_utils.schema_has_additional_properties(schema_ref, ctx)
-      || schema_utils.schema_has_forbidden_additional_properties(
-        schema_ref,
-        ctx,
-      )
-    })
-  let needs_dict = component_needs_dict || operation_needs_dict
-
-  // Strict non-discriminator `oneOf` decoders use `list.filter_map` and
-  // `result.map` to count matches across branches per JSON Schema 2020-12
-  // §10.2.1.3 — they must reject when 2+ branches match.
-  let needs_strict_oneof_runtime =
-    list.any(schemas, fn(entry) {
-      let #(_, schema_ref) = entry
-      schema_utils.schema_has_non_discriminator_oneof(schema_ref, ctx)
-    })
-    || list.any(operation_inline_schemas, fn(schema_ref) {
-      schema_utils.schema_has_non_discriminator_oneof(schema_ref, ctx)
-    })
-
-  // Check if types module is needed (any non-primitive schema)
-  let needs_types = codec_helpers.needs_types(schemas)
-
-  let base_imports = case needs_dict {
-    True -> ["gleam/dict", "gleam/dynamic/decode", "gleam/json"]
-    False -> ["gleam/dynamic/decode", "gleam/json"]
-  }
-  let base_imports = case needs_strict_oneof_runtime {
-    True -> list.append(base_imports, ["gleam/list", "gleam/result"])
-    False -> base_imports
-  }
-  let base_imports = case needs_types {
-    True ->
-      list.append(base_imports, [
-        context.config(ctx).package <> "/types",
-      ])
-    False -> base_imports
-  }
-  // When any top-level component schema is a `nullable: true`
-  // primitive or array (or anyOf/oneOf hoists one), the generated decoder
-  // emits a bare `decode.Decoder(Option(<inner>))` type expression. The
-  // bare `Option` only resolves if `type Option` is brought into scope
-  // explicitly, so include the type in that case. For specs that only
-  // use `Option` indirectly (e.g. via `decode.optional`), the plain
-  // `gleam/option` import is enough.
-  let needs_bare_option_type =
-    list.any(schemas, fn(entry) {
-      let #(_, schema_ref) = entry
-      codec_helpers.schema_ref_has_bare_option_type(schema_ref)
-    })
-  let imports = case needs_option, needs_bare_option_type {
-    True, True -> list.append(base_imports, ["gleam/option.{type Option}"])
-    True, False -> list.append(base_imports, ["gleam/option"])
-    False, _ -> base_imports
-  }
-
-  let sb =
+  let header =
     se.file_header(context.version)
-    |> se.imports(imports)
+    |> se.imports(decoder_imports(schemas, operations, ctx))
 
   // First pass: generate inline enum decoders from object/allOf properties
   let sb =
-    list.fold(schemas, sb, fn(sb, entry) {
-      let #(name, schema_ref) = entry
-      generate_inline_enum_decoders(sb, name, schema_ref, ctx)
+    list.flat_map(schemas, fn(entry) {
+      codec_helpers.inline_enums(entry.0, entry.1, ctx)
+    })
+    |> list.fold(header, fn(sb, entry) {
+      generate_decoder(sb, entry.0, entry.1, ctx)
     })
 
   // Second pass: generate main type decoders
   let sb =
     list.fold(schemas, sb, fn(sb, entry) {
-      let #(name, schema_ref) = entry
-      generate_decoder(sb, name, schema_ref, ctx)
+      generate_decoder(sb, entry.0, entry.1, ctx)
     })
 
   // Generate decoders for anonymous inline schemas from operations
-  let sb = generate_anonymous_decoders(sb, ctx, operations)
-
-  se.to_string(sb)
+  list.fold(operations, sb, fn(sb, operation) {
+    generate_anonymous_decoders(sb, operation, ctx)
+  })
+  |> se.to_string
 }
 
-/// Generate decoders for anonymous inline schemas (response/requestBody).
+fn decoder_imports(
+  schemas: List(#(String, SchemaRef)),
+  operations: List(context.AnalyzedOperation),
+  ctx: Context,
+) -> List(String) {
+  let any_component = fn(check) {
+    list.any(schemas, fn(entry: #(String, SchemaRef)) { check(entry.1) })
+  }
+  // Anonymous request/response schemas also reach the code paths that need
+  // these modules, via `generate_anonymous_decoders`, so they must be
+  // inspected too — otherwise the generated module fails to compile.
+  let operation_schemas = collect_operation_inline_schemas(operations)
+  let any_schema = fn(check) {
+    any_component(check) || list.any(operation_schemas, check)
+  }
+
+  // Typed/untyped additionalProperties surface a Dict in the record;
+  // `additionalProperties: false` also needs Dict at decode time for the
+  // closed-schema unknown-key check, even though the field is suppressed
+  // from the record.
+  let dict_import = case
+    any_schema(fn(schema_ref) {
+      schema_utils.schema_has_additional_properties(schema_ref, ctx)
+      || schema_utils.schema_has_forbidden_additional_properties(
+        schema_ref,
+        ctx,
+      )
+    })
+  {
+    True -> ["gleam/dict"]
+    False -> []
+  }
+  // Strict non-discriminator `oneOf` decoders use `list.filter_map` and
+  // `result.map` to count matches across branches per JSON Schema 2020-12
+  // §10.2.1.3 — they must reject when 2+ branches match.
+  let strict_oneof_imports = case
+    any_schema(schema_utils.schema_has_non_discriminator_oneof(_, ctx))
+  {
+    True -> ["gleam/list", "gleam/result"]
+    False -> []
+  }
+  let types_import = case codec_helpers.needs_types(schemas) {
+    True -> [context.config(ctx).package <> "/types"]
+    False -> []
+  }
+  // The decoder of an anyOf names the Option constructors. Only a document
+  // with a union inside an allOf counts it here; see
+  // `test/generated_import_gaps.txt` for the others.
+  let has_any_of =
+    any_component(fn(schema_ref) {
+      case schema_ref {
+        Inline(AnyOfSchema(..)) -> True
+        _ -> False
+      }
+    })
+    && any_component(allof_union.has_union_member(_, ctx))
+  let option_import = case
+    has_any_of || any_component(schema_utils.schema_has_optional_fields(_, ctx))
+  {
+    True -> [codec_helpers.option_import(schemas)]
+    False -> []
+  }
+  list.flatten([
+    dict_import,
+    ["gleam/dynamic/decode", "gleam/json"],
+    strict_oneof_imports,
+    types_import,
+    option_import,
+  ])
+}
+
+/// Generate decoders for the anonymous inline schemas of an operation.
 fn generate_anonymous_decoders(
   sb: se.StringBuilder,
-  ctx: Context,
-  operations: List(context.AnalyzedOperation),
-) -> se.StringBuilder {
-  list.fold(operations, sb, fn(sb, op) {
-    let context.AnalyzedOperation(op_id, operation, _path, _method) = op
-    let sb = generate_anonymous_response_decoders(sb, op_id, operation, ctx)
-    generate_anonymous_request_body_decoder(sb, op_id, operation, ctx)
-  })
-}
-
-/// Generate decoders for inline response schemas.
-fn generate_anonymous_response_decoders(
-  sb: se.StringBuilder,
-  op_id: String,
-  operation: openapi.Operation(Resolved),
+  operation: context.AnalyzedOperation,
   ctx: Context,
 ) -> se.StringBuilder {
-  let responses = http.sort_response_entries(dict.to_list(operation.responses))
-  list.fold(responses, sb, fn(sb, entry) {
-    let #(status_code, ref_or_response) = entry
-    case ref_or_response {
-      Value(response) -> {
-        let content_entries = ir_build.sorted_entries(response.content)
-        case content_entries {
-          [#(_, media_type), ..] ->
-            case media_type.schema {
-              Some(Inline(schema_obj)) -> {
-                // Filter out writeOnly properties from response decoders
-                let filtered_schema =
-                  schema_utils.filter_write_only_properties(schema_obj, ctx)
-                let suffix = "Response" <> http.status_code_suffix(status_code)
-                generate_anonymous_schema_decoder(
-                  sb,
-                  op_id,
-                  suffix,
-                  filtered_schema,
-                  ctx,
-                )
-              }
-              _ -> sb
-            }
-          _ -> sb
-        }
-      }
-      openapi.Ref(_) -> sb
-    }
-  })
-}
-
-/// Generate decoder for an inline requestBody schema.
-fn generate_anonymous_request_body_decoder(
-  sb: se.StringBuilder,
-  op_id: String,
-  operation: openapi.Operation(Resolved),
-  ctx: Context,
-) -> se.StringBuilder {
-  case operation.request_body {
-    Some(Value(rb)) -> {
-      let content_entries = ir_build.sorted_entries(rb.content)
-      case content_entries {
-        [#(_, media_type), ..] ->
-          case media_type.schema {
-            Some(Inline(schema_obj)) -> {
-              // Filter out readOnly properties from request body decoders
-              let filtered_schema =
-                schema_utils.filter_read_only_properties(schema_obj, ctx)
-              generate_anonymous_schema_decoder(
-                sb,
-                op_id,
-                "RequestBody",
-                filtered_schema,
-                ctx,
-              )
-            }
-            _ -> sb
-          }
-        _ -> sb
-      }
-    }
-    Some(openapi.Ref(_)) -> sb
+  let context.AnalyzedOperation(op_id, operation, _path, _method) = operation
+  let generate_anonymous = fn(sb, suffix, schema_obj) {
+    let name =
+      naming.to_snake_case(op_id) <> "_" <> naming.to_snake_case(suffix)
+    generate_decoder(sb, name, Inline(schema_obj), ctx)
+  }
+  let sb =
+    schema_utils.inline_response_schemas(operation, ctx)
+    |> list.fold(sb, fn(sb, entry) {
+      let suffix = "Response" <> http.status_code_suffix(entry.0)
+      generate_anonymous(sb, suffix, entry.1)
+    })
+  case schema_utils.inline_request_body_schema(operation, ctx) {
+    Some(schema_obj) -> generate_anonymous(sb, "RequestBody", schema_obj)
     None -> sb
   }
 }
@@ -256,79 +173,48 @@ fn generate_anonymous_request_body_decoder(
 fn collect_operation_inline_schemas(
   operations: List(context.AnalyzedOperation),
 ) -> List(SchemaRef) {
-  list.flat_map(operations, fn(op) {
-    let context.AnalyzedOperation(_op_id, operation, _path, _method) = op
-    let response_schemas =
-      list.flat_map(dict.to_list(operation.responses), fn(entry) {
-        let #(_status, ref_or_response) = entry
-        case ref_or_response {
-          Value(response) ->
-            list.filter_map(dict.to_list(response.content), fn(content_entry) {
-              let #(_, media_type) = content_entry
-              case media_type.schema {
-                Some(Inline(schema_obj)) -> Ok(Inline(schema_obj))
-                _ -> Error(Nil)
-              }
-            })
-          openapi.Ref(_) -> []
-        }
-      })
-    let request_schemas = case operation.request_body {
-      Some(Value(rb)) ->
-        list.filter_map(dict.to_list(rb.content), fn(content_entry) {
-          let #(_, media_type) = content_entry
-          case media_type.schema {
-            Some(Inline(schema_obj)) -> Ok(Inline(schema_obj))
-            _ -> Error(Nil)
-          }
-        })
-      _ -> []
+  use operation <- list.flat_map(operations)
+  let responses =
+    dict.values(operation.operation.responses)
+    |> list.flat_map(fn(ref_or_response) {
+      case ref_or_response {
+        Value(response) -> dict.values(response.content)
+        openapi.Ref(_) -> []
+      }
+    })
+  let request_body = case operation.operation.request_body {
+    Some(Value(body)) -> dict.values(body.content)
+    Some(openapi.Ref(_)) | None -> []
+  }
+  list.append(responses, request_body)
+  |> list.filter_map(fn(media_type) {
+    case media_type.schema {
+      Some(Inline(_) as schema_ref) -> Ok(schema_ref)
+      Some(Reference(..)) | None -> Error(Nil)
     }
-    list.append(response_schemas, request_schemas)
   })
 }
 
-/// Generate decoder for an anonymous schema with a composed name.
-fn generate_anonymous_schema_decoder(
-  sb: se.StringBuilder,
-  op_id: String,
-  suffix: String,
-  schema_obj: SchemaObject,
-  ctx: Context,
-) -> se.StringBuilder {
-  let name = naming.to_snake_case(op_id) <> "_" <> naming.to_snake_case(suffix)
-  let schema_ref = Inline(schema_obj)
-  generate_decoder(sb, name, schema_ref, ctx)
+/// The names the generated functions of one schema use.
+type Names {
+  Names(
+    /// The schema name as the document has it.
+    schema: String,
+    /// The Gleam type name, without the `types.` qualifier.
+    type_name: String,
+    /// The function that decodes a JSON string.
+    parse: String,
+    /// The function that returns the `decode.Decoder`.
+    decoder: String,
+  )
 }
 
-/// Generate inline enum decoders found in object/allOf properties.
-fn generate_inline_enum_decoders(
-  sb: se.StringBuilder,
-  parent_name: String,
-  schema_ref: SchemaRef,
-  ctx: Context,
-) -> se.StringBuilder {
-  let #(props, required) = codec_helpers.object_properties(schema_ref, ctx)
-  list.fold(props, sb, fn(sb, entry) {
-    let #(prop_name, prop_ref) = entry
-    // A required inline single-value string-enum has no
-    // corresponding type in `types.gleam` (the IR pass elided it), so
-    // emitting a decoder for it would produce orphan code that
-    // references a missing type. Skip it; the constant value is
-    // validated inline by the parent object decoder instead.
-    case schema_utils.constant_property_value(prop_ref, prop_name, required) {
-      Some(_) -> sb
-      None ->
-        case prop_ref {
-          Inline(StringSchema(enum_values:, ..)) if enum_values != [] -> {
-            let enum_name =
-              ir_build.inline_enum_type_name_for(parent_name, prop_name, ctx)
-            generate_decoder(sb, enum_name, prop_ref, ctx)
-          }
-          _ -> sb
-        }
-    }
-  })
+fn qualified_type(names: Names) -> String {
+  "types." <> names.type_name
+}
+
+fn component_decoder(name: String) -> String {
+  naming.to_snake_case(name) <> "_decoder()"
 }
 
 /// Generate decoder functions for a schema.
@@ -338,10 +224,13 @@ fn generate_decoder(
   schema_ref: SchemaRef,
   ctx: Context,
 ) -> se.StringBuilder {
-  let type_name = naming.schema_to_type_name(name)
-  let fn_name = "decode_" <> naming.to_snake_case(name)
-  let decoder_fn_name = naming.to_snake_case(name) <> "_decoder"
-
+  let names =
+    Names(
+      schema: name,
+      type_name: naming.schema_to_type_name(name),
+      parse: "decode_" <> naming.to_snake_case(name),
+      decoder: naming.to_snake_case(name) <> "_decoder",
+    )
   case schema_ref {
     Inline(ObjectSchema(
       properties:,
@@ -350,276 +239,305 @@ fn generate_decoder(
       metadata:,
       ..,
     )) ->
-      generate_object_decoder(
-        sb,
-        name,
-        type_name,
-        fn_name,
-        decoder_fn_name,
-        metadata.description,
-        properties,
-        required,
-        additional_properties,
+      sb
+      |> maybe_doc_comment(metadata.description)
+      |> generate_object_decoder(
+        names,
+        allof_merge.from_object(
+          metadata,
+          properties,
+          required,
+          additional_properties,
+        ),
         ctx,
       )
 
-    Inline(StringSchema(metadata:, enum_values:, ..)) if enum_values != [] ->
-      generate_enum_decoder(
-        sb,
-        type_name,
-        fn_name,
-        decoder_fn_name,
-        metadata.description,
-        enum_values,
+    Inline(StringSchema(metadata:, enum_values: [_, ..] as enum_values, ..)) ->
+      sb
+      |> maybe_doc_comment(metadata.description)
+      |> generate_enum_decoder(names, enum_values, ctx)
+
+    Inline(AllOfSchema(metadata:, schemas:)) ->
+      sb
+      |> maybe_doc_comment(metadata.description)
+      |> generate_object_decoder(
+        names,
+        allof_merge.merge(metadata, schemas, ctx),
         ctx,
       )
-
-    Inline(AllOfSchema(metadata:, schemas:)) -> {
-      let merged = allof_merge.merge_allof_schemas(schemas, ctx)
-      let merged_schema =
-        Inline(ObjectSchema(
-          metadata:,
-          properties: merged.properties,
-          required: merged.required,
-          additional_properties: merged.additional_properties,
-          min_properties: option.None,
-          max_properties: option.None,
-        ))
-      generate_decoder(sb, name, merged_schema, ctx)
-    }
 
     Inline(OneOfSchema(metadata:, schemas:, discriminator:)) ->
-      generate_oneof_decoder(
-        sb,
-        type_name,
-        fn_name,
-        decoder_fn_name,
-        metadata.description,
-        schemas,
-        discriminator,
-      )
+      // Only $ref variants are handled (inline primitives are blocked by
+      // the validator).
+      case schema_utils.all_references(schemas), discriminator {
+        False, _ -> sb
+        True, Some(discriminator) ->
+          sb
+          |> maybe_doc_comment(metadata.description)
+          |> generate_discriminated_decoder(names, schemas, discriminator)
+        True, None ->
+          sb
+          |> maybe_doc_comment(metadata.description)
+          |> generate_strict_oneof_decoder(names, schemas)
+      }
 
     Inline(AnyOfSchema(metadata:, schemas:, ..)) ->
-      generate_anyof_decoder(
-        sb,
-        type_name,
-        fn_name,
-        decoder_fn_name,
-        metadata.description,
-        schemas,
-      )
+      sb
+      |> maybe_doc_comment(metadata.description)
+      |> generate_anyof_decoder(names, schemas)
 
-    Inline(StringSchema(metadata:, enum_values: [], ..)) -> {
-      let #(gleam_type, decoder_expr) = case metadata.nullable {
-        True -> #("Option(String)", "decode.optional(decode.string)")
-        False -> #("String", "decode.string")
-      }
-      generate_primitive_decoder(
+    Inline(StringSchema(metadata:, enum_values: [], ..) as schema_obj)
+    | Inline(IntegerSchema(metadata:, ..) as schema_obj)
+    | Inline(NumberSchema(metadata:, ..) as schema_obj)
+    | Inline(BooleanSchema(metadata:) as schema_obj) -> {
+      let decoder = schema_dispatch.decoder_expr(schema_ref)
+      generate_simple_decoder(
         sb,
-        fn_name,
-        decoder_fn_name,
-        gleam_type,
-        decoder_expr,
-      )
-    }
-
-    Inline(IntegerSchema(metadata:, ..)) -> {
-      let #(gleam_type, decoder_expr) = case metadata.nullable {
-        True -> #("Option(Int)", "decode.optional(decode.int)")
-        False -> #("Int", "decode.int")
-      }
-      generate_primitive_decoder(
-        sb,
-        fn_name,
-        decoder_fn_name,
-        gleam_type,
-        decoder_expr,
-      )
-    }
-
-    Inline(NumberSchema(metadata:, ..)) -> {
-      let #(gleam_type, decoder_expr) = case metadata.nullable {
-        True -> #("Option(Float)", "decode.optional(decode.float)")
-        False -> #("Float", "decode.float")
-      }
-      generate_primitive_decoder(
-        sb,
-        fn_name,
-        decoder_fn_name,
-        gleam_type,
-        decoder_expr,
-      )
-    }
-
-    Inline(BooleanSchema(metadata:)) -> {
-      let #(gleam_type, decoder_expr) = case metadata.nullable {
-        True -> #("Option(Bool)", "decode.optional(decode.bool)")
-        False -> #("Bool", "decode.bool")
-      }
-      generate_primitive_decoder(
-        sb,
-        fn_name,
-        decoder_fn_name,
-        gleam_type,
-        decoder_expr,
+        names,
+        schema_dispatch.schema_type(schema_obj),
+        case metadata.nullable {
+          True -> "decode.optional(" <> decoder <> ")"
+          False -> decoder
+        },
       )
     }
 
     Inline(ArraySchema(metadata:, items:, ..)) ->
-      generate_array_decoder(
-        sb,
-        name,
-        fn_name,
-        decoder_fn_name,
-        items,
-        metadata.nullable,
-        ctx,
-      )
+      generate_array_decoder(sb, names, items, metadata.nullable, ctx)
 
-    _ -> sb
+    Reference(..) -> sb
   }
+}
+
+/// Open `pub fn <x>_decoder() -> decode.Decoder(<gleam_type>) {`.
+fn open_decoder(
+  sb: se.StringBuilder,
+  names: Names,
+  gleam_type: String,
+) -> se.StringBuilder {
+  sb
+  |> se.line(
+    "pub fn " <> names.decoder <> "() -> decode.Decoder(" <> gleam_type <> ") {",
+  )
+}
+
+/// Close the decoder function and add its JSON parse wrapper.
+fn close_decoder(
+  sb: se.StringBuilder,
+  names: Names,
+  gleam_type: String,
+) -> se.StringBuilder {
+  sb
+  |> se.line("}")
+  |> se.blank_line()
+  |> se.line(
+    "pub fn "
+    <> names.parse
+    <> "(json_string: String) -> Result("
+    <> gleam_type
+    <> ", json.DecodeError) {",
+  )
+  |> se.indent(1, "json.parse(json_string, " <> names.decoder <> "())")
+  |> se.line("}")
+  |> se.blank_line()
 }
 
 /// Generate decoder for an ObjectSchema (properties, required, additionalProperties).
 fn generate_object_decoder(
   sb: se.StringBuilder,
-  name: String,
-  type_name: String,
-  fn_name: String,
-  decoder_fn_name: String,
-  description: Option(String),
-  properties: dict.Dict(String, SchemaRef),
+  names: Names,
+  object: Merged,
+  ctx: Context,
+) -> se.StringBuilder {
+  let Merged(properties:, required:, additional_properties:, unions:, ..) =
+    object
+  let properties = schema_utils.sorted_entries(properties)
+  let wire_names = list.map(properties, fn(entry) { entry.0 })
+  let fields = list.zip(properties, dedup.dedup_property_names(wire_names))
+
+  let sb = open_decoder(sb, names, qualified_type(names))
+  let sb =
+    list.fold(fields, sb, fn(sb, field) {
+      let #(#(prop_name, prop_ref), field_name) = field
+      emit_field_decoder(
+        sb,
+        names,
+        prop_name,
+        prop_ref,
+        field_name,
+        required,
+        ctx,
+      )
+    })
+  // A union of an allOf is read from the object this decoder reads.
+  let sb =
+    list.fold(unions, sb, fn(sb, union) {
+      se.indent(
+        sb,
+        1,
+        "use "
+          <> union.field_name
+          <> " <- decode.then("
+          <> component_decoder(union.name)
+          <> ")",
+      )
+    })
+  let union_keys =
+    list.map(unions, fn(union) { allof_union.keys(union.name, ctx).declared })
+    |> list.fold(set.new(), set.union)
+    |> set.drop(wire_names)
+    |> set.to_list
+    |> list.sort(string.compare)
+  let sb =
+    emit_additional_properties_decoder(
+      sb,
+      names,
+      list.append(wire_names, union_keys),
+      additional_properties,
+      ctx,
+    )
+
+  // Constant properties are elided from the record, so
+  // their decoder consumed-and-discarded the wire value above. They
+  // must NOT appear in the success constructor's argument list.
+  let record_fields =
+    list.filter_map(fields, fn(field) {
+      let #(#(prop_name, prop_ref), field_name) = field
+      case schema_utils.constant_property_value(prop_ref, prop_name, required) {
+        Some(_) -> Error(Nil)
+        None -> Ok(field_name)
+      }
+    })
+    |> list.append(list.map(unions, fn(union) { union.field_name }))
+  // The generated record surfaces additional_properties only when it is
+  // Typed or Untyped.
+  let record_fields = case additional_properties {
+    Typed(_) | Untyped -> list.append(record_fields, ["additional_properties"])
+    Forbidden | Unspecified -> record_fields
+  }
+  // Schemas with no constructor params (e.g. an empty
+  // object `type: object, properties: {}, additionalProperties: false`)
+  // surface in the type module as a no-arg variant — `pub type
+  // EmptyObject { EmptyObject }`. Calling such a constructor with `()`
+  // is invalid Gleam ("This value is being called as a function but
+  // its type is: types.EmptyObject"). Emit the bare constructor
+  // reference in that case.
+  let record = case record_fields {
+    [] -> qualified_type(names)
+    [_, ..] -> record_constructor(names, record_fields)
+  }
+
+  // List decoder for typed client array responses. when
+  // the spec also declares `<Schema>List` as a component (Kubernetes
+  // / Stripe pattern), the synthetic name `decode_<schema>_list`
+  // would collide with the user-declared decoder. Suffix shifts to
+  // `_list_items` only in that case so users without the collision
+  // see the existing `_list` names unchanged.
+  let suffix = synthetic_list_suffix_for(names.schema, ctx)
+  let list_names =
+    Names(
+      ..names,
+      parse: names.parse <> suffix,
+      decoder: names.decoder <> suffix,
+    )
+  sb
+  |> se.indent(1, "decode.success(" <> record <> ")")
+  |> close_decoder(names, qualified_type(names))
+  |> generate_simple_decoder(
+    list_names,
+    "List(" <> qualified_type(names) <> ")",
+    "decode.list(" <> names.decoder <> "())",
+  )
+}
+
+/// `types.Pet(id: id, name: name)`, with each field bound to a variable of
+/// the same name.
+fn record_constructor(names: Names, fields: List(String)) -> String {
+  let arguments = list.map(fields, fn(field) { field <> ": " <> field })
+  qualified_type(names) <> "(" <> string.join(arguments, ", ") <> ")"
+}
+
+fn emit_field_decoder(
+  sb: se.StringBuilder,
+  names: Names,
+  prop_name: String,
+  prop_ref: SchemaRef,
+  field_name: String,
   required: List(String),
+  ctx: Context,
+) -> se.StringBuilder {
+  // A required, inline single-value string-enum
+  // property is elided from the generated record. The decoder
+  // must still observe the wire value and reject mismatches —
+  // otherwise a spec violation would silently slip through. The
+  // emitted decoder reads the field as a string, validates it
+  // against the codegen-time constant via `decode.then`, and
+  // discards the value (the record has no slot for it).
+  case schema_utils.constant_property_value(prop_ref, prop_name, required) {
+    Some(constant_value) ->
+      emit_constant_field_decoder(sb, prop_name, constant_value)
+    None -> {
+      let decoder =
+        schema_ref_to_decoder(prop_ref, names.schema, prop_name, ctx)
+      let optional_decoder = "decode.optional(" <> decoder <> ")"
+      // writeOnly fields may not appear in responses, so treat them
+      // as optional even if listed in required
+      let is_required =
+        list.contains(required, prop_name)
+        && !schema_utils.schema_ref_is_write_only(prop_ref, ctx)
+      let is_nullable = schema_utils.schema_ref_is_nullable(prop_ref, ctx)
+      let field_decoder = case is_required, is_nullable {
+        True, True ->
+          "decode.field(\"" <> prop_name <> "\", " <> optional_decoder <> ")"
+        True, False ->
+          "decode.field(\"" <> prop_name <> "\", " <> decoder <> ")"
+        False, _ ->
+          "decode.optional_field(\""
+          <> prop_name
+          <> "\", option.None, "
+          <> optional_decoder
+          <> ")"
+      }
+      se.indent(sb, 1, "use " <> field_name <> " <- " <> field_decoder)
+    }
+  }
+}
+
+/// Decode the keys the schema does not declare. The dict is read with
+/// dynamic values first, to avoid forcing the value decoder on known
+/// properties (which may have incompatible types); then the known keys are
+/// dropped and only the rest is decoded.
+fn emit_additional_properties_decoder(
+  sb: se.StringBuilder,
+  names: Names,
+  known_keys: List(String),
   additional_properties: openapi.AdditionalProperties,
   ctx: Context,
 ) -> se.StringBuilder {
-  let sb = maybe_doc_comment(sb, description)
-  let sb =
-    sb
-    |> se.line(
-      "pub fn "
-      <> decoder_fn_name
-      <> "() -> decode.Decoder(types."
-      <> type_name
-      <> ") {",
-    )
-
-  let props = ir_build.sorted_entries(properties)
-  let deduped_names = dedup.dedup_property_names(list.map(props, fn(e) { e.0 }))
-  let sb =
-    list.fold(list.zip(props, deduped_names), sb, fn(sb, pair) {
-      let #(entry, field_name) = pair
-      let #(prop_name, prop_ref) = entry
-      // writeOnly fields may not appear in responses, so treat them
-      // as optional even if listed in required
-      let is_write_only = schema_utils.schema_ref_is_write_only(prop_ref, ctx)
-      let is_required = list.contains(required, prop_name) && !is_write_only
-      let field_decoder = schema_ref_to_decoder(prop_ref, name, prop_name, ctx)
-      let is_nullable_schema =
-        schema_utils.schema_ref_is_nullable(prop_ref, ctx)
-
-      // For nullable schemas, the Gleam type is Option(T),
-      // so the decoder must be decode.optional(inner_decoder).
-      let effective_decoder = case is_nullable_schema {
-        True -> "decode.optional(" <> field_decoder <> ")"
-        False -> field_decoder
-      }
-
-      // A required, inline single-value string-enum
-      // property is elided from the generated record. The decoder
-      // must still observe the wire value and reject mismatches —
-      // otherwise a spec violation would silently slip through. The
-      // emitted decoder reads the field as a string, validates it
-      // against the codegen-time constant via `decode.then`, and
-      // discards the value (the record has no slot for it).
-      case schema_utils.constant_property_value(prop_ref, prop_name, required) {
-        Some(constant_value) ->
-          sb
-          |> emit_constant_field_decoder(prop_name, constant_value)
-        None ->
-          case is_required {
-            True ->
-              sb
-              |> se.indent(
-                1,
-                "use "
-                  <> field_name
-                  <> " <- decode.field(\""
-                  <> prop_name
-                  <> "\", "
-                  <> effective_decoder
-                  <> ")",
-              )
-            False ->
-              case is_nullable_schema {
-                True ->
-                  // Type is Option(T), default is None
-                  sb
-                  |> se.indent(
-                    1,
-                    "use "
-                      <> field_name
-                      <> " <- decode.optional_field(\""
-                      <> prop_name
-                      <> "\", option.None, "
-                      <> effective_decoder
-                      <> ")",
-                  )
-                False ->
-                  sb
-                  |> se.indent(
-                    1,
-                    "use "
-                      <> field_name
-                      <> " <- decode.optional_field(\""
-                      <> prop_name
-                      <> "\", option.None, decode.optional("
-                      <> field_decoder
-                      <> "))",
-                  )
-              }
-          }
-      }
-    })
-
-  // Decode additional_properties as Dict, then drop known property keys
-  // so only unknown/extra keys remain in additional_properties.
-  let known_keys_expr = case list.is_empty(props) {
-    True -> "[]"
-    False ->
-      "["
-      <> string.join(
-        list.map(props, fn(entry) {
-          let #(prop_name, _) = entry
-          "\"" <> prop_name <> "\""
-        }),
-        ", ",
-      )
-      <> "]"
-  }
-  // For additionalProperties, decode the raw dict with dynamic values first
-  // to avoid forcing the value decoder on known properties (which may have
-  // incompatible types). Then drop known keys and decode remaining values.
-  let sb = case additional_properties {
-    Typed(ap_ref) -> {
-      let inner_decoder =
-        schema_ref_to_decoder(ap_ref, name, "additional_properties", ctx)
+  let read_all_properties =
+    "use all_props <- decode.then(decode.dict(decode.string, decode.new_primitive_decoder(\"Dynamic\", fn(x) { Ok(x) })))"
+  let known_keys = list.map(known_keys, fn(key) { "\"" <> key <> "\"" })
+  let extra_properties =
+    "dict.drop(all_props, [" <> string.join(known_keys, ", ") <> "])"
+  case additional_properties {
+    Typed(value_ref) -> {
+      let value_decoder =
+        schema_ref_to_decoder(
+          value_ref,
+          names.schema,
+          "additional_properties",
+          ctx,
+        )
       sb
-      |> se.indent(
-        1,
-        "use all_props <- decode.then(decode.dict(decode.string, decode.new_primitive_decoder(\"Dynamic\", fn(x) { Ok(x) })))",
-      )
-      |> se.indent(
-        1,
-        "let extra_props = dict.drop(all_props, " <> known_keys_expr <> ")",
-      )
+      |> se.indent(1, read_all_properties)
+      |> se.indent(1, "let extra_props = " <> extra_properties)
       |> se.indent(
         1,
         "let additional_properties_result = dict.fold(extra_props, Ok(dict.new()), fn(acc, k, v) {",
       )
       |> se.indent(2, "case acc {")
       |> se.indent(3, "Ok(decoded_acc) ->")
-      |> se.indent(4, "case decode.run(v, " <> inner_decoder <> ") {")
+      |> se.indent(4, "case decode.run(v, " <> value_decoder <> ") {")
       |> se.indent(5, "Ok(decoded) -> Ok(dict.insert(decoded_acc, k, decoded))")
       |> se.indent(5, "Error(_) -> Error(Nil)")
       |> se.indent(4, "}")
@@ -637,327 +555,116 @@ fn generate_object_decoder(
       )
       |> se.indent(1, "})")
     }
-    Untyped -> {
+    Untyped ->
       sb
-      |> se.indent(
-        1,
-        "use all_props <- decode.then(decode.dict(decode.string, decode.new_primitive_decoder(\"Dynamic\", fn(x) { Ok(x) })))",
-      )
-      |> se.indent(
-        1,
-        "let additional_properties = dict.drop(all_props, "
-          <> known_keys_expr
-          <> ")",
-      )
-    }
+      |> se.indent(1, read_all_properties)
+      |> se.indent(1, "let additional_properties = " <> extra_properties)
     // Closed schema: read every key, drop the declared ones, and reject
     // the decode if anything remains. The check has to live in the decoder
     // body because `gleam/dynamic/decode` consumes only declared fields,
     // so a post-decode validator would have nothing to inspect.
-    Forbidden -> {
+    Forbidden ->
       sb
-      |> se.indent(
-        1,
-        "use all_props <- decode.then(decode.dict(decode.string, decode.new_primitive_decoder(\"Dynamic\", fn(x) { Ok(x) })))",
-      )
-      |> se.indent(
-        1,
-        "let extra_props = dict.drop(all_props, " <> known_keys_expr <> ")",
-      )
+      |> se.indent(1, read_all_properties)
+      |> se.indent(1, "let extra_props = " <> extra_properties)
       |> se.indent(1, "use _ <- decode.then(case dict.is_empty(extra_props) {")
       |> se.indent(2, "True -> decode.success(Nil)")
       |> se.indent(2, "False -> decode.failure(Nil, \"additionalProperties\")")
       |> se.indent(1, "})")
-    }
     Unspecified -> sb
   }
-
-  let param_names =
-    list.map2(props, deduped_names, fn(entry, field_name) {
-      let #(prop_name, prop_ref) = entry
-      #(prop_name, prop_ref, field_name)
-    })
-    // Constant properties are elided from the record, so
-    // their decoder consumed-and-discarded the wire value above. They
-    // must NOT appear in the success constructor's argument list.
-    |> list.filter(fn(entry) {
-      let #(prop_name, prop_ref, _) = entry
-      option.is_none(schema_utils.constant_property_value(
-        prop_ref,
-        prop_name,
-        required,
-      ))
-    })
-    |> list.map(fn(entry) {
-      let #(_, _, field_name) = entry
-      field_name <> ": " <> field_name
-    })
-
-  // Add additional_properties to param names only when the generated record
-  // surfaces the field (Typed or Untyped). Forbidden / Unspecified suppress
-  // it.
-  let param_names = case additional_properties {
-    Typed(_) | Untyped ->
-      list.append(param_names, [
-        "additional_properties: additional_properties",
-      ])
-    Forbidden | Unspecified -> param_names
-  }
-
-  // Schemas with no constructor params (e.g. an empty
-  // object `type: object, properties: {}, additionalProperties: false`)
-  // surface in the type module as a no-arg variant — `pub type
-  // EmptyObject { EmptyObject }`. Calling such a constructor with `()`
-  // is invalid Gleam ("This value is being called as a function but
-  // its type is: types.EmptyObject"). Emit the bare constructor
-  // reference in that case.
-  let constructor_call = case list.is_empty(param_names) {
-    True -> "decode.success(types." <> type_name <> ")"
-    False ->
-      "decode.success(types."
-      <> type_name
-      <> "("
-      <> string.join(param_names, ", ")
-      <> "))"
-  }
-  let sb = sb |> se.indent(1, constructor_call)
-
-  let sb = sb |> se.line("}") |> se.blank_line()
-
-  // json.parse wrapper
-  let sb =
-    sb
-    |> se.line(
-      "pub fn "
-      <> fn_name
-      <> "(json_string: String) -> Result(types."
-      <> type_name
-      <> ", json.DecodeError) {",
-    )
-    |> se.indent(1, "json.parse(json_string, " <> decoder_fn_name <> "())")
-    |> se.line("}")
-    |> se.blank_line()
-
-  // List decoder for typed client array responses. when
-  // the spec also declares `<Schema>List` as a component (Kubernetes
-  // / Stripe pattern), the synthetic name `decode_<schema>_list`
-  // would collide with the user-declared decoder. Suffix shifts to
-  // `_list_items` only in that case so users without the collision
-  // see the existing `_list` names unchanged.
-  let suffix = synthetic_list_suffix_for(name, ctx)
-  let list_fn_name = fn_name <> suffix
-  let list_decoder_fn_name = decoder_fn_name <> suffix
-  sb
-  |> se.line(
-    "pub fn "
-    <> list_decoder_fn_name
-    <> "() -> decode.Decoder(List(types."
-    <> type_name
-    <> ")) {",
-  )
-  |> se.indent(1, "decode.list(" <> decoder_fn_name <> "())")
-  |> se.line("}")
-  |> se.blank_line()
-  |> se.line(
-    "pub fn "
-    <> list_fn_name
-    <> "(json_string: String) -> Result(List(types."
-    <> type_name
-    <> "), json.DecodeError) {",
-  )
-  |> se.indent(1, "json.parse(json_string, " <> list_decoder_fn_name <> "())")
-  |> se.line("}")
-  |> se.blank_line()
 }
 
 /// Generate decoder for a string enum schema.
 fn generate_enum_decoder(
   sb: se.StringBuilder,
-  type_name: String,
-  fn_name: String,
-  decoder_fn_name: String,
-  description: Option(String),
+  names: Names,
   enum_values: List(String),
   ctx: Context,
 ) -> se.StringBuilder {
-  let sb = maybe_doc_comment(sb, description)
+  let variants =
+    ir_build.enum_variant_names(names.type_name, enum_values, ctx)
+    |> list.map(fn(variant) { "types." <> variant })
   let sb =
     sb
-    |> se.line(
-      "pub fn "
-      <> decoder_fn_name
-      <> "() -> decode.Decoder(types."
-      <> type_name
-      <> ") {",
-    )
+    |> open_decoder(names, qualified_type(names))
     |> se.indent(1, "use value <- decode.then(decode.string)")
     |> se.indent(1, "case value {")
-
-  let deduped_variants = dedup.dedup_enum_variants(enum_values)
-  let component_type_names = context.component_type_names(ctx)
   let sb =
-    list.fold(list.zip(enum_values, deduped_variants), sb, fn(sb, pair) {
-      let #(value, variant_suffix) = pair
-      let variant =
-        naming.dedup_enum_variant_name(
-          naming.schema_to_type_name(type_name) <> variant_suffix,
-          component_type_names,
-        )
-      sb
-      |> se.indent(
+    list.zip(enum_values, variants)
+    |> list.fold(sb, fn(sb, entry) {
+      let #(value, variant) = entry
+      se.indent(
+        sb,
         2,
-        "\"" <> value <> "\" -> decode.success(types." <> variant <> ")",
+        "\"" <> value <> "\" -> decode.success(" <> variant <> ")",
       )
     })
-
   // Unknown enum values → decode failure, not silent fallback
-  let first_variant_suffix = case deduped_variants {
-    [first, ..] -> first
-    [] -> "Unknown"
-  }
-  let first_variant_full =
-    naming.dedup_enum_variant_name(
-      naming.schema_to_type_name(type_name) <> first_variant_suffix,
-      component_type_names,
-    )
   sb
   |> se.indent(
     2,
-    "_ -> decode.failure(types."
-      <> first_variant_full
+    "_ -> decode.failure("
+      <> string.join(list.take(variants, 1), "")
       <> ", \""
-      <> type_name
+      <> names.type_name
       <> ": unknown variant \" <> value)",
   )
   |> se.indent(1, "}")
-  |> se.line("}")
-  |> se.blank_line()
-  // json.parse wrapper
-  |> se.line(
-    "pub fn "
-    <> fn_name
-    <> "(json_string: String) -> Result(types."
-    <> type_name
-    <> ", json.DecodeError) {",
-  )
-  |> se.indent(1, "json.parse(json_string, " <> decoder_fn_name <> "())")
-  |> se.line("}")
-  |> se.blank_line()
+  |> close_decoder(names, qualified_type(names))
 }
 
-/// Generate decoder for an anyOf (inclusive union) schema.
+/// Generate decoder for an anyOf (inclusive union) schema: a record with
+/// one optional field per branch.
 fn generate_anyof_decoder(
   sb: se.StringBuilder,
-  type_name: String,
-  fn_name: String,
-  decoder_fn_name: String,
-  description: Option(String),
+  names: Names,
   schemas: List(SchemaRef),
 ) -> se.StringBuilder {
-  let sb = maybe_doc_comment(sb, description)
-
-  // Generate field decoders that try each variant. The decoder
-  // function for a top-level component schema named `Foo` is emitted
-  // as `foo_decoder()`.
-  let variant_fields =
-    list.map(schemas, fn(s_ref) {
-      case s_ref {
-        Reference(name: ref_name, ..) -> {
-          let field_name = naming.to_snake_case(ref_name)
-          let decoder_name = naming.to_snake_case(ref_name) <> "_decoder"
-          #(field_name, decoder_name, ref_name)
-        }
-        Inline(_) -> #("unknown", "decode.string", "Unknown")
+  let variants =
+    list.map(schemas, fn(schema_ref) {
+      case schema_ref {
+        Reference(name:, ..) -> #(
+          naming.to_snake_case(name),
+          component_decoder(name),
+        )
+        Inline(_) -> #("unknown", "decode.string()")
       }
     })
 
-  // Decoder function
-  let sb =
-    sb
-    |> se.line(
-      "pub fn "
-      <> decoder_fn_name
-      <> "() -> decode.Decoder(types."
-      <> type_name
-      <> ") {",
-    )
-
+  let sb = open_decoder(sb, names, qualified_type(names))
   // Try each variant decoder, wrap in Some on success, None on failure
   let sb =
-    list.fold(variant_fields, sb, fn(sb, field) {
-      let #(field_name, decoder_name, _) = field
-      sb
-      |> se.indent(
+    list.fold(variants, sb, fn(sb, variant) {
+      let #(field_name, decoder) = variant
+      se.indent(
+        sb,
         1,
         "use "
           <> field_name
           <> " <- decode.then(decode.one_of("
-          <> decoder_name
-          <> "() |> decode.map(option.Some), or: [decode.success(option.None)]))",
+          <> decoder
+          <> " |> decode.map(option.Some), or: [decode.success(option.None)]))",
       )
     })
-
-  // Construct the record
-  let field_assignments =
-    list.map(variant_fields, fn(f) {
-      let #(field_name, _, _) = f
-      field_name <> ": " <> field_name
-    })
+  let fields = list.map(variants, fn(variant) { variant.0 })
   sb
-  |> se.indent(
-    1,
-    "decode.success(types."
-      <> type_name
-      <> "("
-      <> string.join(field_assignments, ", ")
-      <> "))",
-  )
-  |> se.line("}")
-  |> se.blank_line()
-  // JSON parse wrapper
-  |> se.line(
-    "pub fn "
-    <> fn_name
-    <> "(json_string: String) -> Result(types."
-    <> type_name
-    <> ", json.DecodeError) {",
-  )
-  |> se.indent(1, "json.parse(json_string, " <> decoder_fn_name <> "())")
-  |> se.line("}")
-  |> se.blank_line()
+  |> se.indent(1, "decode.success(" <> record_constructor(names, fields) <> ")")
+  |> close_decoder(names, qualified_type(names))
 }
 
-/// Generate a `<decoder_fn_name>()` decoder with body `decoder_expr` and
-/// its `<fn_name>(json_string)` JSON parse wrapper. Used for primitive
-/// types and arrays.
-fn generate_primitive_decoder(
+/// Generate a decoder whose body is the single expression `decoder_expr`.
+/// Used for primitive types and lists.
+fn generate_simple_decoder(
   sb: se.StringBuilder,
-  fn_name: String,
-  decoder_fn_name: String,
+  names: Names,
   gleam_type: String,
   decoder_expr: String,
 ) -> se.StringBuilder {
   sb
-  |> se.line(
-    "pub fn "
-    <> decoder_fn_name
-    <> "() -> decode.Decoder("
-    <> gleam_type
-    <> ") {",
-  )
+  |> open_decoder(names, gleam_type)
   |> se.indent(1, decoder_expr)
-  |> se.line("}")
-  |> se.blank_line()
-  |> se.line(
-    "pub fn "
-    <> fn_name
-    <> "(json_string: String) -> Result("
-    <> gleam_type
-    <> ", json.DecodeError) {",
-  )
-  |> se.indent(1, "json.parse(json_string, " <> decoder_fn_name <> "())")
-  |> se.line("}")
-  |> se.blank_line()
+  |> close_decoder(names, gleam_type)
 }
 
 /// Generate decoder for an ArraySchema. when the array
@@ -970,9 +677,7 @@ fn generate_primitive_decoder(
 /// `Decoder(Option(List(T)))`.
 fn generate_array_decoder(
   sb: se.StringBuilder,
-  name: String,
-  fn_name: String,
-  decoder_fn_name: String,
+  names: Names,
   items: SchemaRef,
   nullable: Bool,
   ctx: Context,
@@ -982,318 +687,198 @@ fn generate_array_decoder(
   // synthesise a `<base>_decoder()` reference whose suffix-bumped
   // form (when the hoist pass promoted a sibling schema with the
   // same shape) names a function the IR never emits.
-  let inner_decoder = decoder_for_array_items(items, name, "", ctx)
-  let inner_type = codec_helpers.qualified_schema_ref_type(items)
-  let list_type = "List(" <> inner_type <> ")"
-  let list_decoder = "decode.list(" <> inner_decoder <> ")"
-  let #(gleam_type, decoder_expr) = case nullable {
-    True -> #(
-      "Option(" <> list_type <> ")",
-      "decode.optional(" <> list_decoder <> ")",
-    )
-    False -> #(list_type, list_decoder)
+  let list_type =
+    "List(" <> codec_helpers.qualified_schema_ref_type(items) <> ")"
+  let list_decoder =
+    "decode.list("
+    <> decoder_for_array_items(items, names.schema, "", ctx)
+    <> ")"
+  case nullable {
+    True ->
+      generate_simple_decoder(
+        sb,
+        names,
+        "Option(" <> list_type <> ")",
+        "decode.optional(" <> list_decoder <> ")",
+      )
+    False -> generate_simple_decoder(sb, names, list_type, list_decoder)
   }
-  generate_primitive_decoder(
-    sb,
-    fn_name,
-    decoder_fn_name,
-    gleam_type,
-    decoder_expr,
-  )
 }
 
-/// Generate decoder for oneOf/anyOf union types.
-/// With discriminator: decode based on discriminator field value.
-/// Without discriminator: try each variant decoder in order.
-fn generate_oneof_decoder(
+/// Generate decoder for a oneOf with a discriminator: dispatch on the
+/// value of the discriminator field.
+fn generate_discriminated_decoder(
   sb: se.StringBuilder,
-  type_name: String,
-  fn_name: String,
-  decoder_fn_name: String,
-  description: Option(String),
+  names: Names,
   schemas: List(SchemaRef),
-  discriminator: Option(openapi.Discriminator),
+  discriminator: openapi.Discriminator,
 ) -> se.StringBuilder {
-  // Only handle $ref variants (inline primitives blocked by validator)
-  let all_refs =
-    list.all(schemas, fn(s) {
-      case s {
-        Reference(..) -> True
-        _ -> False
+  let variants =
+    list.filter_map(schemas, fn(schema_ref) {
+      case schema_ref {
+        Reference(ref:, name:) ->
+          Ok(#(schema_utils.discriminator_value(discriminator, ref, name), name))
+        Inline(_) -> Error(Nil)
       }
     })
+  let sb =
+    sb
+    |> open_decoder(names, qualified_type(names))
+    |> se.indent(
+      1,
+      "use disc_value <- decode.field(\""
+        <> discriminator.property_name
+        <> "\", decode.string)",
+    )
+    |> se.indent(1, "case disc_value {")
+  let sb =
+    list.fold(variants, sb, fn(sb, variant) {
+      let #(value, name) = variant
+      sb
+      |> se.indent(2, "\"" <> value <> "\" -> {")
+      |> se.indent(
+        3,
+        "use inner <- decode.then(" <> component_decoder(name) <> ")",
+      )
+      |> se.indent(
+        3,
+        "decode.success(" <> variant_constructor(names, name) <> "(inner))",
+      )
+      |> se.indent(2, "}")
+    })
 
-  case all_refs {
-    False -> sb
-    True -> {
-      let sb = maybe_doc_comment(sb, description)
+  // For unknown discriminator values, fail immediately with a
+  // discriminator-specific error message. The second decode.then
+  // is unreachable at runtime — the leading decode.failure short-
+  // circuits decode.then, so the inner variant decoder is never
+  // invoked — but it's required at compile time to give the case
+  // branch the right Decoder(types.<TypeName>) type. Without this
+  // structure, an unknown discriminator whose body also fails to
+  // match the first variant would surface the *first variant's*
+  // decode error instead of the discriminator error.
+  let #(first_decoder, first_variant) = case variants {
+    [#(_, name), ..] -> #(
+      component_decoder(name),
+      variant_constructor(names, name),
+    )
+    [] -> #("decode.string", qualified_type(names))
+  }
+  let expected_values =
+    list.map(variants, fn(variant) { variant.0 })
+    |> list.sort(string.compare)
+    |> string.join("|")
+  sb
+  |> se.indent(2, "_ -> {")
+  |> se.indent(
+    3,
+    "use _ <- decode.then(decode.failure(Nil, \""
+      <> names.type_name
+      <> ": unknown discriminator '\" <> disc_value <> \"' (expected "
+      <> expected_values
+      <> ")\"))",
+  )
+  |> se.indent(3, "use v <- decode.then(" <> first_decoder <> ")")
+  |> se.indent(
+    3,
+    "decode.failure(" <> first_variant <> "(v), \"" <> names.type_name <> "\")",
+  )
+  |> se.indent(2, "}")
+  |> se.indent(1, "}")
+  |> close_decoder(names, qualified_type(names))
+}
 
-      case discriminator {
-        Some(disc) -> {
-          // Discriminator-based decoder
-          let sb =
-            sb
-            |> se.line(
-              "pub fn "
-              <> decoder_fn_name
-              <> "() -> decode.Decoder(types."
-              <> type_name
-              <> ") {",
-            )
-            |> se.indent(
-              1,
-              "use disc_value <- decode.field(\""
-                <> disc.property_name
-                <> "\", decode.string)",
-            )
-            |> se.indent(1, "case disc_value {")
+/// The constructor that wraps component `name` in the union type.
+fn variant_constructor(names: Names, name: String) -> String {
+  qualified_type(names) <> naming.schema_to_type_name(name)
+}
 
-          let sb =
-            list.fold(schemas, sb, fn(sb, s_ref) {
-              case s_ref {
-                Reference(ref:, name:) -> {
-                  let ref_name = name
-                  let variant_type = naming.schema_to_type_name(ref_name)
-                  let variant_name = type_name <> variant_type
-                  let variant_decoder =
-                    naming.to_snake_case(ref_name) <> "_decoder()"
-                  // Check discriminator mapping first, fallback to ref name
-                  let disc_value =
-                    schema_utils.discriminator_value(disc, ref, ref_name)
-                  sb
-                  |> se.indent(2, "\"" <> disc_value <> "\" -> {")
-                  |> se.indent(
-                    3,
-                    "use inner <- decode.then(" <> variant_decoder <> ")",
-                  )
-                  |> se.indent(
-                    3,
-                    "decode.success(types." <> variant_name <> "(inner))",
-                  )
-                  |> se.indent(2, "}")
-                }
-                _ -> sb
-              }
-            })
-
-          // For unknown discriminator values, fail immediately with a
-          // discriminator-specific error message. The second decode.then
-          // is unreachable at runtime — the leading decode.failure short-
-          // circuits decode.then, so the inner variant decoder is never
-          // invoked — but it's required at compile time to give the case
-          // branch the right Decoder(types.<TypeName>) type. Without this
-          // structure, an unknown discriminator whose body also fails to
-          // match the first variant would surface the *first variant's*
-          // decode error instead of the discriminator error.
-          let first_ref_decoder = case schemas {
-            [Reference(name:, ..), ..] -> {
-              let ref_name = name
-              naming.to_snake_case(ref_name) <> "_decoder()"
-            }
-            _ -> "decode.string"
-          }
-          let first_variant_name = case schemas {
-            [Reference(name:, ..), ..] -> {
-              let ref_name = name
-              let variant_type = naming.schema_to_type_name(ref_name)
-              "types." <> type_name <> variant_type
-            }
-            _ -> "types." <> type_name
-          }
-
-          // Build the "expected" list mirroring the discriminator values
-          // each variant arm matches above. When the spec supplies an
-          // explicit `mapping`, those keys win; otherwise each variant
-          // falls back to its ref name (matching `schema_utils.discriminator_value`
-          // semantics on lines 1099-1119).
-          let valid_disc_values =
-            schemas
-            |> list.filter_map(fn(s_ref) {
-              case s_ref {
-                Reference(ref:, name:) ->
-                  Ok(schema_utils.discriminator_value(disc, ref, name))
-                _ -> Error(Nil)
-              }
-            })
-            |> list.sort(string.compare)
-            |> string.join("|")
-
-          let sb =
-            sb
-            |> se.indent(2, "_ -> {")
-            |> se.indent(
-              3,
-              "use _ <- decode.then(decode.failure(Nil, \""
-                <> type_name
-                <> ": unknown discriminator '\" <> disc_value <> \"' (expected "
-                <> valid_disc_values
-                <> ")\"))",
-            )
-            |> se.indent(3, "use v <- decode.then(" <> first_ref_decoder <> ")")
-            |> se.indent(
-              3,
-              "decode.failure("
-                <> first_variant_name
-                <> "(v), \""
-                <> type_name
-                <> "\")",
-            )
-            |> se.indent(2, "}")
-            |> se.indent(1, "}")
-            |> se.line("}")
-            |> se.blank_line()
-
-          // json.parse wrapper
-          sb
-          |> se.line(
-            "pub fn "
-            <> fn_name
-            <> "(json_string: String) -> Result(types."
-            <> type_name
-            <> ", json.DecodeError) {",
-          )
-          |> se.indent(
-            1,
-            "json.parse(json_string, " <> decoder_fn_name <> "())",
-          )
-          |> se.line("}")
-          |> se.blank_line()
-        }
-
-        None -> {
-          // No discriminator: generate a decode.Decoder that tries each variant
-          let ref_variants =
-            list.filter_map(schemas, fn(s_ref) {
-              case s_ref {
-                Reference(name:, ..) -> {
-                  let ref_name = name
-                  Ok(ref_name)
-                }
-                _ -> Error(Nil)
-              }
-            })
-
-          let sb =
-            sb
-            |> se.line(
-              "pub fn "
-              <> decoder_fn_name
-              <> "() -> decode.Decoder(types."
-              <> type_name
-              <> ") {",
-            )
-
-          // Emit a strict-oneOf body. A `decode.one_of(first, [rest..])`
-          // chain is first-match (anyOf semantics); JSON Schema 2020-12
-          // §10.2.1.3 demands
-          // exactly-one-match for `oneOf`. Run each branch
-          // independently against the raw Dynamic, count successful
-          // matches, succeed iff exactly one matched, and emit a
-          // distinct failure diagnostic when 2+ branches matched.
-          let sb = case ref_variants {
-            [] ->
-              sb
-              |> se.indent(
-                1,
-                "decode.failure(types."
-                  <> type_name
-                  <> ", \""
-                  <> type_name
-                  <> "\")",
-              )
-            [first, ..] -> {
-              let first_variant_type = naming.schema_to_type_name(first)
-              let first_decoder = naming.to_snake_case(first) <> "_decoder()"
-              let sb =
-                sb
-                |> se.indent(1, "use raw <- decode.then(decode.dynamic)")
-              let sb =
-                list.index_fold(ref_variants, sb, fn(sb, ref_name, idx) {
-                  let variant_type = naming.schema_to_type_name(ref_name)
-                  let decoder = naming.to_snake_case(ref_name) <> "_decoder()"
-                  sb
-                  |> se.indent(
-                    1,
-                    "let r"
-                      <> int.to_string(idx)
-                      <> " = decode.run(raw, "
-                      <> decoder
-                      <> ") |> result.map(types."
-                      <> type_name
-                      <> variant_type
-                      <> ")",
-                  )
-                })
-              let attempts_list =
-                "["
-                <> string.join(
-                  list.index_map(ref_variants, fn(_, idx) {
-                    "r" <> int.to_string(idx)
-                  }),
-                  ", ",
-                )
-                <> "]"
-              sb
-              |> se.indent(
-                1,
-                "let oks = list.filter_map(" <> attempts_list <> ", fn(r) {",
-              )
-              |> se.indent(2, "case r {")
-              |> se.indent(3, "Ok(v) -> Ok(v)")
-              |> se.indent(3, "Error(_) -> Error(Nil)")
-              |> se.indent(2, "}")
-              |> se.indent(1, "})")
-              |> se.indent(1, "case oks {")
-              |> se.indent(2, "[single] -> decode.success(single)")
-              |> se.indent(
-                2,
-                "[first, _, ..] -> decode.failure(first, \""
-                  <> type_name
-                  <> ": matched multiple oneOf branches; expected exactly one\")",
-              )
-              |> se.indent(2, "[] -> {")
-              |> se.indent(
-                3,
-                "use fallback <- decode.then(" <> first_decoder <> ")",
-              )
-              |> se.indent(
-                3,
-                "decode.failure(types."
-                  <> type_name
-                  <> first_variant_type
-                  <> "(fallback), \""
-                  <> type_name
-                  <> ": no oneOf branch matched\")",
-              )
-              |> se.indent(2, "}")
-              |> se.indent(1, "}")
-            }
-          }
-
-          let sb =
-            sb
-            |> se.line("}")
-            |> se.blank_line()
-
-          // json.parse wrapper
-          sb
-          |> se.line(
-            "pub fn "
-            <> fn_name
-            <> "(json_string: String) -> Result(types."
-            <> type_name
-            <> ", json.DecodeError) {",
-          )
-          |> se.indent(
-            1,
-            "json.parse(json_string, " <> decoder_fn_name <> "())",
-          )
-          |> se.line("}")
-          |> se.blank_line()
-        }
+/// Generate decoder for a oneOf without a discriminator.
+///
+/// A `decode.one_of(first, [rest..])` chain is first-match (anyOf
+/// semantics); JSON Schema 2020-12 §10.2.1.3 demands exactly-one-match for
+/// `oneOf`. Run each branch independently against the raw Dynamic, count
+/// successful matches, succeed iff exactly one matched, and emit a
+/// distinct failure diagnostic when 2+ branches matched.
+fn generate_strict_oneof_decoder(
+  sb: se.StringBuilder,
+  names: Names,
+  schemas: List(SchemaRef),
+) -> se.StringBuilder {
+  let variants =
+    list.filter_map(schemas, fn(schema_ref) {
+      case schema_ref {
+        Reference(name:, ..) -> Ok(name)
+        Inline(_) -> Error(Nil)
       }
+    })
+  let sb = open_decoder(sb, names, qualified_type(names))
+  case variants {
+    [] ->
+      se.indent(
+        sb,
+        1,
+        "decode.failure("
+          <> qualified_type(names)
+          <> ", \""
+          <> names.type_name
+          <> "\")",
+      )
+    [first, ..] -> {
+      let sb = se.indent(sb, 1, "use raw <- decode.then(decode.dynamic)")
+      let sb =
+        list.index_fold(variants, sb, fn(sb, name, index) {
+          se.indent(
+            sb,
+            1,
+            "let r"
+              <> int.to_string(index)
+              <> " = decode.run(raw, "
+              <> component_decoder(name)
+              <> ") |> result.map("
+              <> variant_constructor(names, name)
+              <> ")",
+          )
+        })
+      let attempts =
+        list.index_map(variants, fn(_, index) { "r" <> int.to_string(index) })
+      sb
+      |> se.indent(
+        1,
+        "let oks = list.filter_map(["
+          <> string.join(attempts, ", ")
+          <> "], fn(r) {",
+      )
+      |> se.indent(2, "case r {")
+      |> se.indent(3, "Ok(v) -> Ok(v)")
+      |> se.indent(3, "Error(_) -> Error(Nil)")
+      |> se.indent(2, "}")
+      |> se.indent(1, "})")
+      |> se.indent(1, "case oks {")
+      |> se.indent(2, "[single] -> decode.success(single)")
+      |> se.indent(
+        2,
+        "[first, _, ..] -> decode.failure(first, \""
+          <> names.type_name
+          <> ": matched multiple oneOf branches; expected exactly one\")",
+      )
+      |> se.indent(2, "[] -> {")
+      |> se.indent(
+        3,
+        "use fallback <- decode.then(" <> component_decoder(first) <> ")",
+      )
+      |> se.indent(
+        3,
+        "decode.failure("
+          <> variant_constructor(names, first)
+          <> "(fallback), \""
+          <> names.type_name
+          <> ": no oneOf branch matched\")",
+      )
+      |> se.indent(2, "}")
+      |> se.indent(1, "}")
     }
   }
+  |> close_decoder(names, qualified_type(names))
 }
 
 /// Convert a SchemaRef to a decoder expression string.
@@ -1307,25 +892,22 @@ fn schema_ref_to_decoder(
   ctx: Context,
 ) -> String {
   case ref {
-    Inline(StringSchema(enum_values:, ..)) if enum_values != [] -> {
+    Inline(StringSchema(enum_values: [_, ..], ..)) ->
       // Inline enum: use the generated enum decoder
-      let decoder_name =
-        naming.to_snake_case(ir_build.inline_enum_type_name_for(
-          parent_name,
-          prop_name,
-          ctx,
-        ))
-      decoder_name <> "_decoder()"
-    }
-    Inline(ArraySchema(items:, ..)) -> {
+      component_decoder(ir_build.inline_enum_type_name_for(
+        parent_name,
+        prop_name,
+        ctx,
+      ))
+    Inline(ArraySchema(items:, ..)) ->
       // Array items skip the inline-enum decoder dispatch: the IR
       // promotes inline string-enums only on object properties, so an
       // `array of inline string-enum` type collapses to `List(String)`
       // and the decoder must use the plain primitive dispatch to
       // match.
-      let inner = decoder_for_array_items(items, parent_name, prop_name, ctx)
-      "decode.list(" <> inner <> ")"
-    }
+      "decode.list("
+      <> decoder_for_array_items(items, parent_name, prop_name, ctx)
+      <> ")"
     _ -> schema_dispatch.decoder_expr(ref)
   }
 }
@@ -1350,7 +932,7 @@ fn decoder_for_array_items(
 /// or otherwise spelled siblings (e.g. `<base>-list`) are caught
 /// alongside the literal `<base>List` form.
 fn synthetic_list_suffix_for(base: String, ctx: Context) -> String {
-  naming.synthetic_list_suffix_with_set(base, context.component_type_names(ctx))
+  naming.synthetic_list_suffix(base, context.component_type_names(ctx))
 }
 
 /// Add a doc comment if description is present.

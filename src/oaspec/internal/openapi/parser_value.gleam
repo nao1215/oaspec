@@ -7,6 +7,7 @@
 import gleam/dict.{type Dict}
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/result
 import oaspec/openapi.{
   type JsonValue, JsonArray, JsonBool, JsonFloat, JsonInt, JsonNull, JsonObject,
   JsonString,
@@ -17,22 +18,16 @@ import yay
 fn from_node(node: yay.Node) -> JsonValue {
   case node {
     yay.NodeNil -> JsonNull
-    yay.NodeStr(s) -> JsonString(s)
-    yay.NodeBool(b) -> JsonBool(b)
-    yay.NodeInt(i) -> JsonInt(i)
-    yay.NodeFloat(f) -> JsonFloat(f)
+    yay.NodeStr(value) -> JsonString(value)
+    yay.NodeBool(value) -> JsonBool(value)
+    yay.NodeInt(value) -> JsonInt(value)
+    yay.NodeFloat(value) -> JsonFloat(value)
     yay.NodeSeq(items) -> JsonArray(list.map(items, from_node))
     yay.NodeMap(entries) ->
-      JsonObject(
-        list.filter_map(entries, fn(entry) {
-          let #(k, v) = entry
-          case k {
-            yay.NodeStr(key) -> Ok(#(key, from_node(v)))
-            _ -> Error(Nil)
-          }
-        })
-        |> dict.from_list,
-      )
+      string_entries(entries)
+      |> list.map(fn(entry) { #(entry.0, from_node(entry.1)) })
+      |> dict.from_list
+      |> JsonObject
   }
 }
 
@@ -40,10 +35,10 @@ fn from_node(node: yay.Node) -> JsonValue {
 /// Returns None if the key is absent or nil.
 pub fn extract_optional(node: yay.Node, key: String) -> Option(JsonValue) {
   case yay.select_sugar(from: node, selector: key) {
-    Ok(yay.NodeNil) -> option.None
-    Ok(child) -> option.Some(from_node(child))
+    Ok(yay.NodeNil) -> None
+    Ok(child) -> Some(from_node(child))
     // nolint: thrown_away_error -- yay.SelectorError here only signals absent/mismatched key; absence is represented as None
-    Error(_) -> option.None
+    Error(_) -> None
   }
 }
 
@@ -88,33 +83,90 @@ pub fn optional_float(node: yay.Node, key: String) -> Option(Float) {
 /// `extract_optional_bool |> result.unwrap(None) |> option.unwrap(default)`
 /// chain.
 pub fn bool_default(node: yay.Node, key: String, default: Bool) -> Bool {
-  case optional_bool(node, key) {
-    Some(value) -> value
-    None -> default
-  }
+  option.unwrap(optional_bool(node, key), default)
 }
 
 /// Extract a string with a default.
 pub fn string_default(node: yay.Node, key: String, default: String) -> String {
-  case optional_string(node, key) {
-    Some(value) -> value
-    None -> default
-  }
+  option.unwrap(optional_string(node, key), default)
 }
 
 /// Extract a dict of JsonValues from a node at a given key.
 /// Returns empty dict if key is absent.
 pub fn extract_map(node: yay.Node, key: String) -> Dict(String, JsonValue) {
+  use _name, value <- map_entries(node, key)
+  from_node(value)
+}
+
+/// Extract a list of strings, or `[]` when the key is absent or holds
+/// anything else.
+pub fn string_list(node: yay.Node, key: String) -> List(String) {
+  case yay.extract_string_list(node, key) {
+    Ok(values) -> values
+    // nolint: thrown_away_error -- absence is the only meaningful outcome here; see optional_bool
+    Error(_) -> []
+  }
+}
+
+/// Parse the node at `key`, or return None when the key is absent.
+pub fn try_optional(
+  node: yay.Node,
+  key: String,
+  parse: fn(yay.Node) -> Result(a, error),
+) -> Result(Option(a), error) {
+  case yay.select_sugar(from: node, selector: key) {
+    Ok(child) -> parse(child) |> result.map(Some)
+    // nolint: thrown_away_error -- yay.SelectorError here only signals an absent key
+    Error(_) -> Ok(None)
+  }
+}
+
+/// Convert every string-keyed entry of the map at `key`. Returns an empty
+/// dict when the key is absent or does not hold a map.
+pub fn map_entries(
+  node: yay.Node,
+  key: String,
+  convert: fn(String, yay.Node) -> a,
+) -> Dict(String, a) {
   case yay.select_sugar(from: node, selector: key) {
     Ok(yay.NodeMap(entries)) ->
-      list.filter_map(entries, fn(entry) {
-        let #(k, v) = entry
-        case k {
-          yay.NodeStr(name) -> Ok(#(name, from_node(v)))
-          _ -> Error(Nil)
-        }
-      })
+      string_entries(entries)
+      |> list.map(fn(entry) { #(entry.0, convert(entry.0, entry.1)) })
       |> dict.from_list
     _ -> dict.new()
   }
+}
+
+/// Like `map_entries`, stopping at the first entry that fails to parse.
+pub fn try_map_entries(
+  node: yay.Node,
+  key: String,
+  parse: fn(String, yay.Node) -> Result(a, error),
+) -> Result(Dict(String, a), error) {
+  case yay.select_sugar(from: node, selector: key) {
+    Ok(yay.NodeMap(entries)) -> try_dict(string_entries(entries), parse)
+    _ -> Ok(dict.new())
+  }
+}
+
+/// Build a dict by parsing entries in order, stopping at the first failure.
+pub fn try_dict(
+  entries: List(#(String, yay.Node)),
+  parse: fn(String, yay.Node) -> Result(a, error),
+) -> Result(Dict(String, a), error) {
+  use parsed, #(key, node) <- list.try_fold(entries, dict.new())
+  use value <- result.map(parse(key, node))
+  dict.insert(parsed, key, value)
+}
+
+/// The entries of a map whose key is a string.
+pub fn string_entries(
+  entries: List(#(yay.Node, yay.Node)),
+) -> List(#(String, yay.Node)) {
+  list.filter_map(entries, fn(entry) {
+    case entry {
+      #(yay.NodeStr(key), node) -> Ok(#(key, node))
+      _ -> Error(Nil)
+    }
+  })
 }

@@ -1,14 +1,13 @@
 //// Helpers over the `oaspec/openapi` schema types.
 
-import gleam/list
+import gleam/dict.{type Dict}
 import gleam/option
-import gleam/result
-import gleam/string
+import oaspec/internal/openapi/resolver
 import oaspec/openapi.{
-  type OriginKind, type SchemaMetadata, type SchemaObject, type SchemaRef,
-  AllOfSchema, AnyOfSchema, ArraySchema, BooleanSchema, IntegerSchema,
-  NumberSchema, ObjectSchema, OneOfSchema, Reference, SchemaMetadata,
-  StringSchema, UserAuthored,
+  type Components, type OriginKind, type RefOr, type SchemaMetadata,
+  type SchemaObject, type SchemaRef, AllOfSchema, AnyOfSchema, ArraySchema,
+  BooleanSchema, Components, IntegerSchema, NumberSchema, ObjectSchema,
+  OneOfSchema, Ref, Reference, SchemaMetadata, StringSchema, UserAuthored, Value,
 }
 
 /// Create default metadata with no description, not nullable, not deprecated.
@@ -32,16 +31,39 @@ pub fn default_metadata() -> SchemaMetadata {
 
 /// Create a Reference from a $ref string, auto-extracting the name.
 pub fn make_reference(ref: String) -> SchemaRef {
-  let name = ref_to_schema_name(ref)
-  Reference(ref:, name:)
+  Reference(ref:, name: resolver.ref_to_name(ref))
 }
 
-/// Extract the schema name from a $ref string (last path segment).
-/// Example: "#/components/schemas/User" -> "User"
-fn ref_to_schema_name(ref: String) -> String {
-  string.split(ref, "/")
-  |> list.last
-  |> result.unwrap(ref)
+/// Components with every section empty.
+pub fn empty_components() -> Components(stage) {
+  Components(
+    schemas: dict.new(),
+    parameters: dict.new(),
+    request_bodies: dict.new(),
+    responses: dict.new(),
+    security_schemes: dict.new(),
+    path_items: dict.new(),
+    headers: dict.new(),
+    examples: dict.new(),
+    links: dict.new(),
+    callbacks: dict.new(),
+  )
+}
+
+/// Transform an inline value; a `$ref` passes through unchanged.
+pub fn map_ref_or(ref_or: RefOr(a), transform: fn(a) -> b) -> RefOr(b) {
+  case ref_or {
+    Ref(ref) -> Ref(ref)
+    Value(value) -> Value(transform(value))
+  }
+}
+
+/// `map_ref_or` over every value of a dict.
+pub fn map_ref_or_dict(
+  entries: Dict(key, RefOr(a)),
+  transform: fn(a) -> b,
+) -> Dict(key, RefOr(b)) {
+  dict.map_values(entries, fn(_key, ref_or) { map_ref_or(ref_or, transform) })
 }
 
 /// Check if a schema is nullable.
@@ -83,85 +105,20 @@ pub fn set_provenance(
   set_metadata(schema, meta)
 }
 
-/// Read the provenance of a schema. Unhoisted schemas return `UserAuthored`.
-pub fn get_provenance(schema: SchemaObject) -> OriginKind {
-  get_metadata(schema).provenance
-}
-
 /// Replace the metadata on a schema object.
 pub fn set_metadata(
   schema: SchemaObject,
-  meta: SchemaMetadata,
+  metadata: SchemaMetadata,
 ) -> SchemaObject {
   case schema {
-    StringSchema(format:, enum_values:, min_length:, max_length:, pattern:, ..) ->
-      StringSchema(
-        metadata: meta,
-        format:,
-        enum_values:,
-        min_length:,
-        max_length:,
-        pattern:,
-      )
-    IntegerSchema(
-      format:,
-      minimum:,
-      maximum:,
-      exclusive_minimum:,
-      exclusive_maximum:,
-      multiple_of:,
-      ..,
-    ) ->
-      IntegerSchema(
-        metadata: meta,
-        format:,
-        minimum:,
-        maximum:,
-        exclusive_minimum:,
-        exclusive_maximum:,
-        multiple_of:,
-      )
-    NumberSchema(
-      format:,
-      minimum:,
-      maximum:,
-      exclusive_minimum:,
-      exclusive_maximum:,
-      multiple_of:,
-      ..,
-    ) ->
-      NumberSchema(
-        metadata: meta,
-        format:,
-        minimum:,
-        maximum:,
-        exclusive_minimum:,
-        exclusive_maximum:,
-        multiple_of:,
-      )
-    BooleanSchema(..) -> BooleanSchema(metadata: meta)
-    ArraySchema(items:, min_items:, max_items:, unique_items:, ..) ->
-      ArraySchema(metadata: meta, items:, min_items:, max_items:, unique_items:)
-    ObjectSchema(
-      properties:,
-      required:,
-      additional_properties:,
-      min_properties:,
-      max_properties:,
-      ..,
-    ) ->
-      ObjectSchema(
-        metadata: meta,
-        properties:,
-        required:,
-        additional_properties:,
-        min_properties:,
-        max_properties:,
-      )
-    AllOfSchema(schemas:, ..) -> AllOfSchema(metadata: meta, schemas:)
-    OneOfSchema(schemas:, discriminator:, ..) ->
-      OneOfSchema(metadata: meta, schemas:, discriminator:)
-    AnyOfSchema(schemas:, discriminator:, ..) ->
-      AnyOfSchema(metadata: meta, schemas:, discriminator:)
+    StringSchema(..) -> StringSchema(..schema, metadata:)
+    IntegerSchema(..) -> IntegerSchema(..schema, metadata:)
+    NumberSchema(..) -> NumberSchema(..schema, metadata:)
+    BooleanSchema(..) -> BooleanSchema(metadata:)
+    ArraySchema(..) -> ArraySchema(..schema, metadata:)
+    ObjectSchema(..) -> ObjectSchema(..schema, metadata:)
+    AllOfSchema(..) -> AllOfSchema(..schema, metadata:)
+    OneOfSchema(..) -> OneOfSchema(..schema, metadata:)
+    AnyOfSchema(..) -> AnyOfSchema(..schema, metadata:)
   }
 }

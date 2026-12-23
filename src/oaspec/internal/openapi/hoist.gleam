@@ -2,17 +2,18 @@ import gleam/dict.{type Dict}
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
-import gleam/string
 import oaspec/internal/openapi/schema
+import oaspec/internal/openapi/spec
 import oaspec/internal/util/http
 import oaspec/internal/util/naming
 import oaspec/openapi.{
   type OpenApiSpec, type OriginKind, type PathItem, type RefOr,
   type SchemaObject, type SchemaRef, AllOfSchema, AnyOfSchema, ArraySchema,
-  Components, HoistedAdditionalProperties, HoistedAllOfPart, HoistedAnyOfVariant,
-  HoistedArrayItem, HoistedOneOfVariant, HoistedParameter, HoistedProperty,
-  HoistedRequestBody, HoistedResponse, Inline, ObjectSchema, OneOfSchema,
-  OpenApiSpec, PathItem, Ref, Reference, Typed, Value,
+  BooleanSchema, Components, HoistedAdditionalProperties, HoistedAllOfPart,
+  HoistedAnyOfVariant, HoistedArrayItem, HoistedOneOfVariant, HoistedParameter,
+  HoistedProperty, HoistedRequestBody, HoistedResponse, Inline, IntegerSchema,
+  NumberSchema, ObjectSchema, OneOfSchema, OpenApiSpec, PathItem, Ref, Reference,
+  StringSchema, Typed, Value,
 }
 
 /// Accumulated state during the hoisting traversal.
@@ -66,18 +67,7 @@ pub fn hoist(spec: OpenApiSpec(stage)) -> OpenApiSpec(stage) {
       case dict.is_empty(state.new_schemas) {
         True -> None
         False ->
-          Some(Components(
-            schemas: final_schemas,
-            parameters: dict.new(),
-            request_bodies: dict.new(),
-            responses: dict.new(),
-            security_schemes: dict.new(),
-            path_items: dict.new(),
-            headers: dict.new(),
-            examples: dict.new(),
-            links: dict.new(),
-            callbacks: dict.new(),
-          ))
+          Some(Components(..schema.empty_components(), schemas: final_schemas))
       }
   }
 
@@ -101,25 +91,9 @@ fn make_unique_name(
   base_name: String,
   state: HoistState,
 ) -> #(String, HoistState) {
-  let type_name = naming.schema_to_type_name(base_name)
-  case
-    dict.has_key(state.existing_names, base_name)
-    || dict.has_key(state.existing_type_names, type_name)
-  {
-    False -> {
-      let state =
-        HoistState(
-          ..state,
-          existing_names: dict.insert(state.existing_names, base_name, Nil),
-          existing_type_names: dict.insert(
-            state.existing_type_names,
-            type_name,
-            Nil,
-          ),
-        )
-      #(base_name, state)
-    }
-    True -> find_unique_name(base_name, 2, state)
+  case claim_name(base_name, state) {
+    Ok(state) -> #(base_name, state)
+    Error(Nil) -> find_unique_name(base_name, 2, state)
   }
 }
 
@@ -130,25 +104,32 @@ fn find_unique_name(
   state: HoistState,
 ) -> #(String, HoistState) {
   let candidate = base_name <> int.to_string(suffix)
-  let type_name = naming.schema_to_type_name(candidate)
-  case
-    dict.has_key(state.existing_names, candidate)
+  case claim_name(candidate, state) {
+    Ok(state) -> #(candidate, state)
+    Error(Nil) -> find_unique_name(base_name, suffix + 1, state)
+  }
+}
+
+/// Reserve a schema name, unless it or its generated type name is taken.
+fn claim_name(name: String, state: HoistState) -> Result(HoistState, Nil) {
+  let type_name = naming.schema_to_type_name(name)
+  let taken =
+    dict.has_key(state.existing_names, name)
     || dict.has_key(state.existing_type_names, type_name)
-  {
-    False -> {
-      let state =
+  case taken {
+    True -> Error(Nil)
+    False ->
+      Ok(
         HoistState(
           ..state,
-          existing_names: dict.insert(state.existing_names, candidate, Nil),
+          existing_names: dict.insert(state.existing_names, name, Nil),
           existing_type_names: dict.insert(
             state.existing_type_names,
             type_name,
             Nil,
           ),
-        )
-      #(candidate, state)
-    }
-    True -> find_unique_name(base_name, suffix + 1, state)
+        ),
+      )
   }
 }
 
@@ -166,35 +147,18 @@ fn hoist_schema_ref(
 ) -> #(SchemaRef, HoistState) {
   case schema_ref {
     Reference(..) -> #(schema_ref, state)
-    Inline(schema_obj) -> {
+    Inline(schema_obj) ->
       case needs_hoisting(schema_obj) {
         False -> #(schema_ref, state)
-        True -> {
-          // Recursively hoist nested schemas within this object first (depth-first)
-          let base_name =
-            naming.to_pascal_case(name_prefix)
-            <> naming.to_pascal_case(name_suffix)
-          let #(hoisted_obj, state) =
-            hoist_within_schema(schema_obj, base_name, state)
-          let hoisted_obj = schema.set_provenance(hoisted_obj, origin)
-
-          // Generate unique name and insert into new_schemas
-          let #(unique_name, state) = make_unique_name(base_name, state)
-          let state =
-            HoistState(
-              ..state,
-              new_schemas: dict.insert(
-                state.new_schemas,
-                unique_name,
-                Inline(hoisted_obj),
-              ),
-            )
-
-          let ref = "#/components/schemas/" <> unique_name
-          #(schema.make_reference(ref), state)
-        }
+        True ->
+          hoist_schema_ref_always(
+            schema_ref,
+            name_prefix,
+            name_suffix,
+            origin,
+            state,
+          )
       }
-    }
   }
 }
 
@@ -212,23 +176,32 @@ fn hoist_schema_ref_always(
     Inline(schema_obj) -> {
       let base_name =
         naming.to_pascal_case(name_prefix) <> naming.to_pascal_case(name_suffix)
+      // Nested schemas go first (depth-first), so they claim their names
+      // before the schema that contains them.
       let #(hoisted_obj, state) =
         hoist_within_schema(schema_obj, base_name, state)
-      let hoisted_obj = schema.set_provenance(hoisted_obj, origin)
       let #(unique_name, state) = make_unique_name(base_name, state)
-      let state =
-        HoistState(
-          ..state,
-          new_schemas: dict.insert(
-            state.new_schemas,
-            unique_name,
-            Inline(hoisted_obj),
-          ),
-        )
-      let ref = "#/components/schemas/" <> unique_name
-      #(schema.make_reference(ref), state)
+      #(
+        schema.make_reference("#/components/schemas/" <> unique_name),
+        put_new_schema(
+          state,
+          unique_name,
+          schema.set_provenance(hoisted_obj, origin),
+        ),
+      )
     }
   }
+}
+
+fn put_new_schema(
+  state: HoistState,
+  name: String,
+  schema_obj: SchemaObject,
+) -> HoistState {
+  HoistState(
+    ..state,
+    new_schemas: dict.insert(state.new_schemas, name, Inline(schema_obj)),
+  )
 }
 
 /// Recursively hoist within a SchemaObject's children.
@@ -241,14 +214,9 @@ fn hoist_within_schema(
     ObjectSchema(properties:, additional_properties:, ..) as obj -> {
       // Hoist each property
       let #(new_props, state) =
-        dict.to_list(properties)
-        |> list.fold(#(dict.new(), state), fn(acc, entry) {
-          let #(props_acc, state) = acc
-          let #(prop_name, prop_ref) = entry
-          let origin = HoistedProperty(parent: name_prefix, property: prop_name)
-          let #(hoisted_ref, state) =
-            hoist_schema_ref(prop_ref, name_prefix, prop_name, origin, state)
-          #(dict.insert(props_acc, prop_name, hoisted_ref), state)
+        map_fold_values(properties, state, fn(name, property, state) {
+          let origin = HoistedProperty(parent: name_prefix, property: name)
+          hoist_schema_ref(property, name_prefix, name, origin, state)
         })
 
       // Hoist additional_properties if present
@@ -288,97 +256,100 @@ fn hoist_within_schema(
       #(ArraySchema(..arr, items: hoisted_items), state)
     }
 
-    OneOfSchema(metadata:, schemas:, discriminator:) -> {
-      let #(hoisted_schemas_rev, state) =
-        list.index_fold(schemas, #([], state), fn(acc, s_ref, idx) {
-          let #(schemas_acc, state) = acc
-          let suffix = "Variant" <> int.to_string(idx)
-          let #(hoisted, state) =
-            hoist_schema_ref_always(
-              s_ref,
-              name_prefix,
-              suffix,
-              HoistedOneOfVariant(parent: name_prefix, index: idx),
-              state,
-            )
-          #([hoisted, ..schemas_acc], state)
-        })
-      #(
-        OneOfSchema(
-          metadata:,
-          schemas: list.reverse(hoisted_schemas_rev),
-          discriminator:,
-        ),
-        state,
-      )
+    OneOfSchema(schemas:, ..) as one_of -> {
+      let #(schemas, state) =
+        hoist_variants(schemas, name_prefix, HoistedOneOfVariant, state)
+      #(OneOfSchema(..one_of, schemas:), state)
     }
 
-    AnyOfSchema(metadata:, schemas:, discriminator:) -> {
-      let #(hoisted_schemas_rev, state) =
-        list.index_fold(schemas, #([], state), fn(acc, s_ref, idx) {
-          let #(schemas_acc, state) = acc
-          let suffix = "Variant" <> int.to_string(idx)
-          let #(hoisted, state) =
-            hoist_schema_ref_always(
-              s_ref,
-              name_prefix,
-              suffix,
-              HoistedAnyOfVariant(parent: name_prefix, index: idx),
-              state,
-            )
-          #([hoisted, ..schemas_acc], state)
-        })
-      #(
-        AnyOfSchema(
-          metadata:,
-          schemas: list.reverse(hoisted_schemas_rev),
-          discriminator:,
-        ),
-        state,
-      )
+    AnyOfSchema(schemas:, ..) as any_of -> {
+      let #(schemas, state) =
+        hoist_variants(schemas, name_prefix, HoistedAnyOfVariant, state)
+      #(AnyOfSchema(..any_of, schemas:), state)
     }
 
-    AllOfSchema(metadata:, schemas:) -> {
-      let #(hoisted_schemas_rev, state) =
-        list.index_fold(schemas, #([], state), fn(acc, s_ref, idx) {
-          let #(schemas_acc, state) = acc
-          let suffix = "Part" <> int.to_string(idx)
-          let #(hoisted, state) =
-            hoist_schema_ref(
-              s_ref,
-              name_prefix,
-              suffix,
-              HoistedAllOfPart(parent: name_prefix, index: idx),
-              state,
-            )
-          // Mark hoisted allOf parts as internal so they don't appear
-          // in the public generated API (types, decoders, encoders).
-          let state = case hoisted {
-            Reference(name:, ..) ->
-              case dict.get(state.new_schemas, name) {
-                Ok(Inline(obj)) ->
-                  HoistState(
-                    ..state,
-                    new_schemas: dict.insert(
-                      state.new_schemas,
-                      name,
-                      Inline(schema.set_internal(obj)),
-                    ),
-                  )
-                _ -> state
-              }
-            _ -> state
-          }
-          #([hoisted, ..schemas_acc], state)
-        })
-      #(
-        AllOfSchema(metadata:, schemas: list.reverse(hoisted_schemas_rev)),
-        state,
-      )
+    AllOfSchema(schemas:, ..) as all_of -> {
+      let #(schemas, state) = {
+        use part, index, state <- index_map_fold(schemas, state)
+        let #(hoisted, state) =
+          hoist_schema_ref(
+            part,
+            name_prefix,
+            "Part" <> int.to_string(index),
+            HoistedAllOfPart(parent: name_prefix, index:),
+            state,
+          )
+        #(hoisted, mark_internal(hoisted, state))
+      }
+      #(AllOfSchema(..all_of, schemas:), state)
     }
 
-    _ -> #(schema_obj, state)
+    StringSchema(..)
+    | IntegerSchema(..)
+    | NumberSchema(..)
+    | BooleanSchema(..) -> #(schema_obj, state)
   }
+}
+
+fn hoist_variants(
+  variants: List(SchemaRef),
+  name_prefix: String,
+  to_origin: fn(String, Int) -> OriginKind,
+  state: HoistState,
+) -> #(List(SchemaRef), HoistState) {
+  use variant, index, state <- index_map_fold(variants, state)
+  hoist_schema_ref_always(
+    variant,
+    name_prefix,
+    "Variant" <> int.to_string(index),
+    to_origin(name_prefix, index),
+    state,
+  )
+}
+
+/// Mark a hoisted allOf part as internal so it does not appear in the
+/// public generated API (types, decoders, encoders): its properties are
+/// merged into the allOf. A union is not merged, the generated record has a
+/// field of its type, so it stays public.
+fn mark_internal(schema_ref: SchemaRef, state: HoistState) -> HoistState {
+  case schema_ref {
+    Reference(name:, ..) ->
+      case dict.get(state.new_schemas, name) {
+        Ok(Inline(OneOfSchema(..))) | Ok(Inline(AnyOfSchema(..))) -> state
+        Ok(Inline(schema_obj)) ->
+          put_new_schema(state, name, schema.set_internal(schema_obj))
+        Ok(Reference(..)) | Error(Nil) -> state
+      }
+    Inline(_) -> state
+  }
+}
+
+fn index_map_fold(
+  items: List(a),
+  state: HoistState,
+  transform: fn(a, Int, HoistState) -> #(b, HoistState),
+) -> #(List(b), HoistState) {
+  let #(transformed, state) =
+    list.index_fold(items, #([], state), fn(acc, item, index) {
+      let #(transformed, state) = acc
+      let #(item, state) = transform(item, index, state)
+      #([item, ..transformed], state)
+    })
+  #(list.reverse(transformed), state)
+}
+
+fn map_fold_values(
+  entries: Dict(key, a),
+  state: HoistState,
+  transform: fn(key, a, HoistState) -> #(a, HoistState),
+) -> #(Dict(key, a), HoistState) {
+  dict.to_list(entries)
+  |> list.fold(#(entries, state), fn(acc, entry) {
+    let #(transformed, state) = acc
+    let #(key, value) = entry
+    let #(value, state) = transform(key, value, state)
+    #(dict.insert(transformed, key, value), state)
+  })
 }
 
 /// Hoist schemas within component schemas.
@@ -386,18 +357,14 @@ fn hoist_component_schemas(
   schemas: Dict(String, SchemaRef),
   state: HoistState,
 ) -> #(Dict(String, SchemaRef), HoistState) {
-  dict.to_list(schemas)
-  |> list.fold(#(dict.new(), state), fn(acc, entry) {
-    let #(result, state) = acc
-    let #(name, schema_ref) = entry
-    case schema_ref {
-      Inline(schema_obj) -> {
-        let #(hoisted_obj, state) = hoist_within_schema(schema_obj, name, state)
-        #(dict.insert(result, name, Inline(hoisted_obj)), state)
-      }
-      Reference(..) -> #(dict.insert(result, name, schema_ref), state)
+  use name, schema_ref, state <- map_fold_values(schemas, state)
+  case schema_ref {
+    Inline(schema_obj) -> {
+      let #(hoisted, state) = hoist_within_schema(schema_obj, name, state)
+      #(Inline(hoisted), state)
     }
-  })
+    Reference(..) -> #(schema_ref, state)
+  }
 }
 
 /// Walk all paths and operations, hoisting inline schemas.
@@ -405,18 +372,14 @@ fn hoist_paths(
   paths: Dict(String, RefOr(PathItem(stage))),
   state: HoistState,
 ) -> #(Dict(String, RefOr(PathItem(stage))), HoistState) {
-  dict.to_list(paths)
-  |> list.fold(#(dict.new(), state), fn(acc, entry) {
-    let #(result, state) = acc
-    let #(path, ref_or_path_item) = entry
-    case ref_or_path_item {
-      Ref(_) -> #(dict.insert(result, path, ref_or_path_item), state)
-      Value(path_item) -> {
-        let #(hoisted_item, state) = hoist_path_item(path_item, path, state)
-        #(dict.insert(result, path, Value(hoisted_item)), state)
-      }
+  use path, ref_or_path_item, state <- map_fold_values(paths, state)
+  case ref_or_path_item {
+    Ref(_) -> #(ref_or_path_item, state)
+    Value(path_item) -> {
+      let #(hoisted, state) = hoist_path_item(path_item, path, state)
+      #(Value(hoisted), state)
     }
-  })
+  }
 }
 
 /// Hoist schemas within a single PathItem.
@@ -465,15 +428,7 @@ fn hoist_maybe_operation(
   case maybe_op {
     None -> #(None, state)
     Some(operation) -> {
-      let op_id = case operation.operation_id {
-        Some(id) -> id
-        None ->
-          method
-          <> "_"
-          <> string.replace(path, "/", "_")
-          |> string.replace("{", "")
-          |> string.replace("}", "")
-      }
+      let op_id = spec.operation_id(operation, method, path)
       let #(hoisted_op, state) = hoist_operation(operation, op_id, state)
       #(Some(hoisted_op), state)
     }
@@ -514,43 +469,32 @@ fn hoist_parameters(
   op_id: String,
   state: HoistState,
 ) -> #(List(RefOr(openapi.Parameter(stage))), HoistState) {
-  // Build params_rev with prepend (O(1) per step), reverse once at the
-  // end. Replaces the prior `list.append(acc, [x])` shape that was
-  // O(N²) on the parameter count — observable on operations with many
-  // parameters in large specs.
-  let #(params_rev, state) =
-    list.fold(params, #([], state), fn(acc, ref_or_param) {
-      let #(params_acc, state) = acc
-      case ref_or_param {
-        Ref(_) -> #([ref_or_param, ..params_acc], state)
-        Value(param) -> {
-          case param.payload {
-            openapi.ParameterSchema(schema_ref) -> {
-              let suffix = "Param" <> naming.to_pascal_case(param.name)
-              let #(hoisted, state) =
-                hoist_schema_ref(
-                  schema_ref,
-                  op_id,
-                  suffix,
-                  HoistedParameter(operation_id: op_id, name: param.name),
-                  state,
-                )
-              let new_param =
-                openapi.Parameter(
-                  ..param,
-                  payload: openapi.ParameterSchema(hoisted),
-                )
-              #([Value(new_param), ..params_acc], state)
-            }
-            openapi.ParameterContent(_) -> #(
-              [ref_or_param, ..params_acc],
-              state,
-            )
-          }
-        }
-      }
-    })
-  #(list.reverse(params_rev), state)
+  use ref_or_parameter, _index, state <- index_map_fold(params, state)
+  case ref_or_parameter {
+    Value(
+      openapi.Parameter(payload: openapi.ParameterSchema(schema_ref), ..) as parameter,
+    ) -> {
+      let #(hoisted, state) =
+        hoist_schema_ref(
+          schema_ref,
+          op_id,
+          "Param" <> naming.to_pascal_case(parameter.name),
+          HoistedParameter(operation_id: op_id, name: parameter.name),
+          state,
+        )
+      #(
+        Value(
+          openapi.Parameter(
+            ..parameter,
+            payload: openapi.ParameterSchema(hoisted),
+          ),
+        ),
+        state,
+      )
+    }
+    Value(openapi.Parameter(payload: openapi.ParameterContent(_), ..))
+    | Ref(_) -> #(ref_or_parameter, state)
+  }
 }
 
 /// Hoist schemas within a RequestBody.
@@ -559,28 +503,15 @@ fn hoist_request_body(
   op_id: String,
   state: HoistState,
 ) -> #(openapi.RequestBody(stage), HoistState) {
-  let #(new_content, state) =
-    dict.to_list(rb.content)
-    |> list.fold(#(dict.new(), state), fn(acc, entry) {
-      let #(result, state) = acc
-      let #(media_type_name, media_type) = entry
-      case media_type.schema {
-        Some(schema_ref) -> {
-          let #(hoisted, state) =
-            hoist_schema_ref(
-              schema_ref,
-              op_id,
-              "Request",
-              HoistedRequestBody(operation_id: op_id),
-              state,
-            )
-          let mt = openapi.MediaType(..media_type, schema: Some(hoisted))
-          #(dict.insert(result, media_type_name, mt), state)
-        }
-        None -> #(dict.insert(result, media_type_name, media_type), state)
-      }
-    })
-  #(openapi.RequestBody(..rb, content: new_content), state)
+  let #(content, state) =
+    hoist_content(
+      rb.content,
+      op_id,
+      "Request",
+      HoistedRequestBody(operation_id: op_id),
+      state,
+    )
+  #(openapi.RequestBody(..rb, content:), state)
 }
 
 /// Hoist schemas within response definitions.
@@ -589,45 +520,38 @@ fn hoist_responses(
   op_id: String,
   state: HoistState,
 ) -> #(Dict(openapi.HttpStatusCode, RefOr(openapi.Response(stage))), HoistState) {
-  dict.to_list(responses)
-  |> list.fold(#(dict.new(), state), fn(acc, entry) {
-    let #(result, state) = acc
-    let #(status_code, ref_or_response) = entry
-    case ref_or_response {
-      Ref(_) -> #(dict.insert(result, status_code, ref_or_response), state)
-      Value(response) -> {
-        let #(new_content, state) =
-          dict.to_list(response.content)
-          |> list.fold(#(dict.new(), state), fn(ct_acc, ct_entry) {
-            let #(ct_result, state) = ct_acc
-            let #(media_type_name, media_type) = ct_entry
-            case media_type.schema {
-              Some(schema_ref) -> {
-                let suffix = "Response" <> http.status_code_suffix(status_code)
-                let #(hoisted, state) =
-                  hoist_schema_ref(
-                    schema_ref,
-                    op_id,
-                    suffix,
-                    HoistedResponse(
-                      operation_id: op_id,
-                      status: http.status_code_suffix(status_code),
-                    ),
-                    state,
-                  )
-                let mt = openapi.MediaType(..media_type, schema: Some(hoisted))
-                #(dict.insert(ct_result, media_type_name, mt), state)
-              }
-              None -> #(
-                dict.insert(ct_result, media_type_name, media_type),
-                state,
-              )
-            }
-          })
-        let hoisted_response =
-          openapi.Response(..response, content: new_content)
-        #(dict.insert(result, status_code, Value(hoisted_response)), state)
-      }
+  use status_code, ref_or_response, state <- map_fold_values(responses, state)
+  case ref_or_response {
+    Ref(_) -> #(ref_or_response, state)
+    Value(response) -> {
+      let status = http.status_code_suffix(status_code)
+      let #(content, state) =
+        hoist_content(
+          response.content,
+          op_id,
+          "Response" <> status,
+          HoistedResponse(operation_id: op_id, status:),
+          state,
+        )
+      #(Value(openapi.Response(..response, content:)), state)
     }
-  })
+  }
+}
+
+fn hoist_content(
+  content: Dict(String, openapi.MediaType),
+  op_id: String,
+  name_suffix: String,
+  origin: OriginKind,
+  state: HoistState,
+) -> #(Dict(String, openapi.MediaType), HoistState) {
+  use _name, media_type, state <- map_fold_values(content, state)
+  case media_type.schema {
+    Some(schema_ref) -> {
+      let #(hoisted, state) =
+        hoist_schema_ref(schema_ref, op_id, name_suffix, origin, state)
+      #(openapi.MediaType(..media_type, schema: Some(hoisted)), state)
+    }
+    None -> #(media_type, state)
+  }
 }

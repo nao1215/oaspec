@@ -4,7 +4,6 @@ import gleam/option.{None}
 import gleam/string
 import oaspec/config
 import oaspec/internal/codegen/context
-import oaspec/internal/openapi/dedup
 import oaspec/internal/openapi/hoist
 import oaspec/internal/openapi/parser
 import oaspec/internal/openapi/resolve
@@ -33,7 +32,6 @@ pub fn make_ctx(spec_path: String) -> context.Context {
   let assert Ok(spec) = parser.parse_file(spec_path)
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let cfg =
     config.Config(
       input: spec_path,

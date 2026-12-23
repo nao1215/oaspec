@@ -3,7 +3,7 @@ import gleam/list
 import gleam/option
 import gleam/string
 import gleeunit/should
-import oaspec/internal/openapi/parser
+import oaspec
 import oaspec/openapi
 import oaspec_support as support
 
@@ -75,12 +75,7 @@ pub fn parser_smoke_test() {
   let _ = support.parser_rejects_duplicate_components_response_name_case()
   let _ = support.parser_rejects_yaml_alias_without_anchor_case()
   let _ = support.parser_rejects_yaml_alias_with_no_matching_anchor_path_case()
-  let _ =
-    support.parse_string_with_limits_accepts_input_under_default_cap_case()
-  let _ = support.parse_string_with_limits_rejects_input_over_byte_cap_case()
-  let _ =
-    support.parse_string_with_limits_default_limits_match_documented_caps_case()
-  let _ = support.parse_json_string_with_locations_returns_same_spec_case()
+  let _ = support.parse_string_byte_cap_case()
   let _ = support.parse_json_string_with_locations_index_is_empty_case()
   let _ = support.parse_string_or_json_with_locations_routes_json_test_case()
   let _ = support.parse_string_or_json_with_locations_routes_yaml_test_case()
@@ -218,7 +213,7 @@ pub fn parser_rejects_non_string_ref_in_every_components_section_test() {
       <> "components:\n  "
       <> section
       <> ":\n    Entry:\n      $ref: 123\n"
-    let assert Error(d) = parser.parse_string(yaml)
+    let assert Error(d) = oaspec.parse_string(yaml)
     d.code |> should.equal("invalid_value")
     string.contains(d.pointer, "components." <> section <> ".Entry")
     |> should.be_true()
@@ -241,7 +236,7 @@ paths:
         '200':
           description: ok
 "
-  let assert Ok(_) = parser.parse_string(yaml)
+  let assert Ok(_) = oaspec.parse_string(yaml)
 }
 
 pub fn parser_rejects_request_body_without_content_test() {
@@ -260,15 +255,25 @@ paths:
         '200':
           description: ok
 "
-  let assert Error(d) = parser.parse_string(yaml)
+  let assert Error(d) = oaspec.parse_string(yaml)
   d.code |> should.equal("missing_field")
 }
 
 pub fn parse_string_reads_a_top_level_array_as_json_test() {
-  // A document that starts with `[` goes to the JSON parser, which points
-  // at the first character for the missing `openapi` field.
-  let assert Error(d) = parser.parse_string("[1, 2]")
-  #(d.code, d.source_loc, d.message)
+  // A document that starts with `[` goes to the JSON parser, which has no
+  // source positions; the same array in YAML block style points at its
+  // first character.
+  let reported = fn(document) {
+    let assert Error(d) = oaspec.parse_string(document)
+    #(d.code, d.source_loc, d.message)
+  }
+  reported("[1, 2]")
+  |> should.equal(#(
+    "missing_field",
+    openapi.NoSourceLoc,
+    "Missing required field: openapi",
+  ))
+  reported("- 1\n- 2\n")
   |> should.equal(#(
     "missing_field",
     openapi.SourceLoc(1, 1),
@@ -280,7 +285,7 @@ pub fn duplicate_security_scheme_names_keep_the_last_test() {
   // Only components.responses rejects a repeated name; the other
   // components sections, securitySchemes among them, keep the last entry.
   let assert Ok(spec) =
-    parser.parse_string(
+    oaspec.parse_string(
       "openapi: 3.0.0
 info: { title: T, version: '1' }
 paths: {}

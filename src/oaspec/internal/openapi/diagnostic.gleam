@@ -172,7 +172,7 @@ pub fn capability(
   )
 }
 
-pub fn validation(
+fn validation(
   path path: String,
   detail detail: String,
   severity severity: Severity,

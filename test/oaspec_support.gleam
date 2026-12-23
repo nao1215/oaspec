@@ -6,6 +6,7 @@ import gleam/result
 import gleam/string
 import gleeunit
 import gleeunit/should
+import oaspec
 import oaspec/config
 import oaspec/internal/capability
 import oaspec/internal/codegen/client as client_gen
@@ -22,7 +23,6 @@ import oaspec/internal/codegen/validate
 import oaspec/internal/config_check
 import oaspec/internal/generate
 import oaspec/internal/openapi/capability_check
-import oaspec/internal/openapi/dedup
 import oaspec/internal/openapi/diagnostic
 import oaspec/internal/openapi/filter
 import oaspec/internal/openapi/hoist
@@ -686,7 +686,7 @@ pub fn filter_apply_keeps_a_path_whose_only_operation_is_not_get_case() {
       <> ":\n      operationId: only_"
       <> method
       <> "\n      responses:\n        '204':\n          description: ok\n"
-    let assert Ok(unresolved) = parser.parse_string(yaml)
+    let assert Ok(unresolved) = oaspec.parse_string(yaml)
     let assert Ok(resolved) = resolve.resolve(unresolved)
     filter.apply(resolved, config.Include(tags: [], paths: ["/x"]))
     |> fn(s) { dict.keys(s.paths) }
@@ -810,14 +810,27 @@ pub fn reachability_prune_pipeline_omits_dead_types_in_generated_output_case() {
 }
 
 pub fn filter_path_matches_exact_and_glob_case() {
-  filter.path_matches("/repos/foo", ["/repos/**"]) |> should.be_true
-  filter.path_matches("/repos/foo/bar", ["/repos/**"]) |> should.be_true
+  path_is_kept("/repos/foo", "/repos/**") |> should.be_true
+  path_is_kept("/repos/foo/bar", "/repos/**") |> should.be_true
   // `/repos/**` requires an extending segment; `/repos` itself does
   // NOT match the glob form (callers list it explicitly when needed).
-  filter.path_matches("/repos", ["/repos/**"]) |> should.be_false
-  filter.path_matches("/repository/foo", ["/repos/**"]) |> should.be_false
-  filter.path_matches("/repos", ["/repos"]) |> should.be_true
-  filter.path_matches("/repos/foo", ["/repos"]) |> should.be_false
+  path_is_kept("/repos", "/repos/**") |> should.be_false
+  path_is_kept("/repository/foo", "/repos/**") |> should.be_false
+  path_is_kept("/repos", "/repos") |> should.be_true
+  path_is_kept("/repos/foo", "/repos") |> should.be_false
+}
+
+fn path_is_kept(path: String, pattern: String) -> Bool {
+  let assert Ok(unresolved) =
+    oaspec.parse_string(
+      "openapi: 3.0.0\ninfo: { title: x, version: '1' }\npaths:\n  "
+      <> path
+      <> ":\n    get: { responses: { '204': { description: ok } } }\n",
+    )
+  let assert Ok(resolved) = resolve.resolve(unresolved)
+  let filtered =
+    filter.apply(resolved, config.Include(tags: [], paths: [pattern]))
+  dict.has_key(filtered.paths, path)
 }
 
 fn make_default_cfg() -> config.Config {
@@ -866,7 +879,7 @@ pub fn parse_file_not_found_case() {
 // REST OpenAPI is ~12 MB). Routing every JSON file through yamerl
 // caused effective hangs (>>10 minutes for what should be a few
 // seconds), so `.json` inputs go through OTP's `json:decode/3` via
-// `parser.parse_json_string`. The semantic shape of the resulting
+// `parse_json_string_with_locations`. The semantic shape of the resulting
 // `OpenApiSpec` is identical to the YAML path; these tests pin that
 // invariant so a future change to the JSON FFI doesn't silently
 // drift from yamerl behaviour.
@@ -878,7 +891,7 @@ pub fn parse_json_string_minimal_spec_case() {
       \"info\": {\"title\": \"JSON API\", \"version\": \"2.5.0\"},
       \"paths\": {}
     }"
-  let assert Ok(spec) = parser.parse_json_string(json)
+  let assert Ok(spec) = oaspec.parse_string(json)
   spec.openapi |> should.equal("3.0.3")
   spec.info.title |> should.equal("JSON API")
   spec.info.version |> should.equal("2.5.0")
@@ -913,7 +926,7 @@ pub fn parse_json_string_preserves_required_array_order_case() {
         }
       }
     }"
-  let assert Ok(spec) = parser.parse_json_string(json)
+  let assert Ok(spec) = oaspec.parse_string(json)
   let assert Some(components) = spec.components
   let assert Ok(openapi.Inline(openapi.ObjectSchema(required:, ..))) =
     dict.get(components.schemas, "Pinned")
@@ -951,7 +964,7 @@ pub fn parse_json_string_rejects_malformed_case() {
       \"info\": {\"title\": \"\", \"version\": \"\"},
       \"paths\": {}
     }extra"
-  let result = parser.parse_json_string(bad_json)
+  let result = oaspec.parse_string(bad_json)
   should.be_error(result)
 }
 
@@ -962,8 +975,8 @@ pub fn parse_json_string_malformed_has_diagnostic_shape_case() {
   // JSON input, so a regression that returned a bare `String` error or
   // dropped the severity/phase fields surfaces as a failing test
   // instead of a silent contract drift.
-  let bad_json = "::: not really json"
-  let assert Error(d) = parser.parse_json_string(bad_json)
+  let bad_json = "{::: not really json"
+  let assert Error(d) = oaspec.parse_string(bad_json)
   d.phase |> should.equal(openapi.PhaseParse)
   d.severity |> should.equal(openapi.SeverityError)
   d.message |> should.not_equal("")
@@ -981,8 +994,6 @@ pub fn parse_file_dispatches_json_path_for_json_extension_case() {
     parser.parse_file("test/fixtures/oss_kin_openapi_minimal.json")
   spec.openapi |> should.equal("3.0.0")
 }
-
-// parse_string_with_limits / ParseLimits (#553) — DoS-aware parser limits
 
 // Issue #573: a YAML mapping must not silently accept duplicate keys.
 // yamerl tolerates them (later wins), but `oaspec validate` is the
@@ -1003,7 +1014,7 @@ paths:
         '200':
           description: dup
 "
-  let assert Error(d) = parser.parse_string(yaml)
+  let assert Error(d) = oaspec.parse_string(yaml)
   d.code |> should.equal("duplicate_key")
   // Diagnostic must name the duplicated key so the user knows which
   // entry to remove.
@@ -1028,24 +1039,24 @@ fn make_response_status_spec(status: String) -> String {
 }
 
 pub fn parser_rejects_response_status_below_100_case() {
-  let assert Error(d) = parser.parse_string(make_response_status_spec("99"))
+  let assert Error(d) = oaspec.parse_string(make_response_status_spec("99"))
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "99"))
 }
 
 pub fn parser_rejects_response_status_above_599_case() {
-  let assert Error(d) = parser.parse_string(make_response_status_spec("1000"))
+  let assert Error(d) = oaspec.parse_string(make_response_status_spec("1000"))
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "1000"))
 }
 
 pub fn parser_rejects_response_status_zero_case() {
-  let assert Error(d) = parser.parse_string(make_response_status_spec("0"))
+  let assert Error(d) = oaspec.parse_string(make_response_status_spec("0"))
   d.code |> should.equal("invalid_value")
 }
 
 pub fn parser_rejects_response_status_negative_case() {
-  let assert Error(d) = parser.parse_string(make_response_status_spec("-1"))
+  let assert Error(d) = oaspec.parse_string(make_response_status_spec("-1"))
   d.code |> should.equal("invalid_value")
 }
 
@@ -1054,39 +1065,39 @@ pub fn parser_rejects_response_status_leading_zero_case() {
   // form — round-tripping the parsed int back to string returns "200",
   // which the canonicality guard catches. Without this check, '0200'
   // and '200' would collide on `Status(200)` in the responses Dict.
-  let assert Error(d) = parser.parse_string(make_response_status_spec("0200"))
+  let assert Error(d) = oaspec.parse_string(make_response_status_spec("0200"))
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "0200"))
 }
 
 pub fn parser_rejects_response_status_huge_int_case() {
   let assert Error(d) =
-    parser.parse_string(make_response_status_spec("12345678901234567890"))
+    oaspec.parse_string(make_response_status_spec("12345678901234567890"))
   d.code |> should.equal("invalid_value")
 }
 
 pub fn parser_rejects_response_status_explicit_plus_case() {
-  let assert Error(d) = parser.parse_string(make_response_status_spec("+200"))
+  let assert Error(d) = oaspec.parse_string(make_response_status_spec("+200"))
   d.code |> should.equal("invalid_value")
 }
 
 pub fn parser_accepts_response_status_canonical_3_digit_case() {
   // Sanity: the fix does not regress the happy path. Every code in
   // 100-599 with canonical 3-digit form keeps working.
-  let assert Ok(_) = parser.parse_string(make_response_status_spec("200"))
-  let assert Ok(_) = parser.parse_string(make_response_status_spec("404"))
-  let assert Ok(_) = parser.parse_string(make_response_status_spec("599"))
+  let assert Ok(_) = oaspec.parse_string(make_response_status_spec("200"))
+  let assert Ok(_) = oaspec.parse_string(make_response_status_spec("404"))
+  let assert Ok(_) = oaspec.parse_string(make_response_status_spec("599"))
   Nil
 }
 
 pub fn parser_accepts_response_status_wildcards_case() {
-  let assert Ok(_) = parser.parse_string(make_response_status_spec("2XX"))
-  let assert Ok(_) = parser.parse_string(make_response_status_spec("5xx"))
+  let assert Ok(_) = oaspec.parse_string(make_response_status_spec("2XX"))
+  let assert Ok(_) = oaspec.parse_string(make_response_status_spec("5xx"))
   Nil
 }
 
 pub fn parser_accepts_response_status_default_case() {
-  let assert Ok(_) = parser.parse_string(make_response_status_spec("default"))
+  let assert Ok(_) = oaspec.parse_string(make_response_status_spec("default"))
   Nil
 }
 
@@ -1100,7 +1111,7 @@ pub fn parser_rejects_yaml_int_response_status_below_100_case() {
     <> "info:\n  title: x\n  version: '1.0'\n"
     <> "paths:\n  /a:\n    get:\n      responses:\n"
     <> "        99:\n          description: too-low\n"
-  let assert Error(d) = parser.parse_string(yaml)
+  let assert Error(d) = oaspec.parse_string(yaml)
   d.code |> should.equal("invalid_value")
 }
 
@@ -1123,25 +1134,25 @@ fn make_path_spec(path_key: String) -> String {
 }
 
 pub fn parser_rejects_path_without_leading_slash_case() {
-  let assert Error(d) = parser.parse_string(make_path_spec("users"))
+  let assert Error(d) = oaspec.parse_string(make_path_spec("users"))
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "must start with '/'"))
 }
 
 pub fn parser_rejects_empty_path_case() {
-  let assert Error(d) = parser.parse_string(make_path_spec(""))
+  let assert Error(d) = oaspec.parse_string(make_path_spec(""))
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "must not be empty"))
 }
 
 pub fn parser_rejects_double_slash_path_case() {
-  let assert Error(d) = parser.parse_string(make_path_spec("//users"))
+  let assert Error(d) = oaspec.parse_string(make_path_spec("//users"))
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "//"))
 }
 
 pub fn parser_rejects_empty_placeholder_path_case() {
-  let assert Error(d) = parser.parse_string(make_path_spec("/users/{}"))
+  let assert Error(d) = oaspec.parse_string(make_path_spec("/users/{}"))
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "placeholder"))
 }
@@ -1150,42 +1161,42 @@ pub fn parser_rejects_whitespace_placeholder_path_case() {
   // The early space-check fires first, so the diagnostic is the generic
   // "no whitespace in path" rather than a placeholder-specific message.
   // Either way the path is rejected, which is what #588 demands.
-  let assert Error(d) = parser.parse_string(make_path_spec("/users/{ id }"))
+  let assert Error(d) = oaspec.parse_string(make_path_spec("/users/{ id }"))
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "space"))
 }
 
 pub fn parser_rejects_duplicate_placeholder_path_case() {
-  let assert Error(d) = parser.parse_string(make_path_spec("/users/{id}/{id}"))
+  let assert Error(d) = oaspec.parse_string(make_path_spec("/users/{id}/{id}"))
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "id"))
 }
 
 pub fn parser_rejects_unclosed_placeholder_path_case() {
-  let assert Error(d) = parser.parse_string(make_path_spec("/users/{id"))
+  let assert Error(d) = oaspec.parse_string(make_path_spec("/users/{id"))
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "unclosed"))
 }
 
 pub fn parser_rejects_nested_brace_path_case() {
-  let assert Error(d) = parser.parse_string(make_path_spec("/{{id}}"))
+  let assert Error(d) = oaspec.parse_string(make_path_spec("/{{id}}"))
   d.code |> should.equal("invalid_value")
 }
 
 pub fn parser_rejects_query_in_path_case() {
-  let assert Error(d) = parser.parse_string(make_path_spec("/?query=1"))
+  let assert Error(d) = oaspec.parse_string(make_path_spec("/?query=1"))
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "query"))
 }
 
 pub fn parser_rejects_fragment_in_path_case() {
-  let assert Error(d) = parser.parse_string(make_path_spec("/users#fragment"))
+  let assert Error(d) = oaspec.parse_string(make_path_spec("/users#fragment"))
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "fragment"))
 }
 
 pub fn parser_rejects_space_in_path_case() {
-  let assert Error(d) = parser.parse_string(make_path_spec("/with space"))
+  let assert Error(d) = oaspec.parse_string(make_path_spec("/with space"))
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "space"))
 }
@@ -1230,7 +1241,7 @@ fn make_schema_spec(schema_yaml: String) -> String {
 
 pub fn parser_rejects_integer_multiple_of_zero_case() {
   let assert Error(d) =
-    parser.parse_string(make_schema_spec(
+    oaspec.parse_string(make_schema_spec(
       "      type: integer\n      multipleOf: 0\n",
     ))
   d.code |> should.equal("invalid_value")
@@ -1239,7 +1250,7 @@ pub fn parser_rejects_integer_multiple_of_zero_case() {
 
 pub fn parser_rejects_integer_multiple_of_negative_case() {
   let assert Error(d) =
-    parser.parse_string(make_schema_spec(
+    oaspec.parse_string(make_schema_spec(
       "      type: integer\n      multipleOf: -1\n",
     ))
   d.code |> should.equal("invalid_value")
@@ -1247,7 +1258,7 @@ pub fn parser_rejects_integer_multiple_of_negative_case() {
 
 pub fn parser_rejects_number_multiple_of_zero_case() {
   let assert Error(d) =
-    parser.parse_string(make_schema_spec(
+    oaspec.parse_string(make_schema_spec(
       "      type: number\n      multipleOf: 0.0\n",
     ))
   d.code |> should.equal("invalid_value")
@@ -1255,7 +1266,7 @@ pub fn parser_rejects_number_multiple_of_zero_case() {
 
 pub fn parser_rejects_string_min_length_negative_case() {
   let assert Error(d) =
-    parser.parse_string(make_schema_spec(
+    oaspec.parse_string(make_schema_spec(
       "      type: string\n      minLength: -1\n",
     ))
   d.code |> should.equal("invalid_value")
@@ -1263,7 +1274,7 @@ pub fn parser_rejects_string_min_length_negative_case() {
 
 pub fn parser_rejects_integer_minimum_greater_than_maximum_case() {
   let assert Error(d) =
-    parser.parse_string(make_schema_spec(
+    oaspec.parse_string(make_schema_spec(
       "      type: integer\n      minimum: 100\n      maximum: 50\n",
     ))
   d.code |> should.equal("invalid_value")
@@ -1272,7 +1283,7 @@ pub fn parser_rejects_integer_minimum_greater_than_maximum_case() {
 
 pub fn parser_rejects_string_min_length_greater_than_max_length_case() {
   let assert Error(d) =
-    parser.parse_string(make_schema_spec(
+    oaspec.parse_string(make_schema_spec(
       "      type: string\n      minLength: 10\n      maxLength: 5\n",
     ))
   d.code |> should.equal("invalid_value")
@@ -1280,7 +1291,7 @@ pub fn parser_rejects_string_min_length_greater_than_max_length_case() {
 
 pub fn parser_rejects_array_min_items_greater_than_max_items_case() {
   let assert Error(d) =
-    parser.parse_string(make_schema_spec(
+    oaspec.parse_string(make_schema_spec(
       "      type: array\n      items: {type: integer}\n      minItems: 10\n      maxItems: 5\n",
     ))
   d.code |> should.equal("invalid_value")
@@ -1288,7 +1299,7 @@ pub fn parser_rejects_array_min_items_greater_than_max_items_case() {
 
 pub fn parser_accepts_valid_schema_constraints_case() {
   let assert Ok(_) =
-    parser.parse_string(make_schema_spec(
+    oaspec.parse_string(make_schema_spec(
       "      type: integer\n      multipleOf: 5\n      minimum: 0\n      maximum: 100\n",
     ))
   Nil
@@ -1301,7 +1312,7 @@ pub fn parser_rejects_template_collision_simple_case() {
     <> "paths:\n"
     <> "  /users/{id}:\n    get:\n      parameters:\n        - name: id\n          in: path\n          required: true\n          schema: {type: string}\n      responses:\n        '200':\n          description: ok\n"
     <> "  /users/{name}:\n    get:\n      parameters:\n        - name: name\n          in: path\n          required: true\n          schema: {type: string}\n      responses:\n        '200':\n          description: ok\n"
-  let assert Error(d) = parser.parse_string(yaml)
+  let assert Error(d) = oaspec.parse_string(yaml)
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "/users/{}"))
 }
@@ -1317,7 +1328,7 @@ pub fn parser_accepts_distinct_path_templates_case() {
     <> "paths:\n"
     <> "  /users/{id}:\n    get:\n      parameters:\n        - name: id\n          in: path\n          required: true\n          schema: {type: string}\n      responses:\n        '200':\n          description: ok\n"
     <> "  /groups/{id}:\n    get:\n      parameters:\n        - name: id\n          in: path\n          required: true\n          schema: {type: string}\n      responses:\n        '200':\n          description: ok\n"
-  let assert Ok(_) = parser.parse_string(yaml)
+  let assert Ok(_) = oaspec.parse_string(yaml)
   Nil
 }
 
@@ -1329,7 +1340,7 @@ pub fn parser_rejects_path_var_without_matching_param_case() {
     <> "      parameters:\n"
     <> "        - name: id\n          in: path\n          required: true\n          schema: {type: string}\n"
     <> "      responses:\n        '200':\n          description: ok\n"
-  let assert Error(d) = parser.parse_string(yaml)
+  let assert Error(d) = oaspec.parse_string(yaml)
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "{other}"))
 }
@@ -1342,7 +1353,7 @@ pub fn parser_rejects_in_path_param_not_in_template_case() {
     <> "      parameters:\n"
     <> "        - name: id\n          in: path\n          required: true\n          schema: {type: string}\n"
     <> "      responses:\n        '200':\n          description: ok\n"
-  let assert Error(d) = parser.parse_string(yaml)
+  let assert Error(d) = oaspec.parse_string(yaml)
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "id"))
 }
@@ -1353,7 +1364,7 @@ pub fn parser_rejects_path_with_no_parameters_list_case() {
     <> "info:\n  title: x\n  version: '1.0'\n"
     <> "paths:\n  /users/{id}:\n    get:\n"
     <> "      responses:\n        '200':\n          description: ok\n"
-  let assert Error(d) = parser.parse_string(yaml)
+  let assert Error(d) = oaspec.parse_string(yaml)
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "{id}"))
 }
@@ -1370,7 +1381,7 @@ pub fn parser_accepts_path_level_parameter_binds_template_case() {
     <> "      - name: id\n        in: path\n        required: true\n        schema: {type: string}\n"
     <> "    get:\n      responses:\n        '200':\n          description: ok\n"
     <> "    delete:\n      responses:\n        '204':\n          description: ok\n"
-  let assert Ok(_) = parser.parse_string(yaml)
+  let assert Ok(_) = oaspec.parse_string(yaml)
   Nil
 }
 
@@ -1381,7 +1392,7 @@ pub fn parser_rejects_duplicate_operation_id_across_paths_case() {
     <> "paths:\n"
     <> "  /a:\n    get:\n      operationId: getThing\n      responses:\n        '200':\n          description: ok\n"
     <> "  /b:\n    get:\n      operationId: getThing\n      responses:\n        '200':\n          description: ok\n"
-  let assert Error(d) = parser.parse_string(yaml)
+  let assert Error(d) = oaspec.parse_string(yaml)
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "operationId"))
   should.be_true(string.contains(d.message, "getThing"))
@@ -1394,7 +1405,7 @@ pub fn parser_rejects_duplicate_operation_id_same_path_case() {
     <> "paths:\n  /a:\n"
     <> "    get:\n      operationId: doStuff\n      responses:\n        '200':\n          description: ok\n"
     <> "    post:\n      operationId: doStuff\n      responses:\n        '200':\n          description: ok\n"
-  let assert Error(d) = parser.parse_string(yaml)
+  let assert Error(d) = oaspec.parse_string(yaml)
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "doStuff"))
 }
@@ -1406,7 +1417,7 @@ pub fn parser_rejects_component_schema_name_with_slash_case() {
     <> "paths: {}\n"
     <> "components:\n  schemas:\n"
     <> "    'foo/bar':\n      type: string\n"
-  let assert Error(d) = parser.parse_string(yaml)
+  let assert Error(d) = oaspec.parse_string(yaml)
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "foo/bar"))
 }
@@ -1418,7 +1429,7 @@ pub fn parser_rejects_component_schema_empty_name_case() {
     <> "paths: {}\n"
     <> "components:\n  schemas:\n"
     <> "    '':\n      type: string\n"
-  let assert Error(d) = parser.parse_string(yaml)
+  let assert Error(d) = oaspec.parse_string(yaml)
   d.code |> should.equal("invalid_value")
 }
 
@@ -1431,7 +1442,7 @@ pub fn parser_accepts_canonical_component_schema_name_case() {
     <> "components:\n  schemas:\n"
     <> "    UserAccount.V2:\n      type: string\n"
     <> "    snake_case_name:\n      type: string\n"
-  let assert Ok(_) = parser.parse_string(yaml)
+  let assert Ok(_) = oaspec.parse_string(yaml)
   Nil
 }
 
@@ -1443,7 +1454,7 @@ pub fn parser_rejects_path_param_without_required_true_case() {
     <> "      parameters:\n"
     <> "        - name: id\n          in: path\n          schema: {type: string}\n"
     <> "      responses:\n        '200':\n          description: ok\n"
-  let assert Error(d) = parser.parse_string(yaml)
+  let assert Error(d) = oaspec.parse_string(yaml)
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "required"))
 }
@@ -1459,7 +1470,7 @@ pub fn parser_rejects_path_param_with_required_false_case() {
     <> "        - name: id\n          in: path\n          required: false\n"
     <> "          schema: {type: string}\n"
     <> "      responses:\n        '200':\n          description: ok\n"
-  let assert Error(d) = parser.parse_string(yaml)
+  let assert Error(d) = oaspec.parse_string(yaml)
   d.code |> should.equal("invalid_value")
 }
 
@@ -1471,7 +1482,7 @@ pub fn parser_rejects_empty_parameter_name_case() {
     <> "      parameters:\n"
     <> "        - name: ''\n          in: query\n          schema: {type: string}\n"
     <> "      responses:\n        '200':\n          description: ok\n"
-  let assert Error(d) = parser.parse_string(yaml)
+  let assert Error(d) = oaspec.parse_string(yaml)
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "empty"))
 }
@@ -1484,7 +1495,7 @@ pub fn parser_rejects_whitespace_parameter_name_case() {
     <> "      parameters:\n"
     <> "        - name: 'with space'\n          in: query\n          schema: {type: string}\n"
     <> "      responses:\n        '200':\n          description: ok\n"
-  let assert Error(d) = parser.parse_string(yaml)
+  let assert Error(d) = oaspec.parse_string(yaml)
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "space"))
 }
@@ -1499,7 +1510,7 @@ pub fn parser_accepts_explicit_required_true_path_param_case() {
     <> "        - name: id\n          in: path\n          required: true\n"
     <> "          schema: {type: string}\n"
     <> "      responses:\n        '200':\n          description: ok\n"
-  let assert Ok(_) = parser.parse_string(yaml)
+  let assert Ok(_) = oaspec.parse_string(yaml)
   Nil
 }
 
@@ -1514,7 +1525,7 @@ pub fn parser_rejects_duplicate_query_parameter_case() {
     <> "        - name: p\n          in: query\n          schema: {type: integer}\n"
     <> "      responses:\n"
     <> "        '200':\n          description: ok\n"
-  let assert Error(d) = parser.parse_string(yaml)
+  let assert Error(d) = oaspec.parse_string(yaml)
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "query/p"))
 }
@@ -1533,7 +1544,7 @@ pub fn parser_accepts_same_name_different_in_case() {
     <> "        - name: p\n          in: header\n          schema: {type: string}\n"
     <> "      responses:\n"
     <> "        '200':\n          description: ok\n"
-  let assert Ok(_) = parser.parse_string(yaml)
+  let assert Ok(_) = oaspec.parse_string(yaml)
   Nil
 }
 
@@ -1550,7 +1561,7 @@ pub fn parser_rejects_duplicate_path_key_case() {
     <> "        '200':\n          description: ok\n"
     <> "  /a:\n    get:\n      summary: dup\n      responses:\n"
     <> "        '200':\n          description: ok\n"
-  let assert Error(d) = parser.parse_string(yaml)
+  let assert Error(d) = oaspec.parse_string(yaml)
   d.code |> should.equal("duplicate_key")
   should.be_true(string.contains(d.message, "/a"))
   should.be_true(string.contains(d.message, "paths"))
@@ -1570,7 +1581,7 @@ pub fn parser_accepts_canonical_path_with_placeholder_case() {
     <> "        - name: id\n          in: path\n          required: true\n"
     <> "          schema: {type: string}\n"
     <> "      responses:\n        '200':\n          description: ok\n"
-  let assert Ok(_) = parser.parse_string(yaml)
+  let assert Ok(_) = oaspec.parse_string(yaml)
   Nil
 }
 
@@ -1589,7 +1600,7 @@ paths:
   /a: &a
     get: *a
 "
-  let assert Error(d) = parser.parse_string(yaml)
+  let assert Error(d) = oaspec.parse_string(yaml)
   d.code |> should.equal("yaml_error")
   // The yamerl message names the unresolved alias so the user can
   // locate the dangling reference in their spec.
@@ -1610,7 +1621,7 @@ paths:
     a: &q
     b: *p
 "
-  let assert Error(d) = parser.parse_string(yaml)
+  let assert Error(d) = oaspec.parse_string(yaml)
   d.code |> should.equal("yaml_error")
 }
 
@@ -1629,95 +1640,28 @@ components:
     NotFound:
       description: B
 "
-  let assert Error(d) = parser.parse_string(yaml)
+  let assert Error(d) = oaspec.parse_string(yaml)
   d.code |> should.equal("duplicate_key")
   should.be_true(string.contains(d.message, "NotFound"))
   should.be_true(string.contains(d.message, "components.responses"))
 }
 
-pub fn parse_string_with_limits_accepts_input_under_default_cap_case() {
-  // A small inline spec is well under the 16 MiB default cap; the
-  // limit-aware entry point must accept it and produce the same spec
-  // a plain parse_string call would.
-  let yaml =
-    "
-openapi: 3.0.3
-info:
-  title: Tiny
-  version: 1.0.0
-paths: {}
-"
-  let assert Ok(spec) =
-    parser.parse_string_with_limits(yaml, parser.default_limits())
-  spec.openapi |> should.equal("3.0.3")
-  spec.info.title |> should.equal("Tiny")
-}
-
-pub fn parse_string_with_limits_rejects_input_over_byte_cap_case() {
-  // Build an input bigger than a deliberately tiny cap (1 byte) and
-  // confirm parse_string_with_limits rejects it before yamerl is
-  // invoked. The diagnostic must name the limit and the actual size.
-  let yaml =
-    "
-openapi: 3.0.3
-info: { title: Big, version: 1.0.0 }
-paths: {}
-"
-  let tiny_limit =
-    parser.ParseLimits(
-      max_input_bytes: 1,
-      max_schema_depth: 100,
-      max_allof_chain: 32,
-      max_external_ref_hops: 16,
-      max_paths: 4096,
-      max_parameters_per_op: 64,
-    )
-  let assert Error(d) = parser.parse_string_with_limits(yaml, tiny_limit)
-  d.code |> should.equal("parse_limit_exceeded")
-  // Diagnostic must name the offending limit so callers can bump
-  // exactly that field if they trust the source.
-  should.be_true(string.contains(d.message, "max_input_bytes"))
-  // Diagnostic must include the actual size, so an operator reading
-  // the message can decide what to set the cap to. We don't pin the
-  // exact integer (the YAML literal length above could drift across
-  // edits), only that the actual size is mentioned.
-  should.be_true(string.contains(d.message, "actual"))
-}
-
-pub fn parse_string_with_limits_default_limits_match_documented_caps_case() {
-  // Pin the documented default values so a future change to the
-  // defaults (raising or lowering them) lands in the test diff and
-  // gets reviewed alongside the docstring.
-  let limits = parser.default_limits()
-  limits.max_input_bytes |> should.equal(16 * 1024 * 1024)
-  limits.max_schema_depth |> should.equal(100)
-  limits.max_allof_chain |> should.equal(32)
-  limits.max_external_ref_hops |> should.equal(16)
-  limits.max_paths |> should.equal(4096)
-  limits.max_parameters_per_op |> should.equal(64)
-}
-
-// parse_json_string_with_locations / parse_string_or_json_with_locations (#550)
-
-pub fn parse_json_string_with_locations_returns_same_spec_case() {
-  // The location-bearing variant must return a structurally identical
-  // OpenApiSpec to parse_json_string for the same JSON input. Pin
-  // openapi/info fields and path-count to catch a regression in the
-  // tree-walking that diverges between the two entry points.
+/// The byte cap is 16 MiB: a document of exactly that size is parsed, and
+/// one byte more is refused with the limit and the actual size.
+pub fn parse_string_byte_cap_case() {
   let json =
-    "{
-      \"openapi\": \"3.0.3\",
-      \"info\": {\"title\": \"Locs API\", \"version\": \"1.2.3\"},
-      \"paths\": {\"/a\": {}, \"/b\": {}}
-    }"
-  let assert Ok(spec_plain) = parser.parse_json_string(json)
-  let assert Ok(#(spec_locs, _index)) =
-    parser.parse_json_string_with_locations(json)
-  spec_locs.openapi |> should.equal(spec_plain.openapi)
-  spec_locs.info.title |> should.equal(spec_plain.info.title)
-  spec_locs.info.version |> should.equal(spec_plain.info.version)
-  dict.size(spec_locs.paths) |> should.equal(dict.size(spec_plain.paths))
+    "{\"openapi\":\"3.0.3\",\"info\":{\"title\":\"Big\",\"version\":\"1\"},\"paths\":{}}"
+  let cap = 16 * 1024 * 1024
+  let at_cap = json <> string.repeat(" ", cap - string.byte_size(json))
+  let assert Ok(spec) = oaspec.parse_string(at_cap)
+  spec.info.title |> should.equal("Big")
+  let assert Error(d) = oaspec.parse_string(at_cap <> " ")
+  d.code |> should.equal("parse_limit_exceeded")
+  should.be_true(string.contains(d.message, "'max_input_bytes'"))
+  should.be_true(string.contains(d.message, "actual 16777217"))
 }
+
+// parse_string_or_json_with_locations (#550)
 
 pub fn parse_json_string_with_locations_index_is_empty_case() {
   // OTP's `json:decode/3` does not expose token positions, so the
@@ -1730,7 +1674,8 @@ pub fn parse_json_string_with_locations_index_is_empty_case() {
       \"info\": {\"title\": \"Empty Index\", \"version\": \"0.1.0\"},
       \"paths\": {}
     }"
-  let assert Ok(#(_spec, index)) = parser.parse_json_string_with_locations(json)
+  let assert Ok(#(_spec, index)) =
+    parser.parse_string_or_json_with_locations(json)
   index |> should.equal(location_index.empty())
 }
 
@@ -1777,9 +1722,7 @@ paths: {}
 // Regression: yamerl applies YAML 1.1 implicit-type rules that the
 // OTP json:decode frontend does not. The two parsers therefore diverge
 // on the same JSON bytes whenever a scalar matches a YAML 1.1 pattern.
-// Pin parse_json_string's verbatim behaviour; if a future yamerl
-// upgrade changes its rule the parse_string docstring's coercion
-// table needs to follow. (#549)
+// Pin the JSON path's verbatim behaviour. (#549)
 
 pub fn parse_json_string_preserves_yes_no_string_values_case() {
   // Stripe-style API key descriptions occasionally contain the
@@ -1799,7 +1742,7 @@ pub fn parse_json_string_preserves_yes_no_string_values_case() {
       },
       \"paths\": {}
     }"
-  let assert Ok(spec) = parser.parse_json_string(json)
+  let assert Ok(spec) = oaspec.parse_string(json)
   spec.info.title |> should.equal("Yes/No API")
   spec.info.description |> should.equal(option.Some("Yes"))
 }
@@ -1817,7 +1760,7 @@ pub fn parse_json_string_preserves_dotted_version_literal_case() {
       \"info\": {\"title\": \"v\", \"version\": \"1.10\"},
       \"paths\": {}
     }"
-  let assert Ok(spec) = parser.parse_json_string(json)
+  let assert Ok(spec) = oaspec.parse_string(json)
   spec.info.version |> should.equal("1.10")
 }
 
@@ -1973,7 +1916,7 @@ info:
   version: '1.0.0'
 paths: {}
 "
-  let result = parser.parse_string(yaml)
+  let result = oaspec.parse_string(yaml)
   should.be_error(result)
   let assert Error(Diagnostic(code: "invalid_value", message: detail, ..)) =
     result
@@ -1990,7 +1933,7 @@ info:
   version: 1.0.0
 paths: {}
 "
-  let result = parser.parse_string(yaml)
+  let result = oaspec.parse_string(yaml)
   should.be_error(result)
   let assert Error(Diagnostic(code: "invalid_value", message: detail, ..)) =
     result
@@ -2009,7 +1952,7 @@ info:
   version: 1.0.0
 paths: {}
 "
-  let result = parser.parse_string(yaml)
+  let result = oaspec.parse_string(yaml)
   should.be_error(result)
   let assert Error(Diagnostic(
     code: "invalid_value",
@@ -2032,7 +1975,7 @@ info:
   version: 1.0.0
 paths: {}
 "
-  let result = parser.parse_string(yaml)
+  let result = oaspec.parse_string(yaml)
   should.be_error(result)
   let assert Error(Diagnostic(code: "invalid_value", ..)) = result
 }
@@ -2047,7 +1990,7 @@ info:
   version: 1.0.0
 paths: {}
 "
-  let result = parser.parse_string(yaml)
+  let result = oaspec.parse_string(yaml)
   should.be_error(result)
   let assert Error(Diagnostic(code: "invalid_value", ..)) = result
 }
@@ -2066,7 +2009,7 @@ info:
   version: 1.0.0
 paths: {}
 "
-  let result = parser.parse_string(yaml)
+  let result = oaspec.parse_string(yaml)
   should.be_error(result)
   let assert Error(Diagnostic(code: "invalid_value", ..)) = result
 }
@@ -2080,7 +2023,7 @@ info:
   version: 1.0.0
 paths: {}
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   spec.openapi |> should.equal("3.0.3")
 }
 
@@ -2093,7 +2036,7 @@ info:
   version: 1.0.0
 paths: {}
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   spec.openapi |> should.equal("3.1.0")
 }
 
@@ -2111,7 +2054,7 @@ info:
   version: 1.0.0
 paths: {}
 "
-  let result = parser.parse_string(yaml)
+  let result = oaspec.parse_string(yaml)
   let assert Error(Diagnostic(code: "missing_field", pointer: "", ..)) = result
 }
 
@@ -2128,7 +2071,7 @@ info:
   version: 1.0.0
 paths: {}
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   spec.openapi |> should.equal("3.0")
 }
 
@@ -2144,7 +2087,7 @@ info:
   version: '1.0.0'
 paths: {}
 "
-  let result = parser.parse_string(yaml)
+  let result = oaspec.parse_string(yaml)
   let assert Error(Diagnostic(code: "missing_field", pointer: "", ..)) = result
 }
 
@@ -2176,7 +2119,7 @@ components:
       type: http
       scheme: basic
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Some(components) = spec.components
   let assert Ok(scheme) = dict.get(components.security_schemes, "BasicAuth")
   case scheme {
@@ -2200,7 +2143,7 @@ components:
       type: http
       scheme: digest
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Some(components) = spec.components
   let assert Ok(scheme) = dict.get(components.security_schemes, "DigestAuth")
   case scheme {
@@ -2233,7 +2176,7 @@ components:
       in: header
       name: X-Key
 "
-  let result = parser.parse_string(yaml)
+  let result = oaspec.parse_string(yaml)
   should.be_error(result)
 }
 
@@ -2279,7 +2222,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let errors =
     validate.validate(ctx)
@@ -2310,7 +2253,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let errors =
     validate.validate(ctx)
@@ -2347,7 +2290,7 @@ components:
   schemas:
     CustomHeader: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   // Exactly one diagnostic, naming the header and the unsupported kind.
@@ -2381,7 +2324,7 @@ paths:
                 properties:
                   k: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   case errors {
@@ -2411,7 +2354,7 @@ paths:
                   - { type: string }
                   - { type: integer }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   case errors {
@@ -2444,7 +2387,7 @@ paths:
             X-On:
               schema: { type: boolean }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   errors |> should.equal([])
@@ -2468,7 +2411,7 @@ paths:
             text/plain:
               schema: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   errors |> should.equal([])
@@ -2497,7 +2440,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   let error_strings = list.map(errors, openapi.diagnostic_to_string)
@@ -2529,7 +2472,7 @@ paths:
       responses:
         '201': { description: stored }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   // No content-type-related diagnostic should mention application/octet-stream
@@ -2564,12 +2507,11 @@ components:
         pet-id: { type: string }
         pet_id: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
-  // Dedup pass resolves property name collisions
-  let spec = dedup.dedup(hoist.hoist(spec))
+  let assert Ok(spec) = oaspec.parse_string(yaml)
+  // The generators rename the colliding fields
+  let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
-  // No collision errors since dedup resolved them
   errors |> should.equal([])
 }
 
@@ -2592,7 +2534,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let result = parser.parse_string(yaml)
+  let result = oaspec.parse_string(yaml)
   should.be_error(result)
   let assert Error(Diagnostic(code: "invalid_value", message: detail, ..)) =
     result
@@ -2681,7 +2623,7 @@ components:
       properties:
         name: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Some(components) = spec.components
   let assert Ok(openapi.Inline(openapi.ObjectSchema(
     additional_properties: ap,
@@ -2696,7 +2638,6 @@ fn make_ctx(spec_path: String) -> context.Context {
   let assert Ok(spec) = parser.parse_file(spec_path)
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let cfg =
     config.Config(
       input: spec_path,
@@ -2768,7 +2709,7 @@ components:
       items:
         type: string
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let errors =
     validate.validate(ctx)
@@ -2823,7 +2764,7 @@ components:
       properties:
         title: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec_with_mode(spec, config.Client)
   let errors = validate.validate(ctx)
   let error_strings = list.map(errors, openapi.diagnostic_to_string)
@@ -2900,7 +2841,7 @@ info:
   version: 1.0.0
 paths: {}
 "
-  let result = parser.parse_string(yaml)
+  let result = oaspec.parse_string(yaml)
   should.be_error(result)
   let assert Error(Diagnostic(
     code: "missing_field",
@@ -2916,7 +2857,7 @@ pub fn parse_missing_info_fails_case() {
 openapi: 3.0.3
 paths: {}
 "
-  let result = parser.parse_string(yaml)
+  let result = oaspec.parse_string(yaml)
   should.be_error(result)
   let assert Error(Diagnostic(
     code: "missing_field",
@@ -2934,7 +2875,7 @@ info:
   version: 1.0.0
 paths: {}
 "
-  let result = parser.parse_string(yaml)
+  let result = oaspec.parse_string(yaml)
   should.be_error(result)
   let assert Error(Diagnostic(
     code: "missing_field",
@@ -2961,7 +2902,7 @@ paths: {}
 pub fn parse_json_oas_30_rejects_missing_paths_case() {
   let json =
     "{\"openapi\":\"3.0.3\",\"info\":{\"title\":\"X\",\"version\":\"1.0.0\"}}"
-  let result = parser.parse_json_string(json)
+  let result = oaspec.parse_string(json)
   let assert Error(Diagnostic(
     code: "missing_field",
     pointer: "",
@@ -2979,7 +2920,7 @@ pub fn parse_json_oas_30_rejects_missing_paths_case() {
 pub fn parse_json_rejects_integer_openapi_field_case() {
   let json =
     "{\"openapi\":3,\"info\":{\"title\":\"X\",\"version\":\"1.0.0\"},\"paths\":{}}"
-  let result = parser.parse_json_string(json)
+  let result = oaspec.parse_string(json)
   let assert Error(Diagnostic(code: "missing_field", pointer: "", ..)) = result
 }
 
@@ -2991,7 +2932,7 @@ pub fn parse_json_rejects_integer_openapi_field_case() {
 pub fn parse_json_rejects_paths_as_list_case() {
   let json =
     "{\"openapi\":\"3.0.3\",\"info\":{\"title\":\"X\",\"version\":\"1.0.0\"},\"paths\":[\"/a\",\"/b\"]}"
-  let result = parser.parse_json_string(json)
+  let result = oaspec.parse_string(json)
   let assert Error(Diagnostic(code: "invalid_value", pointer: "paths", ..)) =
     result
 }
@@ -3003,7 +2944,7 @@ pub fn parse_json_rejects_paths_as_list_case() {
 pub fn parse_json_oas_31_accepts_missing_paths_case() {
   let json =
     "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"X\",\"version\":\"1.0.0\"}}"
-  let assert Ok(spec) = parser.parse_json_string(json)
+  let assert Ok(spec) = oaspec.parse_string(json)
   spec.openapi |> should.equal("3.1.0")
 }
 
@@ -3102,7 +3043,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   let messages = list.map(errors, openapi.diagnostic_to_string)
@@ -3183,7 +3124,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
 
   let type_files = types.generate(ctx)
@@ -3230,7 +3171,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
 
   let type_files = types.generate(ctx)
@@ -3269,7 +3210,7 @@ components:
       additionalProperties:
         type: string
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   errors |> should.equal([])
@@ -3297,7 +3238,7 @@ components:
         name: { type: string }
       additionalProperties: true
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   errors |> should.equal([])
@@ -3338,7 +3279,7 @@ components:
             street: { type: string }
             city: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let hoisted = hoist.hoist(spec)
   let assert Some(components) = hoisted.components
 
@@ -3377,7 +3318,7 @@ components:
           properties:
             purr_frequency: { type: number }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let hoisted = hoist.hoist(spec)
   let assert Some(components) = hoisted.components
 
@@ -3414,14 +3355,14 @@ components:
           properties:
             street: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let hoisted = hoist.hoist(spec)
   let assert Some(components) = hoisted.components
   let assert Ok(openapi.Inline(pet)) = dict.get(components.schemas, "Pet")
-  schema.get_provenance(pet) |> should.equal(openapi.UserAuthored)
+  schema.get_metadata(pet).provenance |> should.equal(openapi.UserAuthored)
   let assert Ok(openapi.Inline(pet_address)) =
     dict.get(components.schemas, "PetAddress")
-  schema.get_provenance(pet_address)
+  schema.get_metadata(pet_address).provenance
   |> should.equal(openapi.HoistedProperty(parent: "Pet", property: "address"))
 }
 
@@ -3444,16 +3385,16 @@ components:
           properties:
             purr_frequency: { type: number }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let hoisted = hoist.hoist(spec)
   let assert Some(components) = hoisted.components
   let assert Ok(openapi.Inline(variant0)) =
     dict.get(components.schemas, "PetTypeVariant0")
-  schema.get_provenance(variant0)
+  schema.get_metadata(variant0).provenance
   |> should.equal(openapi.HoistedOneOfVariant(parent: "PetType", index: 0))
   let assert Ok(openapi.Inline(variant1)) =
     dict.get(components.schemas, "PetTypeVariant1")
-  schema.get_provenance(variant1)
+  schema.get_metadata(variant1).provenance
   |> should.equal(openapi.HoistedOneOfVariant(parent: "PetType", index: 1))
 }
 
@@ -3481,12 +3422,12 @@ components:
         properties:
           name: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let hoisted = hoist.hoist(spec)
   let assert Some(components) = hoisted.components
   let provenance_of = fn(name) {
     let assert Ok(openapi.Inline(obj)) = dict.get(components.schemas, name)
-    schema.get_provenance(obj)
+    schema.get_metadata(obj).provenance
   }
   provenance_of("Pet") |> should.equal(openapi.UserAuthored)
   provenance_of("PetList") |> should.equal(openapi.UserAuthored)
@@ -3515,7 +3456,7 @@ components:
           name: { type: string }
           age: { type: integer }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let hoisted = hoist.hoist(spec)
   let assert Some(components) = hoisted.components
 
@@ -3550,7 +3491,7 @@ components:
       properties:
         name: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let hoisted = hoist.hoist(spec)
   let assert Some(components) = hoisted.components
 
@@ -3582,7 +3523,7 @@ components:
         active: { type: boolean }
         score: { type: number }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let hoisted = hoist.hoist(spec)
   let assert Some(components) = hoisted.components
 
@@ -3626,7 +3567,7 @@ components:
                 lat: { type: number }
                 lon: { type: number }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let hoisted = hoist.hoist(spec)
   let assert Some(components) = hoisted.components
 
@@ -3682,7 +3623,7 @@ paths:
       responses:
         '201': { description: created }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let hoisted = hoist.hoist(spec)
   let assert Some(components) = hoisted.components
 
@@ -3721,7 +3662,7 @@ paths:
                   id: { type: integer }
                   name: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let hoisted = hoist.hoist(spec)
   let assert Some(components) = hoisted.components
 
@@ -3759,7 +3700,7 @@ components:
             street: { type: string }
             city: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let hoisted_once = hoist.hoist(spec)
   let hoisted_twice = hoist.hoist(hoisted_once)
 
@@ -3796,7 +3737,7 @@ components:
       properties:
         zip: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let hoisted = hoist.hoist(spec)
   let assert Some(components) = hoisted.components
 
@@ -3841,7 +3782,7 @@ components:
     PetAddress2:
       type: object
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Some(components) = hoist.hoist(spec).components
   let assert Ok(openapi.Inline(openapi.ObjectSchema(properties: props, ..))) =
     dict.get(components.schemas, "Pet")
@@ -3871,7 +3812,7 @@ components:
       properties:
         zip: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let hoisted = hoist.hoist(spec)
   let assert Some(components) = hoisted.components
 
@@ -3907,6 +3848,9 @@ pub fn content_type_from_string_case() {
 
   content_type.from_string("application/octet-stream")
   |> should.equal(content_type.ApplicationOctetStream)
+
+  content_type.from_string("image/png")
+  |> should.equal(content_type.UnsupportedContentType("image/png"))
 
   // application/x-ndjson aliases to TextPlain (issue #261)
   content_type.from_string("application/x-ndjson")
@@ -4031,26 +3975,6 @@ pub fn content_type_text_x_markdown_is_supported_request_case() {
   |> should.be_true()
 }
 
-pub fn content_type_to_string_case() {
-  content_type.to_string(content_type.ApplicationJson)
-  |> should.equal("application/json")
-
-  content_type.to_string(content_type.TextPlain)
-  |> should.equal("text/plain")
-
-  content_type.to_string(content_type.MultipartFormData)
-  |> should.equal("multipart/form-data")
-
-  content_type.to_string(content_type.FormUrlEncoded)
-  |> should.equal("application/x-www-form-urlencoded")
-
-  content_type.to_string(content_type.ApplicationXml)
-  |> should.equal("application/xml")
-
-  content_type.to_string(content_type.ApplicationOctetStream)
-  |> should.equal("application/octet-stream")
-}
-
 pub fn content_type_is_supported_request_case() {
   content_type.is_supported_request(content_type.ApplicationJson)
   |> should.be_true()
@@ -4082,24 +4006,6 @@ pub fn content_type_is_supported_response_case() {
   |> should.be_false()
 }
 
-pub fn content_type_roundtrip_case() {
-  content_type.from_string("application/json")
-  |> content_type.to_string()
-  |> should.equal("application/json")
-
-  content_type.from_string("text/plain")
-  |> content_type.to_string()
-  |> should.equal("text/plain")
-
-  content_type.from_string("multipart/form-data")
-  |> content_type.to_string()
-  |> should.equal("multipart/form-data")
-
-  content_type.from_string("image/png")
-  |> content_type.to_string()
-  |> should.equal("image/png")
-}
-
 pub fn parse_accepts_oauth2_scheme_case() {
   let yaml =
     "
@@ -4124,7 +4030,7 @@ components:
           tokenUrl: https://example.com/token
           scopes: {}
 "
-  let assert Ok(parsed) = parser.parse_string(yaml)
+  let assert Ok(parsed) = oaspec.parse_string(yaml)
   let assert Some(components) = parsed.components
   let assert Ok(scheme) = dict.get(components.security_schemes, "oauth2Auth")
   case scheme {
@@ -4156,7 +4062,7 @@ components:
       name: session_id
       in: cookie
 "
-  let assert Ok(parsed) = parser.parse_string(yaml)
+  let assert Ok(parsed) = oaspec.parse_string(yaml)
   let assert Some(components) = parsed.components
   let assert Ok(scheme) = dict.get(components.security_schemes, "cookieAuth")
   case scheme {
@@ -4204,21 +4110,21 @@ pub fn parse_rejects_security_scheme_type_outside_enum_case() {
       pointer: "components.securitySchemes.bad.type",
       message:,
       ..,
-    )) = parser.parse_string(security_scheme_type_spec(version, scheme_type))
+    )) = oaspec.parse_string(security_scheme_type_spec(version, scheme_type))
     should.be_true(string.contains(message, "type '" <> scheme_type <> "'."))
   })
 }
 
 pub fn parse_reports_security_scheme_type_location_and_allowed_values_case() {
   let assert Error(Diagnostic(source_loc:, message:, ..)) =
-    parser.parse_string(security_scheme_type_spec("3.0.3", "invalidType"))
+    oaspec.parse_string(security_scheme_type_spec("3.0.3", "invalidType"))
   source_loc |> should.equal(SourceLoc(line: 7, column: 13))
   message
   |> should.equal(
     "Invalid security scheme type 'invalidType'. OAS 3.0 §4.7.27.1 accepts one of 'apiKey', 'http', 'oauth2', 'openIdConnect'.",
   )
   let assert Error(Diagnostic(message:, ..)) =
-    parser.parse_string(security_scheme_type_spec("3.1.0", "invalidType"))
+    oaspec.parse_string(security_scheme_type_spec("3.1.0", "invalidType"))
   message
   |> should.equal(
     "Invalid security scheme type 'invalidType'. OAS 3.1 §4.8.27.1 accepts one of 'apiKey', 'http', 'mutualTLS', 'oauth2', 'openIdConnect'.",
@@ -4237,9 +4143,9 @@ components:
 "
   let head = "info: {title: t, version: '1'}\npaths: {}"
   let assert Ok(_) =
-    parser.parse_string("openapi: '3.0.3'\n" <> head <> schemes)
+    oaspec.parse_string("openapi: '3.0.3'\n" <> head <> schemes)
   let assert Ok(parsed) =
-    parser.parse_string(
+    oaspec.parse_string(
       "openapi: '3.1.0'\n" <> head <> schemes <> "    mtls: {type: mutualTLS}\n",
     )
   let assert Some(components) = parsed.components
@@ -4261,7 +4167,7 @@ components:
     alias: {$ref: '#/components/securitySchemes/real', type: bogus}
     real: {type: http, scheme: bearer}
 "
-  let assert Ok(parsed) = parser.parse_string(yaml)
+  let assert Ok(parsed) = oaspec.parse_string(yaml)
   let assert Some(components) = parsed.components
   dict.get(components.security_schemes, "alias")
   |> should.equal(Ok(openapi.Ref("#/components/securitySchemes/real")))
@@ -4284,7 +4190,7 @@ pub fn parse_reports_first_invalid_security_scheme_type_by_name_case() {
   let yaml =
     "openapi: '3.0.3'\ninfo: {title: t, version: '1'}\npaths: {}\ncomponents:\n  securitySchemes:\n"
     <> schemes
-  let assert Error(Diagnostic(pointer:, ..)) = parser.parse_string(yaml)
+  let assert Error(Diagnostic(pointer:, ..)) = oaspec.parse_string(yaml)
   pointer |> should.equal("components.securitySchemes.s00.type")
 }
 
@@ -4298,7 +4204,7 @@ components:
   securitySchemes:
     bad: {description: no type}
 "
-  let assert Error(Diagnostic(code:, ..)) = parser.parse_string(yaml)
+  let assert Error(Diagnostic(code:, ..)) = oaspec.parse_string(yaml)
   code |> should.equal("missing_field")
 }
 
@@ -4330,7 +4236,7 @@ components:
             name: { type: string }
             age: { type: integer }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
 
   // Should generate types without crashing
@@ -4377,7 +4283,7 @@ components:
               type: array
               items: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = types.generate(ctx)
@@ -4421,7 +4327,7 @@ components:
               type: array
               items: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = decoders.generate(ctx)
@@ -4468,7 +4374,7 @@ components:
               type: array
               items: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = list.append(decoders.generate(ctx), encoders.generate(ctx))
@@ -4522,13 +4428,13 @@ components:
         score: { type: number }
         active: { type: boolean }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx1 = make_ctx_from_spec(spec)
 
   // Generate types twice and compare
   let files1 = types.generate(ctx1)
-  let assert Ok(spec2) = parser.parse_string(yaml)
+  let assert Ok(spec2) = oaspec.parse_string(yaml)
   let spec2 = hoist.hoist(spec2)
   let ctx2 = make_ctx_from_spec(spec2)
   let files2 = types.generate(ctx2)
@@ -4569,7 +4475,7 @@ components:
         alpha: { type: string }
         middle: { type: integer }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = types.generate(ctx)
@@ -4614,7 +4520,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -4658,7 +4564,7 @@ webhooks:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -4711,7 +4617,7 @@ components:
           minimum: 0
           maximum: 150
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
 
   // Should generate guard files without crashing
@@ -4768,7 +4674,7 @@ components:
           minimum: 0
           maximum: 150
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let assert [guard_file] = guards.generate(ctx)
 
@@ -4852,7 +4758,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = client_gen.generate(ctx)
   let combined = list.fold(files, "", fn(acc, f) { acc <> f.content })
@@ -4880,9 +4786,9 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
-  let ctx = make_ctx_from_spec(spec)
-  let files = generate.generate_all_files(ctx)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
+  let assert Ok(generate.GenerationSummary(files:, ..)) =
+    generate.generate(spec, make_default_cfg())
   // No generated file should be named middleware.gleam after #116.
   list.any(files, fn(f) { f.path == "middleware.gleam" })
   |> should.be_false()
@@ -4911,7 +4817,7 @@ paths:
               responses:
                 '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = server_gen.generate(ctx)
   let combined = list.fold(files, "", fn(acc, f) { acc <> f.content })
@@ -4936,7 +4842,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = client_gen.generate(ctx)
   let combined = list.fold(files, "", fn(acc, f) { acc <> f.content })
@@ -4977,7 +4883,7 @@ components:
       properties:
         name: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = list.append(decoders.generate(ctx), encoders.generate(ctx))
   let combined = list.fold(files, "", fn(acc, f) { acc <> f.content })
@@ -5001,7 +4907,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = client_gen.generate(ctx)
   let combined = list.fold(files, "", fn(acc, f) { acc <> f.content })
@@ -5037,7 +4943,7 @@ components:
       type: string
       enum: [active, inactive]
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = decoders.generate(ctx)
   let combined = list.fold(files, "", fn(acc, f) { acc <> f.content })
@@ -5067,7 +4973,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = client_gen.generate(ctx)
   let combined = list.fold(files, "", fn(acc, f) { acc <> f.content })
@@ -5100,7 +5006,7 @@ components:
       minLength: 1
       maxLength: 1
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let assert [guard_file] = guards.generate(ctx)
   string.contains(guard_file.content, "must be at least 1 character\"")
@@ -5134,7 +5040,7 @@ components:
       minLength: 2
       maxLength: 5
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let assert [guard_file] = guards.generate(ctx)
   string.contains(guard_file.content, "must be at least 2 characters")
@@ -5162,7 +5068,7 @@ components:
       type: string
       pattern: '^[a-zA-Z0-9_-]+$'
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = guards.generate(ctx)
   let assert [guard_file] = files
@@ -5203,7 +5109,7 @@ components:
           minLength: 3
           pattern: '^[a-zA-Z0-9_-]+$'
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = guards.generate(ctx)
   let assert [guard_file] = files
@@ -5265,7 +5171,7 @@ paths:
       responses:
         '201': { description: subscribed }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   spec.info.title |> should.equal("Callback Test")
   // The operation should have parsed successfully
   let assert Ok(openapi.Value(path_item)) = dict.get(spec.paths, "/subscribe")
@@ -5305,7 +5211,7 @@ components:
       additionalProperties:
         type: string
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = decoders.generate(ctx)
   let assert [decode_file, ..] = files
@@ -5343,7 +5249,7 @@ components:
       additionalProperties:
         type: string
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = decoders.generate(ctx)
   let assert [decode_file, ..] = files
@@ -5386,7 +5292,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let ctx =
     context.new(
@@ -5439,7 +5345,7 @@ components:
     UploadId:
       type: integer
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let ctx =
     context.new(
@@ -5489,7 +5395,7 @@ components:
       items:
         type: string
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let ctx =
     context.new(
@@ -5536,7 +5442,7 @@ components:
 security:
   - myAuth: []
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   // All HTTP schemes are now accepted
@@ -5574,7 +5480,7 @@ components:
           properties:
             label: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = types.generate(ctx)
   let assert [types_file, ..] = files
@@ -5620,9 +5526,8 @@ components:
         petId: { type: string }
         pet_id: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
 
   // Check decoders use original wire names
@@ -5671,9 +5576,8 @@ components:
       type: string
       enum: [foo_bar, fooBar]
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
 
   // Check decoders preserve original enum string values
@@ -5713,7 +5617,7 @@ components:
       minItems: 1
       maxItems: 10
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = guards.generate(ctx)
@@ -5766,7 +5670,7 @@ components:
         payload:
           $ref: '#/components/schemas/Payload'
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = decoders.generate(ctx)
@@ -5800,7 +5704,7 @@ paths:
             text/plain:
               schema: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
 
@@ -5841,7 +5745,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = client_gen.generate(ctx)
@@ -5886,7 +5790,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   // The callback "onEvent" must contain both URL expressions
   let subscribe_path = dict.get(spec.paths, "/subscribe")
   let assert Ok(openapi.Value(path_item)) = subscribe_path
@@ -5934,7 +5838,7 @@ components:
           items: { type: string }
           minItems: 1
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = guards.generate(ctx)
@@ -5976,7 +5880,7 @@ paths:
             application/json:
               schema: { type: integer }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
 
@@ -6027,7 +5931,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = client_gen.generate(ctx)
@@ -6069,7 +5973,7 @@ security:
   - ApiKeyAuth: []
   - BearerAuth: []
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = client_gen.generate(ctx)
@@ -6128,7 +6032,7 @@ components:
       properties:
         login: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Some(components) = spec.components
   let assert Ok(openapi.Inline(openapi.ObjectSchema(properties: props, ..))) =
     dict.get(components.schemas, "Installation")
@@ -6164,7 +6068,7 @@ components:
         - type: string
         - type: 'null'
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Some(components) = spec.components
   let assert Ok(openapi.Inline(openapi.OneOfSchema(
     metadata: meta,
@@ -6196,7 +6100,7 @@ components:
     OnlyNull:
       type: 'null'
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Some(components) = spec.components
   let assert Ok(openapi.Inline(openapi.ObjectSchema(metadata: meta, ..))) =
     dict.get(components.schemas, "OnlyNull")
@@ -6222,7 +6126,7 @@ components:
     MaybeName:
       type: [string, 'null']
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = types.generate(ctx)
@@ -6272,7 +6176,7 @@ components:
     EmptyObject:
       type: object
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Some(components) = spec.components
   let assert Ok(openapi.Inline(openapi.ObjectSchema(properties: props, ..))) =
     dict.get(components.schemas, "Commit")
@@ -6302,7 +6206,7 @@ components:
         - type: string
         - type: integer
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Some(components) = spec.components
   let assert Ok(openapi.Inline(openapi.OneOfSchema(metadata: meta, ..))) =
     dict.get(components.schemas, "Value")
@@ -6332,7 +6236,7 @@ paths:
         '200':
           description: ok
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(openapi.Value(item)) = dict.get(spec.paths, "/a/{z9Z_-}")
   let assert Some(operation) = item.get
   let assert [openapi.Value(parameter)] = operation.parameters
@@ -6374,7 +6278,7 @@ components:
       properties:
         n: { type: integer }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Some(components) = spec.components
   let assert Ok(openapi.Inline(openapi.ObjectSchema(properties: props, ..))) =
     dict.get(components.schemas, "Wrapper")
@@ -6416,7 +6320,7 @@ pub fn external_ref_collision_with_local_schema_rejected_case() {
   let result =
     parser.parse_file("test/fixtures/external_ref_collision_main.yaml")
   let assert Error(err) = result
-  let msg = parser.parse_error_to_string(err)
+  let msg = diagnostic.to_short_string(err)
   string.contains(msg, "Widget") |> should.be_true()
   string.contains(msg, "local schema") |> should.be_true()
 }
@@ -6428,7 +6332,7 @@ pub fn external_ref_collision_across_files_rejected_case() {
   let result =
     parser.parse_file("test/fixtures/external_ref_collision_cross_main.yaml")
   let assert Error(err) = result
-  let msg = parser.parse_error_to_string(err)
+  let msg = diagnostic.to_short_string(err)
   string.contains(msg, "Widget") |> should.be_true()
   string.contains(msg, "already imported") |> should.be_true()
 }
@@ -6439,7 +6343,7 @@ pub fn external_ref_two_file_cycle_rejected_case() {
   // diagnostic listing the visited files.
   let result = parser.parse_file("test/fixtures/external_ref_cycle_a.yaml")
   let assert Error(err) = result
-  let msg = parser.parse_error_to_string(err)
+  let msg = diagnostic.to_short_string(err)
   string.contains(msg, "Cyclic external $ref") |> should.be_true()
   string.contains(msg, "external_ref_cycle_a.yaml") |> should.be_true()
   string.contains(msg, "external_ref_cycle_b.yaml") |> should.be_true()
@@ -6450,7 +6354,7 @@ pub fn external_ref_three_file_cycle_rejected_case() {
   // direct two-file back-references.
   let result = parser.parse_file("test/fixtures/external_ref_cycle_deep_a.yaml")
   let assert Error(err) = result
-  let msg = parser.parse_error_to_string(err)
+  let msg = diagnostic.to_short_string(err)
   string.contains(msg, "Cyclic external $ref") |> should.be_true()
   string.contains(msg, "external_ref_cycle_deep_a.yaml") |> should.be_true()
   string.contains(msg, "external_ref_cycle_deep_b.yaml") |> should.be_true()
@@ -6467,7 +6371,7 @@ pub fn external_ref_nested_collision_with_local_schema_rejected_case() {
       "test/fixtures/external_ref_nested_local_collision_main.yaml",
     )
   let assert Error(err) = result
-  let msg = parser.parse_error_to_string(err)
+  let msg = diagnostic.to_short_string(err)
   string.contains(msg, "Widget") |> should.be_true()
   string.contains(msg, "local schema") |> should.be_true()
 }
@@ -6480,7 +6384,7 @@ pub fn external_ref_nested_collision_across_files_rejected_case() {
   let result =
     parser.parse_file("test/fixtures/external_ref_nested_cross_main.yaml")
   let assert Error(err) = result
-  let msg = parser.parse_error_to_string(err)
+  let msg = diagnostic.to_short_string(err)
   string.contains(msg, "Widget") |> should.be_true()
   string.contains(msg, "already imported") |> should.be_true()
 }
@@ -6515,7 +6419,7 @@ pub fn external_ref_component_path_items_collision_with_local_schema_rejected_ca
       "test/fixtures/external_ref_component_path_items_collision_main.yaml",
     )
   let assert Error(err) = result
-  let msg = parser.parse_error_to_string(err)
+  let msg = diagnostic.to_short_string(err)
   string.contains(msg, "Widget") |> should.be_true()
   string.contains(msg, "local schema") |> should.be_true()
 }
@@ -6552,7 +6456,7 @@ pub fn external_ref_header_collision_with_local_schema_rejected_case() {
   let result =
     parser.parse_file("test/fixtures/external_ref_header_collision_main.yaml")
   let assert Error(err) = result
-  let msg = parser.parse_error_to_string(err)
+  let msg = diagnostic.to_short_string(err)
   string.contains(msg, "Widget") |> should.be_true()
   string.contains(msg, "local schema") |> should.be_true()
 }
@@ -6623,7 +6527,7 @@ pub fn external_ref_callback_collision_with_local_schema_rejected_case() {
   let result =
     parser.parse_file("test/fixtures/external_ref_callback_collision_main.yaml")
   let assert Error(err) = result
-  let msg = parser.parse_error_to_string(err)
+  let msg = diagnostic.to_short_string(err)
   string.contains(msg, "Widget") |> should.be_true()
   string.contains(msg, "local schema") |> should.be_true()
 }
@@ -6677,7 +6581,7 @@ pub fn external_ref_operation_collision_with_local_schema_rejected_case() {
       "test/fixtures/external_ref_operation_collision_main.yaml",
     )
   let assert Error(err) = result
-  let msg = parser.parse_error_to_string(err)
+  let msg = diagnostic.to_short_string(err)
   string.contains(msg, "Widget") |> should.be_true()
   string.contains(msg, "local schema") |> should.be_true()
 }
@@ -6708,7 +6612,7 @@ pub fn external_ref_parameter_content_collision_with_local_schema_rejected_case(
       "test/fixtures/external_ref_parameter_content_collision_main.yaml",
     )
   let assert Error(err) = result
-  let msg = parser.parse_error_to_string(err)
+  let msg = diagnostic.to_short_string(err)
   string.contains(msg, "Widget") |> should.be_true()
   string.contains(msg, "local schema") |> should.be_true()
 }
@@ -6755,7 +6659,7 @@ pub fn external_ref_request_body_collision_with_local_schema_rejected_case() {
       "test/fixtures/external_ref_request_body_collision_main.yaml",
     )
   let assert Error(err) = result
-  let msg = parser.parse_error_to_string(err)
+  let msg = diagnostic.to_short_string(err)
   string.contains(msg, "Widget") |> should.be_true()
   string.contains(msg, "local schema") |> should.be_true()
 }
@@ -6787,7 +6691,7 @@ pub fn external_ref_parameter_schema_collision_with_local_schema_rejected_case()
       "test/fixtures/external_ref_parameter_schema_collision_main.yaml",
     )
   let assert Error(err) = result
-  let msg = parser.parse_error_to_string(err)
+  let msg = diagnostic.to_short_string(err)
   string.contains(msg, "Widget") |> should.be_true()
   string.contains(msg, "local schema") |> should.be_true()
 }
@@ -6821,7 +6725,7 @@ pub fn external_ref_composition_collision_with_local_schema_rejected_case() {
       "test/fixtures/external_ref_composition_collision_main.yaml",
     )
   let assert Error(err) = result
-  let msg = parser.parse_error_to_string(err)
+  let msg = diagnostic.to_short_string(err)
   string.contains(msg, "Widget") |> should.be_true()
   string.contains(msg, "local schema") |> should.be_true()
 }
@@ -6856,7 +6760,7 @@ pub fn external_ref_additional_properties_collision_with_local_schema_rejected_c
       "test/fixtures/external_ref_additional_properties_collision_main.yaml",
     )
   let assert Error(err) = result
-  let msg = parser.parse_error_to_string(err)
+  let msg = diagnostic.to_short_string(err)
   string.contains(msg, "Widget") |> should.be_true()
   string.contains(msg, "local schema") |> should.be_true()
 }
@@ -6889,7 +6793,7 @@ pub fn external_ref_array_items_collision_with_local_schema_rejected_case() {
       "test/fixtures/external_ref_array_items_local_collision_main.yaml",
     )
   let assert Error(err) = result
-  let msg = parser.parse_error_to_string(err)
+  let msg = diagnostic.to_short_string(err)
   string.contains(msg, "Widget") |> should.be_true()
   string.contains(msg, "local schema") |> should.be_true()
 }
@@ -7158,7 +7062,7 @@ paths:
   // which the parser correctly rejects. But the callback parser
   // currently swallows this error and silently drops the callback.
   // After fix, the error should propagate.
-  let result = parser.parse_string(yaml)
+  let result = oaspec.parse_string(yaml)
   case result {
     Ok(spec) -> {
       // If parse succeeded, the callback must NOT have been silently dropped
@@ -7192,7 +7096,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -7238,7 +7142,7 @@ components:
       type: array
       items: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = list.append(decoders.generate(ctx), encoders.generate(ctx))
@@ -7276,7 +7180,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = client_gen.generate(ctx)
@@ -7312,7 +7216,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = client_gen.generate(ctx)
@@ -7336,7 +7240,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let result = parser.parse_string(yaml)
+  let result = oaspec.parse_string(yaml)
   case result {
     Ok(spec) -> {
       // If parse succeeds, there must be some way to know HEAD was present.
@@ -7380,7 +7284,7 @@ components:
       type: [string, integer]
 "
   // Parse succeeds — multi-type is stored in raw_type, normalize converts to oneOf
-  let assert Ok(_spec) = parser.parse_string(yaml)
+  let assert Ok(_spec) = oaspec.parse_string(yaml)
   should.be_true(True)
 }
 
@@ -7397,7 +7301,7 @@ paths:
       responses:
         '204': { description: No Content }
 "
-  let result = parser.parse_string(yaml)
+  let result = oaspec.parse_string(yaml)
   // Either parse succeeds with the operation accessible,
   // or parse returns an error (not silent success with no operations).
   case result {
@@ -7437,7 +7341,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = client_gen.generate(ctx)
@@ -7478,7 +7382,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = client_gen.generate(ctx)
@@ -7511,7 +7415,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = client_gen.generate(ctx)
@@ -7553,7 +7457,7 @@ components:
 security:
   - oauth2: [read]
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Some(components) = spec.components
   let assert Ok(scheme) = dict.get(components.security_schemes, "oauth2")
   // OAuth2 scheme must preserve flow URLs and scopes.
@@ -7597,7 +7501,7 @@ paths:
                 items:
                   type: string
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = server_gen.generate(ctx)
@@ -7627,7 +7531,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = server_gen.generate(ctx)
@@ -7676,10 +7580,9 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
-  let spec = hoist.hoist(spec)
-  let ctx = make_ctx_from_spec(spec)
-  let files = generate.generate_all_files(ctx)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
+  let assert Ok(generate.GenerationSummary(files:, ..)) =
+    generate.generate(spec, make_default_cfg())
   // All generated files must have proper target assignments
   let shared_count =
     list.count(files, fn(f) { f.target == context.SharedTarget })
@@ -7720,7 +7623,7 @@ paths:
   // detection to the validator. The parser now rejects the spec
   // directly per OAS 3.0 §4.7.12.1, so this case asserts the
   // earlier-and-stricter rejection.
-  let result = parser.parse_string(yaml)
+  let result = oaspec.parse_string(yaml)
   let assert Error(d) = result
   d.code |> should.equal("invalid_value")
   should.be_true(string.contains(d.message, "{id}"))
@@ -7747,10 +7650,9 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -7791,10 +7693,9 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -7837,10 +7738,9 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -7881,10 +7781,9 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -7927,10 +7826,9 @@ paths:
               schema:
                 type: string
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -8062,9 +7960,8 @@ components:
           type: string
       additionalProperties: true
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = list.append(decoders.generate(ctx), encoders.generate(ctx))
   let assert Ok(encode_file) =
@@ -8110,10 +8007,9 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -8167,10 +8063,9 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -8216,10 +8111,9 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -8265,10 +8159,9 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -8313,10 +8206,9 @@ paths:
               schema:
                 type: string
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -8349,7 +8241,6 @@ pub fn deep_object_nested_object_passes_client_validation_case() {
     parser.parse_file("test/fixtures/deep_object_nested.yaml")
   let assert Ok(resolved) = resolve.resolve(unresolved)
   let spec = hoist.hoist(resolved)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -8500,7 +8391,7 @@ paths:
             items: { type: string }
       responses: { '200': { description: ok } }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = server_gen.generate(ctx)
   let assert Ok(router_file) =
@@ -8975,7 +8866,6 @@ pub fn multipart_object_array_fields_pass_validation_case() {
     parser.parse_file("test/fixtures/multipart_object_array.yaml")
   let assert Ok(resolved) = resolve.resolve(unresolved)
   let spec = hoist.hoist(resolved)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -9047,7 +8937,6 @@ pub fn wildcard_content_type_passes_validation_case() {
     parser.parse_file("test/fixtures/wildcard_content_type.yaml")
   let assert Ok(resolved) = resolve.resolve(unresolved)
   let spec = hoist.hoist(resolved)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -9071,8 +8960,6 @@ pub fn wildcard_content_type_passes_validation_case() {
 pub fn wildcard_content_type_classified_as_supported_case() {
   content_type.from_string("*/*")
   |> should.equal(content_type.Wildcard)
-  content_type.to_string(content_type.Wildcard)
-  |> should.equal("*/*")
   content_type.is_supported_request(content_type.Wildcard)
   |> should.be_true()
   content_type.is_supported_response(content_type.Wildcard)
@@ -9132,10 +9019,9 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -9180,10 +9066,9 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -9252,7 +9137,7 @@ components:
           cat: '#/components/schemas/Cat'
           dog: '#/components/schemas/Dog'
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   // The Pet schema must have a discriminator in the AST
   let assert Some(components) = spec.components
   let assert Ok(openapi.Inline(openapi.AnyOfSchema(discriminator: disc, ..))) =
@@ -9285,9 +9170,8 @@ components:
     MaybeName:
       type: [string, 'null']
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = list.append(decoders.generate(ctx), encoders.generate(ctx))
   // Find the decode file
@@ -9341,9 +9225,8 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   // Must detect oneOf in deepObject param
@@ -9378,9 +9261,8 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   list.is_empty(errors)
@@ -9409,7 +9291,7 @@ components:
           '200':
             description: OK
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   // /health path must exist as a Ref (lazy resolution)
   let assert Ok(openapi.Ref(ref_str)) = dict.get(spec.paths, "/health")
   ref_str |> should.equal("#/components/pathItems/HealthCheck")
@@ -9446,9 +9328,8 @@ paths:
 components:
   schemas: {}
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   // Must report at least one error for unresolved reference
@@ -9483,9 +9364,8 @@ components:
         name:
           type: string
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   list.is_empty(errors)
@@ -9533,10 +9413,9 @@ components:
       type: http
       scheme: basic
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -9601,7 +9480,7 @@ components:
         - $ref: '#/components/schemas/Cat'
         - $ref: '#/components/schemas/Dog'
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   // The NullablePet schema must have nullable: true in the AST
   let assert Some(components) = spec.components
   let assert Ok(openapi.Inline(oneof_schema)) =
@@ -9649,9 +9528,8 @@ components:
         - $ref: '#/components/schemas/Cat'
         - $ref: '#/components/schemas/Dog'
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = types.generate(ctx)
   let assert [types_file, ..] = files
@@ -9701,10 +9579,9 @@ components:
             read:pets: Read pets
             write:pets: Write pets
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -9761,10 +9638,9 @@ paths:
         '200':
           description: ok
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -9811,10 +9687,9 @@ paths:
         '200':
           description: ok
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx =
     context.new(
       spec,
@@ -9858,7 +9733,7 @@ paths:
         '200':
           description: ok
 "
-  let result = parser.parse_string(yaml)
+  let result = oaspec.parse_string(yaml)
   case result {
     Error(_) -> should.be_true(True)
     Ok(_) -> should.be_true(False)
@@ -9884,7 +9759,7 @@ paths:
               schema:
                 type: string
 "
-  let result = parser.parse_string(yaml)
+  let result = oaspec.parse_string(yaml)
   case result {
     Error(_) -> should.be_true(True)
     Ok(_) -> should.be_true(False)
@@ -9917,21 +9792,26 @@ pub fn schema_dispatch_primitive_types_case() {
   |> should.equal("Int")
 }
 
-/// schema_dispatch.to_string_expr must produce correct conversion expressions.
+/// schema_dispatch.schema_ref_to_string_expr must produce correct conversion expressions.
 pub fn schema_dispatch_to_string_expr_case() {
-  schema_dispatch.to_string_expr(
-    openapi.IntegerSchema(
-      metadata: schema.default_metadata(),
-      format: None,
-      minimum: None,
-      maximum: None,
-      exclusive_minimum: None,
-      exclusive_maximum: None,
-      multiple_of: None,
-    ),
-    "x",
-  )
+  to_string_expr(openapi.IntegerSchema(
+    metadata: schema.default_metadata(),
+    format: None,
+    minimum: None,
+    maximum: None,
+    exclusive_minimum: None,
+    exclusive_maximum: None,
+    multiple_of: None,
+  ))
   |> should.equal("int.to_string(x)")
+}
+
+fn to_string_expr(schema_obj: openapi.SchemaObject) -> String {
+  schema_dispatch.schema_ref_to_string_expr(
+    openapi.Inline(schema_obj),
+    "x",
+    make_ctx("test/fixtures/petstore.yaml"),
+  )
 }
 
 // --- Gleam Code IR tests ---
@@ -9939,7 +9819,7 @@ pub fn schema_dispatch_to_string_expr_case() {
 /// IR renderer produces correct type alias.
 pub fn ir_render_type_alias_case() {
   let module =
-    ir.module(header: "test", imports: [], declarations: [
+    ir.module(imports: [], declarations: [
       ir.declaration(
         doc: None,
         type_def: ir.TypeAlias(name: "UserId", target: "String"),
@@ -9953,7 +9833,7 @@ pub fn ir_render_type_alias_case() {
 /// IR renderer produces correct union type.
 pub fn ir_render_union_type_case() {
   let module =
-    ir.module(header: "test", imports: [], declarations: [
+    ir.module(imports: [], declarations: [
       ir.declaration(
         doc: None,
         type_def: ir.UnionType(name: "Shape", variants: [
@@ -9974,7 +9854,7 @@ pub fn ir_render_union_type_case() {
 /// IR renderer produces correct record type.
 pub fn ir_render_record_type_case() {
   let module =
-    ir.module(header: "test", imports: [], declarations: [
+    ir.module(imports: [], declarations: [
       ir.declaration(
         doc: None,
         type_def: ir.RecordType(name: "User", fields: [
@@ -10012,9 +9892,8 @@ paths:
               schema:
                 $ref: './other.yaml#/components/schemas/Foo'
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   list.is_empty(errors)
@@ -10041,7 +9920,7 @@ components:
     Bad:
       type: frobnicate
 "
-  let result = parser.parse_string(yaml)
+  let result = oaspec.parse_string(yaml)
   case result {
     Error(_) -> should.be_true(True)
     Ok(_) -> should.be_true(False)
@@ -10086,9 +9965,8 @@ components:
         - $ref: '#/components/schemas/Card'
         - $ref: '#/components/schemas/Bank'
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = types.generate(ctx)
   let assert [types_file, ..] = files
@@ -10137,9 +10015,8 @@ components:
         - $ref: '#/components/schemas/Circle'
         - $ref: '#/components/schemas/Square'
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
-  let spec = dedup.dedup(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = types.generate(ctx)
   let assert [types_file, ..] = files
@@ -10178,7 +10055,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(parsed) = parser.parse_string(yaml)
+  let assert Ok(parsed) = oaspec.parse_string(yaml)
   let assert Ok(openapi.Value(pi)) = dict.get(parsed.paths, "/x/{id}")
   let assert Some(op) = pi.get
   let assert [openapi.Value(deep), openapi.Value(form), openapi.Value(simple)] =
@@ -10216,7 +10093,7 @@ components:
           type: integer
           writeOnly: true
 "
-  let assert Ok(parsed) = parser.parse_string(yaml)
+  let assert Ok(parsed) = oaspec.parse_string(yaml)
   let assert Some(c) = parsed.components
   let assert Ok(openapi.Inline(user)) = dict.get(c.schemas, "User")
   // Object metadata
@@ -10254,7 +10131,7 @@ components:
       name: session
       in: cookie
 "
-  let assert Ok(parsed) = parser.parse_string(yaml)
+  let assert Ok(parsed) = oaspec.parse_string(yaml)
   let assert Some(c) = parsed.components
   let assert Ok(h) = dict.get(c.security_schemes, "headerKey")
   let assert Ok(q) = dict.get(c.security_schemes, "queryKey")
@@ -10308,7 +10185,7 @@ info:
     url: https://opensource.org/licenses/MIT
 paths: {}
 "
-  let assert Ok(parsed) = parser.parse_string(yaml)
+  let assert Ok(parsed) = oaspec.parse_string(yaml)
   parsed.info.summary |> should.equal(Some("A summary"))
   parsed.info.terms_of_service
   |> should.equal(Some("https://example.com/tos"))
@@ -10333,7 +10210,7 @@ servers:
         description: Environment
 paths: {}
 "
-  let assert Ok(parsed) = parser.parse_string(yaml)
+  let assert Ok(parsed) = oaspec.parse_string(yaml)
   let assert [server] = parsed.servers
   let assert Ok(var) = dict.get(server.variables, "env")
   var.default |> should.equal("prod")
@@ -10362,7 +10239,7 @@ paths:
               operationId: getItem
               description: Get item by ID
 "
-  let assert Ok(parsed) = parser.parse_string(yaml)
+  let assert Ok(parsed) = oaspec.parse_string(yaml)
   let assert Ok(openapi.Value(pi)) = dict.get(parsed.paths, "/items")
   let assert Some(op) = pi.get
   let assert Ok(openapi.Value(resp)) =
@@ -10387,7 +10264,7 @@ externalDocs:
   description: Full docs
 paths: {}
 "
-  let assert Ok(parsed) = parser.parse_string(yaml)
+  let assert Ok(parsed) = oaspec.parse_string(yaml)
   let assert [tag] = parsed.tags
   tag.name |> should.equal("users")
   tag.description |> should.equal(Some("User operations"))
@@ -10448,7 +10325,7 @@ components:
       type: array
       items: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let ctx =
     context.new(
@@ -10509,7 +10386,7 @@ components:
       type: array
       items: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let ctx =
     context.new(
@@ -10570,7 +10447,7 @@ webhooks:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -10588,7 +10465,6 @@ webhooks:
   // But capability issues should include warnings
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let ctx = context.new(resolved, cfg)
   let issues = capability_check.check_preserved(ctx, location_index.empty())
   let warnings = diagnostic.warnings_only(issues)
@@ -10630,7 +10506,7 @@ paths:
                   id: { type: integer, readOnly: true }
                   password: { type: string, writeOnly: true }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   // NOTE: Do NOT hoist here -- we want inline schemas to remain inline
   // so that the anonymous type filtering for readOnly/writeOnly is tested.
   let ctx = make_ctx_from_spec(spec)
@@ -10744,7 +10620,7 @@ paths:
         '200':
           description: ok
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   // Do NOT hoist -- keep inline schemas to test anonymous encoder filtering
   let ctx = make_ctx_from_spec(spec)
 
@@ -10841,7 +10717,7 @@ paths:
                   id: { type: integer, readOnly: true }
                   password: { type: string, writeOnly: true }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   // Do NOT hoist -- keep inline schemas to test anonymous decoder filtering
   let ctx = make_ctx_from_spec(spec)
 
@@ -10897,7 +10773,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/User'
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
 
@@ -10965,7 +10841,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let ctx =
     context.new(
@@ -11010,7 +10886,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let ctx =
     context.new(
@@ -11051,7 +10927,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let ctx =
     context.new(
@@ -11105,7 +10981,7 @@ components:
           type: integer
           multipleOf: 5
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = guards.generate(ctx)
   let assert [guard_file] = files
@@ -11162,7 +11038,7 @@ components:
           type: number
           multipleOf: 0.5
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = guards.generate(ctx)
   let assert [guard_file] = files
@@ -11203,7 +11079,7 @@ components:
       exclusiveMinimum: 0
       multipleOf: 2
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = guards.generate(ctx)
   let assert [guard_file] = files
@@ -11242,7 +11118,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = server_gen.generate(ctx)
   let assert Ok(router_file) =
@@ -11273,7 +11149,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = server_gen.generate(ctx)
   let assert Ok(router_file) =
@@ -11313,7 +11189,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   let server_errors =
@@ -11359,7 +11235,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   let server_errors =
@@ -11398,7 +11274,7 @@ paths:
       responses:
         '201': { description: created }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let errors = validate.validate(ctx)
   let server_errors =
@@ -11432,7 +11308,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = server_gen.generate(ctx)
   let assert Ok(router_file) =
@@ -11466,7 +11342,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = server_gen.generate(ctx)
   let assert Ok(router_file) =
@@ -11497,7 +11373,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = server_gen.generate(ctx)
   let assert Ok(router_file) =
@@ -11528,7 +11404,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = server_gen.generate(ctx)
   let assert Ok(router_file) =
@@ -11609,7 +11485,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -11627,19 +11503,21 @@ paths:
 
 pub fn filter_by_mode_drops_server_errors_for_client_case() {
   let issues = [
-    diagnostic.validation(
-      path: "x",
-      detail: "server-only",
-      severity: openapi.SeverityError,
+    openapi.Diagnostic(
+      ..diagnostic.validation_error_both(
+        path: "x",
+        detail: "server-only",
+        hint: None,
+      ),
       target: openapi.TargetServer,
-      hint: None,
     ),
-    diagnostic.validation(
-      path: "y",
-      detail: "shared",
-      severity: openapi.SeverityError,
+    openapi.Diagnostic(
+      ..diagnostic.validation_error_both(
+        path: "y",
+        detail: "shared",
+        hint: None,
+      ),
       target: openapi.TargetBoth,
-      hint: None,
     ),
   ]
   let filtered = diagnostic.filter_by_mode(issues, config.Client)
@@ -11649,19 +11527,21 @@ pub fn filter_by_mode_drops_server_errors_for_client_case() {
 
 pub fn filter_by_mode_drops_client_errors_for_server_case() {
   let issues = [
-    diagnostic.validation(
-      path: "x",
-      detail: "client-only",
-      severity: openapi.SeverityError,
+    openapi.Diagnostic(
+      ..diagnostic.validation_error_both(
+        path: "x",
+        detail: "client-only",
+        hint: None,
+      ),
       target: openapi.TargetClient,
-      hint: None,
     ),
-    diagnostic.validation(
-      path: "y",
-      detail: "shared",
-      severity: openapi.SeverityError,
+    openapi.Diagnostic(
+      ..diagnostic.validation_error_both(
+        path: "y",
+        detail: "shared",
+        hint: None,
+      ),
       target: openapi.TargetBoth,
-      hint: None,
     ),
   ]
   let filtered = diagnostic.filter_by_mode(issues, config.Server)
@@ -11671,26 +11551,29 @@ pub fn filter_by_mode_drops_client_errors_for_server_case() {
 
 pub fn filter_by_mode_keeps_all_errors_for_both_case() {
   let issues = [
-    diagnostic.validation(
-      path: "x",
-      detail: "client-only",
-      severity: openapi.SeverityError,
+    openapi.Diagnostic(
+      ..diagnostic.validation_error_both(
+        path: "x",
+        detail: "client-only",
+        hint: None,
+      ),
       target: openapi.TargetClient,
-      hint: None,
     ),
-    diagnostic.validation(
-      path: "y",
-      detail: "server-only",
-      severity: openapi.SeverityError,
+    openapi.Diagnostic(
+      ..diagnostic.validation_error_both(
+        path: "y",
+        detail: "server-only",
+        hint: None,
+      ),
       target: openapi.TargetServer,
-      hint: None,
     ),
-    diagnostic.validation(
-      path: "z",
-      detail: "shared",
-      severity: openapi.SeverityError,
+    openapi.Diagnostic(
+      ..diagnostic.validation_error_both(
+        path: "z",
+        detail: "shared",
+        hint: None,
+      ),
       target: openapi.TargetBoth,
-      hint: None,
     ),
   ]
   let filtered = diagnostic.filter_by_mode(issues, config.Both)
@@ -11714,7 +11597,7 @@ paths:
         '200':
           description: ok
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -11749,7 +11632,7 @@ paths:
             text/plain:
               schema: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let issues = capability_check.check_preserved(ctx, location_index.empty())
   let warnings =
@@ -11780,7 +11663,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = server_gen.generate(ctx)
@@ -11870,7 +11753,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = server_gen.generate(ctx)
   let assert Ok(router_file) =
@@ -12439,7 +12322,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = server_gen.generate(ctx)
   let assert Ok(router_file) =
@@ -12476,7 +12359,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = server_gen.generate(ctx)
   let assert Ok(router_file) =
@@ -12509,7 +12392,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = server_gen.generate(ctx)
   let assert Ok(router_file) =
@@ -12542,7 +12425,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = server_gen.generate(ctx)
   let assert Ok(router_file) =
@@ -12631,7 +12514,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = server_gen.generate(ctx)
   let assert Ok(router_file) =
@@ -12663,7 +12546,7 @@ paths:
         '200': { description: ok }
         '500': { description: error }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = types.generate(ctx)
   let assert Ok(resp_file) =
@@ -12702,7 +12585,7 @@ paths:
               schema:
                 type: string
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let cfg =
     config.Config(
@@ -12752,7 +12635,7 @@ components:
         name:
           type: string
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = types.generate(ctx)
   let assert Ok(resp_file) =
@@ -12800,7 +12683,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let cfg =
     config.Config(
@@ -12856,7 +12739,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let cfg =
     config.Config(
@@ -12915,7 +12798,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let cfg =
     config.Config(
@@ -12969,7 +12852,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let cfg =
     config.Config(
@@ -13023,7 +12906,7 @@ components:
       type: string
       enum: [active, inactive]
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let cfg =
     config.Config(
@@ -13081,7 +12964,7 @@ components:
       type: integer
       minimum: 1
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(spec) = resolve.resolve(spec)
   let cfg =
     config.Config(
@@ -13120,7 +13003,7 @@ components:
         type: string
       uniqueItems: true
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = guards.generate(ctx)
   list.length(files) |> should.not_equal(0)
@@ -13153,7 +13036,7 @@ components:
             type: string
           uniqueItems: true
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = guards.generate(ctx)
   list.length(files) |> should.not_equal(0)
@@ -13182,7 +13065,7 @@ components:
       minProperties: 1
       maxProperties: 10
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let files = guards.generate(ctx)
   list.length(files) |> should.not_equal(0)
@@ -13660,21 +13543,21 @@ pub fn oss_kiota_multi_security_generates_case() {
 
 pub fn parse_error_missing_info_has_actionable_message_case() {
   let result =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: 3.0.3
 paths: {}
 ",
     )
   let assert Error(err) = result
-  let msg = parser.parse_error_to_string(err)
+  let msg = diagnostic.to_short_string(err)
   string.contains(msg, "info") |> should.be_true()
   string.contains(msg, "root") |> should.be_true()
 }
 
 pub fn parse_error_missing_version_has_path_case() {
   let result =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: 3.0.3
 info:
@@ -13683,14 +13566,14 @@ paths: {}
 ",
     )
   let assert Error(err) = result
-  let msg = parser.parse_error_to_string(err)
+  let msg = diagnostic.to_short_string(err)
   string.contains(msg, "version") |> should.be_true()
   string.contains(msg, "info") |> should.be_true()
 }
 
 pub fn parse_error_missing_param_name_has_path_case() {
   let result =
-    parser.parse_string(
+    oaspec.parse_string(
       "
 openapi: 3.0.3
 info:
@@ -13709,7 +13592,7 @@ paths:
 ",
     )
   let assert Error(err) = result
-  let msg = parser.parse_error_to_string(err)
+  let msg = diagnostic.to_short_string(err)
   string.contains(msg, "name") |> should.be_true()
   string.contains(msg, "parameter") |> should.be_true()
 }
@@ -13757,7 +13640,7 @@ pub fn oss_oapi_codegen_issue_1397_rejects_missing_info_case() {
   let result =
     parser.parse_file("test/fixtures/oss_oapi_codegen_issue_1397.yaml")
   let assert Error(err) = result
-  let msg = parser.parse_error_to_string(err)
+  let msg = diagnostic.to_short_string(err)
   string.contains(msg, "info") |> should.be_true()
 }
 
@@ -13765,7 +13648,7 @@ pub fn oss_oapi_codegen_issue_1914_rejects_missing_info_case() {
   let result =
     parser.parse_file("test/fixtures/oss_oapi_codegen_issue_1914.yaml")
   let assert Error(err) = result
-  let msg = parser.parse_error_to_string(err)
+  let msg = diagnostic.to_short_string(err)
   string.contains(msg, "info") |> should.be_true()
 }
 
@@ -14010,7 +13893,7 @@ pub fn oss_spec_validator_missing_description_rejects_case() {
       ..,
     )) -> should.be_true(True)
     Error(e) -> {
-      let msg = parser.parse_error_to_string(e)
+      let msg = diagnostic.to_short_string(e)
       should.be_true(string.contains(msg, "description"))
     }
     Ok(_) -> should.fail()
@@ -14266,7 +14149,7 @@ paths:
 components:
   callbacks: {}
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   case resolve.resolve(spec) {
     Error(errors) -> {
       let messages = list.map(errors, openapi.diagnostic_to_string)
@@ -14306,7 +14189,7 @@ components:
     B:
       $ref: '#/components/callbacks/A'
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   case resolve.resolve(spec) {
     Error(errors) -> {
       let messages = list.map(errors, openapi.diagnostic_to_string)
@@ -14500,7 +14383,7 @@ pub fn oss_openapi_gen_missing_info_rejects_case() {
       ..,
     )) -> should.be_true(True)
     Error(e) -> {
-      let msg = parser.parse_error_to_string(e)
+      let msg = diagnostic.to_short_string(e)
       should.be_true(string.contains(msg, "info"))
     }
     Ok(_) -> should.fail()
@@ -14542,7 +14425,7 @@ pub fn oss_spec_validator_empty_v30_rejects_case() {
       ..,
     )) -> should.be_true(True)
     Error(e) -> {
-      let msg = parser.parse_error_to_string(e)
+      let msg = diagnostic.to_short_string(e)
       should.be_true(string.contains(msg, "info"))
     }
     Ok(_) -> should.fail()
@@ -15768,7 +15651,6 @@ pub fn error_missing_path_param_case() {
     Ok(spec) -> {
       let assert Ok(resolved) = resolve.resolve(spec)
       let resolved = hoist.hoist(resolved)
-      let resolved = dedup.dedup(resolved)
       let cfg =
         config.Config(
           input: "test.yaml",
@@ -16355,10 +16237,9 @@ pub fn e2e_no_servers_case() {
 
 /// Helper: create a context with validate=True from a YAML string.
 fn make_validate_ctx_from_yaml(yaml: String) -> context.Context {
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -16471,10 +16352,9 @@ pub fn guard_integration_server_router_validates_body_case() {
 
 /// Server router should NOT include guard validation when validate=False.
 pub fn guard_integration_server_no_validation_when_disabled_case() {
-  let assert Ok(spec) = parser.parse_string(guard_integration_spec)
+  let assert Ok(spec) = oaspec.parse_string(guard_integration_spec)
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -16533,10 +16413,9 @@ pub fn guard_integration_client_validates_body_case() {
 
 /// Client should NOT include guard validation when validate=False.
 pub fn guard_integration_client_no_validation_when_disabled_case() {
-  let assert Ok(spec) = parser.parse_string(guard_integration_spec)
+  let assert Ok(spec) = oaspec.parse_string(guard_integration_spec)
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -16690,7 +16569,7 @@ components:
         name:
           type: string
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   guards.schema_has_validator("Simple", ctx)
   |> should.be_false()
@@ -16785,10 +16664,9 @@ paths:
         '200':
           description: OK
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -16841,10 +16719,9 @@ paths:
         '201':
           description: Created
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -16934,10 +16811,9 @@ paths:
         '200':
           description: OK
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -17025,7 +16901,7 @@ pub fn missing_field_diagnostic_has_source_location_case() {
 paths: {}
 "
 
-  case parser.parse_string(yaml) {
+  case oaspec.parse_string(yaml) {
     Error(Diagnostic(source_loc: loc, code: "missing_field", ..)) ->
       case loc {
         SourceLoc(line: _, column: _) -> should.be_true(True)
@@ -17251,10 +17127,9 @@ pub fn validate_stripe_dotted_schema_no_longer_collides_case() {
   // `Schema names ... all map to Gleam type ... — rename one to avoid
   // the collision` hard error, and the generated `types.gleam` must
   // carry both schemas as distinct Gleam types.
-  let assert Ok(spec) = parser.parse_string(stripe_dotted_schema_collision_spec)
+  let assert Ok(spec) = oaspec.parse_string(stripe_dotted_schema_collision_spec)
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -17331,10 +17206,9 @@ pub fn validate_inline_enum_component_collision_auto_disambiguates_case() {
   // numeric suffix to the inline enum and leaves the component
   // schema alone.
   let assert Ok(spec) =
-    parser.parse_string(inline_enum_component_collision_spec)
+    oaspec.parse_string(inline_enum_component_collision_spec)
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -17402,10 +17276,9 @@ pub fn validate_decode_list_collision_auto_disambiguates_case() {
   // error. The codegen now auto-disambiguates the synthetic list
   // decoder (`_list_items` suffix) so real-world specs (Kubernetes
   // / Stripe) can compile without renaming upstream schemas.
-  let assert Ok(spec) = parser.parse_string(decode_list_collision_spec)
+  let assert Ok(spec) = oaspec.parse_string(decode_list_collision_spec)
   let assert Ok(resolved) = resolve.resolve(spec)
   let resolved = hoist.hoist(resolved)
-  let resolved = dedup.dedup(resolved)
   let cfg =
     config.Config(
       input: "test.yaml",
@@ -17518,7 +17391,7 @@ components:
           properties:
             source_url: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let assert [guard_file] = guards.generate(ctx)
@@ -17581,7 +17454,7 @@ components:
         id: { type: string }
         name: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let assert Ok(decode_file) =
     list.find(decoders.generate(ctx), fn(f) { f.path == "decode.gleam" })
@@ -17644,7 +17517,7 @@ components:
         - $ref: '#/components/schemas/InlineUpload'
         - $ref: '#/components/schemas/ReferencedUpload'
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let assert Ok(decode_file) =
     list.find(decoders.generate(ctx), fn(f) { f.path == "decode.gleam" })
@@ -17699,7 +17572,7 @@ components:
           properties:
             name: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let assert Ok(decode_file) =
     list.find(decoders.generate(ctx), fn(f) { f.path == "decode.gleam" })
@@ -17779,7 +17652,7 @@ components:
             X:
               type: string
 "
-  let assert Ok(parsed) = parser.parse_string_with_locations(yaml)
+  let assert Ok(parsed) = parser.parse_string_or_json_with_locations(yaml)
   let #(spec, index) = parsed
   let assert Ok(resolved) = resolve.resolve(spec)
   let issues = capability_check.check(resolved, index)
@@ -17861,7 +17734,7 @@ components:
       properties: {}
       additionalProperties: false
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = decoders.generate(ctx)
@@ -18045,7 +17918,7 @@ components:
       properties: {}
       additionalProperties: false
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = encoders.generate(ctx)
@@ -18108,7 +17981,7 @@ components:
             type: string
             enum: [created, updated, deleted]
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let decode_files = decoders.generate(ctx)
@@ -18189,7 +18062,7 @@ components:
           items:
             $ref: '#/components/schemas/widget-instance'
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = decoders.generate(ctx)
@@ -18247,7 +18120,7 @@ components:
         name:
           type: string
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let spec = hoist.hoist(spec)
   let ctx = make_ctx_from_spec(spec)
   let files = encoders.generate(ctx)
@@ -18327,7 +18200,7 @@ pub fn generate_emits_per_substage_progress_events_case() {
 /// finishes in well under a second.
 pub fn generate_completes_within_budget_for_synthetic_large_spec_case() {
   let yaml = build_synthetic_large_spec_yaml(400, 80)
-  let assert Ok(unresolved) = parser.parse_string(yaml)
+  let assert Ok(unresolved) = oaspec.parse_string(yaml)
   let cfg =
     config.Config(
       input: "synthetic.yaml",
@@ -18695,7 +18568,7 @@ paths:
       responses:
         '200': { description: ok }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec(spec)
   let assert Ok(client_file) =
     list.find(client_gen.generate(ctx), fn(f) {
@@ -18794,7 +18667,7 @@ components:
 "
 
 fn optional_bodies_files() -> List(context.GeneratedFile) {
-  let assert Ok(spec) = parser.parse_string(optional_bodies_spec)
+  let assert Ok(spec) = oaspec.parse_string(optional_bodies_spec)
   let ctx = make_ctx_from_spec_with_mode(hoist.hoist(spec), config.Client)
   list.flatten([client_gen.generate(ctx), encoders.generate(ctx)])
 }
@@ -18896,7 +18769,7 @@ components:
 /// server and client both read; `bool.to_string` wrote `True`, and the
 /// array form also lacked the `gleam/bool` import.
 pub fn client_writes_booleans_in_lowercase_case() {
-  let assert Ok(spec) = parser.parse_string(path_and_bool_spec)
+  let assert Ok(spec) = oaspec.parse_string(path_and_bool_spec)
   let ctx = make_ctx_from_spec_with_mode(hoist.hoist(spec), config.Client)
   let client = file_content(client_gen.generate(ctx), "client.gleam")
   string.contains(client, "bool.to_string") |> should.be_false()
@@ -18941,7 +18814,7 @@ components:
       properties:
         name: { type: string }
 "
-  let assert Ok(spec) = parser.parse_string(yaml)
+  let assert Ok(spec) = oaspec.parse_string(yaml)
   let ctx = make_ctx_from_spec_with_mode(hoist.hoist(spec), config.Client)
   let client = file_content(client_gen.generate(ctx), "client.gleam")
   string.contains(client, "import api/encode") |> should.be_false()
@@ -18951,7 +18824,7 @@ components:
 /// its type. The router used to hand the raw String to an `Int` or
 /// enum field, which does not compile.
 pub fn router_parses_ref_and_array_path_parameters_case() {
-  let assert Ok(spec) = parser.parse_string(path_and_bool_spec)
+  let assert Ok(spec) = oaspec.parse_string(path_and_bool_spec)
   let ctx = make_ctx_from_spec_with_mode(hoist.hoist(spec), config.Server)
   let router = file_content(server_gen.generate(ctx), "router.gleam")
   string.contains(router, "case int.parse(count) {") |> should.be_true()
