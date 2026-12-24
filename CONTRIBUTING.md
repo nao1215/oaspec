@@ -13,7 +13,7 @@ Thank you for considering contributing to the oaspec project! This document expl
 - [rebar3](https://rebar3.org/) (required for yamerl YAML parser)
 - [just](https://just.systems/) (task runner)
 - [mise](https://mise.jdx.dev/) (recommended for managing Gleam and Erlang versions)
-- [ShellSpec](https://shellspec.info/) (for CLI integration tests)
+- [atago](https://github.com/nao1215/atago) (for CLI end-to-end tests)
 
 ### Cloning the Project
 
@@ -42,7 +42,7 @@ when working from a fresh shell.
 just all
 ```
 
-> **Note**: `just ci` runs only format check, typecheck, build, and unit tests. Use `just all` to also run ShellSpec CLI tests and integration tests.
+> **Note**: `just ci` runs only format check, typecheck, build, and unit tests. Use `just all` to also run the atago end-to-end tests and the integration tests.
 
 ## Development Workflow
 
@@ -74,12 +74,12 @@ Tests are organized in three layers:
 | Layer | Tool | Location | What to test |
 |-------|------|----------|-------------|
 | Unit | gleeunit | `test/` | Parser, naming, config, resolver |
-| CLI | ShellSpec | `spec/` | CLI behaviour, file generation, content verification |
+| CLI | atago | `e2e/` | CLI behaviour, file generation, content verification |
 | Integration | gleeunit | `integration_test/` | Generated code compiles, types/decoders/encoders/handlers/middleware work |
 
 ```bash
 just test         # unit tests only
-just shellspec    # CLI integration tests
+just e2e          # CLI end-to-end tests
 just integration  # generated code compile + roundtrip tests
 just check        # format check, typecheck, build, unit tests
 ```
@@ -88,13 +88,11 @@ just check        # format check, typecheck, build, unit tests
 
 When changing how code is generated:
 
-1. Make your changes in `src/oaspec/internal/codegen/` (the only module
-   directly under `src/oaspec/codegen/` is `writer.gleam`, which writes
-   files to disk; everything else lives under `internal/codegen/`)
+1. Make your changes in `src/oaspec/internal/codegen/`
 2. Run `just check` to verify the generator compiles
-3. Run `just shellspec` to verify generated file structure and content
+3. Run `just e2e` to verify generated file structure and content
 4. Run `just integration` to verify generated code compiles and works correctly
-5. Update ShellSpec expectations in `spec/generate_spec.sh` if output format changed
+5. Update the atago specs and snapshots in `e2e/` if output format changed
 
 ### Adding OpenAPI Feature Support
 
@@ -108,22 +106,11 @@ When adding support for a new OpenAPI feature:
 4. Update code generation in the relevant `src/oaspec/internal/codegen/`
    module
 5. Add a test case to the petstore fixture (`test/fixtures/petstore.yaml`)
-6. Add unit tests, ShellSpec checks, and integration tests
+6. Add unit tests, atago specs, and integration tests
 
-## Using AI Assistants (LLMs)
+## AI assistants
 
-We actively encourage the use of AI coding assistants to improve productivity and code quality. Tools like Claude Code, GitHub Copilot, and Cursor are welcome for:
-
-- Writing boilerplate code
-- Generating comprehensive test cases
-- Improving documentation
-- Refactoring existing code
-
-### Guidelines for AI-Assisted Development
-
-1. **Review all generated code**: Always review and understand AI-generated code before committing
-2. **Maintain consistency**: Ensure AI-generated code follows the coding standards described in this document and the project's conventions
-3. **Test thoroughly**: AI-generated code must pass `just all`
+You may use an LLM to write a contribution. Do not add a `Co-authored-by:` trailer or a "Generated with" line for an AI tool. A pull request that has one is closed, because it shows this file was not read.
 
 ## Creating Pull Requests
 
@@ -140,7 +127,7 @@ We actively encourage the use of AI coding assistants to improve productivity an
 3. **Quality Check**
    ```bash
    just check
-   just shellspec
+   just e2e
    just integration
    ```
 
@@ -161,7 +148,7 @@ GitHub Actions automatically checks the following items:
 - **Lint**: `gleam build --warnings-as-errors`
 - **Build**: `gleam build`
 - **Unit tests**: `gleam test`
-- **ShellSpec**: CLI integration tests
+- **atago**: CLI end-to-end tests
 - **Integration**: Generated code compilation and roundtrip tests
 
 Merging is not possible unless all checks pass.
